@@ -4,7 +4,6 @@ use egui::{
     RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
 };
 use nanxing_core::config::AppConfig;
-use nanxing_core::dxf_writer::DxfContourMode;
 use nanxing_core::format_num;
 use std::collections::HashMap;
 
@@ -374,35 +373,19 @@ impl SettingsDialogState {
                                                                 );
                                                             }
                                                             SettingsCategory::DxfBsolid => {
-                                                                let mut step_contour = cfg.dxf_contour_mode == DxfContourMode::StepOutline;
-                                                                let def_step_contour = def.dxf_contour_mode == DxfContourMode::StepOutline;
-                                                                toggle_row(
-                                                                    ui,
-                                                                    row_w,
-                                                                    "Kontur wyciągnięty ze STEPa na ROZKROJ",
-                                                                    "Gdy wyłączone (domyślnie): na ROZKROJ trafia prostokąt pod formatyzację, a wycięcia/ścięte rogi na FREZOWANIE.",
-                                                                    &mut step_contour,
-                                                                    def_step_contour,
-                                                                );
-                                                                cfg.dxf_contour_mode = if step_contour {
-                                                                    DxfContourMode::StepOutline
-                                                                } else {
-                                                                    DxfContourMode::RectFormat
-                                                                };
-
                                                                 toggle_row(
                                                                     ui,
                                                                     row_w,
                                                                     "Ukryj strzałkę usłojenia",
-                                                                    "Gdy wyłączone, rysuje strzałkę orientacji wg Grain (L = oś X, W = oś Y).",
+                                                                    "Domyślnie strzałka kierunku jest włączona (wg Grain L = oś X, W = oś Y).",
                                                                     &mut cfg.dxf_hide_grain_arrow,
                                                                     def.dxf_hide_grain_arrow,
                                                                 );
                                                                 toggle_row(
                                                                     ui,
                                                                     row_w,
-                                                                    "Rozdziel otwory wiercone i frezowane",
-                                                                    "Gdy wyłączone, wiercenia i frezowania trafiają razem na warstwę wspólną.",
+                                                                    "Rozdziel wiercenia, nutowanie i frezowanie",
+                                                                    "Gdy wyłączone, obróbki wewnętrzne trafiają razem na warstwę wspólną.",
                                                                     &mut cfg.dxf_split_drill_and_mill,
                                                                     def.dxf_split_drill_and_mill,
                                                                 );
@@ -421,7 +404,7 @@ impl SettingsDialogState {
                                                                     ui,
                                                                     row_w,
                                                                     "Osobne warstwy z głębokością (GW / GF)",
-                                                                    "Tworzy warstwy nieprzelotowe np. Wiercenie GW12, Frezowanie GF6.",
+                                                                    "Tworzy warstwy nieprzelotowe np. Wiercenie GW12, Nutowanie GF8, Frezowanie GF10.",
                                                                     &mut cfg.dxf_depth_layers,
                                                                     def.dxf_depth_layers,
                                                                 );
@@ -437,15 +420,15 @@ impl SettingsDialogState {
                                                                     ui,
                                                                     row_w,
                                                                     "Wyciągaj otwory w krawędziach",
-                                                                    "Rysuje otwory boczne i gniazda krawędziowe jako prostokąty przy konturze.",
+                                                                    "Rysuje otwory boczne i gniazda krawędziowe przy konturze.",
                                                                     &mut cfg.dxf_draw_side_holes,
                                                                     def.dxf_draw_side_holes,
                                                                 );
                                                                 toggle_row(
                                                                     ui,
                                                                     row_w,
-                                                                    "Wyciągaj nuty i wycięcia frezowane",
-                                                                    "Umieszcza rowki (Groove), gniazda płaszczyznowe oraz duże otwory na FREZOWANIE.",
+                                                                    "Wyciągaj nuty, wręgi i wycięcia frezowane",
+                                                                    "Umieszcza nuty (NUTOWANIE), wręgi (Frezowanie GF..) oraz gniazda w pliku DXF.",
                                                                     &mut cfg.dxf_draw_milling,
                                                                     def.dxf_draw_milling,
                                                                 );
@@ -453,7 +436,7 @@ impl SettingsDialogState {
                                                                     ui,
                                                                     row_w,
                                                                     "Uwzględniaj operacje od dołu (Face 6)",
-                                                                    "Eksportuje do DXF również otwory/operacje wykonywane na dolnej płaszczyźnie.",
+                                                                    "Eksportuje do DXF również operacje na dolnej płaszczyźnie (linia DASHED).",
                                                                     &mut cfg.dxf_include_bottom_ops,
                                                                     def.dxf_include_bottom_ops,
                                                                 );
@@ -482,8 +465,16 @@ impl SettingsDialogState {
                                                                 path_like_text_row(
                                                                     ui,
                                                                     row_w,
-                                                                    "Warstwa rozkroju",
-                                                                    "Nazwa warstwy konturu zewnętrznego (kolor czerwony).",
+                                                                    "Warstwa prostokątna (Bounding Box)",
+                                                                    "Prostokątny gabaryt [0..L] × [0..W] formatki (kolor szary ACI 8).",
+                                                                    &mut cfg.dxf_layer_gabaryt,
+                                                                    &def.dxf_layer_gabaryt,
+                                                                );
+                                                                path_like_text_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Warstwa faktycznego konturu",
+                                                                    "Rzeczywisty kontur formatki ze wszystkimi kształtami i łukami (kolor czerwony ACI 1).",
                                                                     &mut cfg.dxf_layer_rozkroj,
                                                                     &def.dxf_layer_rozkroj,
                                                                 );
@@ -491,7 +482,7 @@ impl SettingsDialogState {
                                                                     ui,
                                                                     row_w,
                                                                     "Warstwa wiercenia",
-                                                                    "Nazwa warstwy otworów wierconych <= 36 mm (kolor cyjan).",
+                                                                    "Nazwa warstwy otworów wierconych <= 36 mm (kolor cyjan ACI 4).",
                                                                     &mut cfg.dxf_layer_wiercenie,
                                                                     &def.dxf_layer_wiercenie,
                                                                 );
@@ -499,9 +490,17 @@ impl SettingsDialogState {
                                                                     ui,
                                                                     row_w,
                                                                     "Warstwa frezowania",
-                                                                    "Nazwa warstwy frezowań, rowków i dużych otworów (kolor żółty).",
+                                                                    "Nazwa warstwy frezowań, kieszeni i dużych otworów (kolor żółty ACI 2).",
                                                                     &mut cfg.dxf_layer_frezowanie,
                                                                     &def.dxf_layer_frezowanie,
+                                                                );
+                                                                path_like_text_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Warstwa nutowania",
+                                                                    "Osobna warstwa nutowań (kolor niebieski ACI 5; wręgi mają ten sam kolor jako Frezowanie GF..).",
+                                                                    &mut cfg.dxf_layer_nutowanie,
+                                                                    &def.dxf_layer_nutowanie,
                                                                 );
                                                                 path_like_text_row(
                                                                     ui,
@@ -526,6 +525,14 @@ impl SettingsDialogState {
                                                                     "Nazwa warstwy gniazd Lamello P14 w kształcie kości w płaszczyźnie (kolor fioletowy).",
                                                                     &mut cfg.dxf_layer_lamello_pow,
                                                                     &def.dxf_layer_lamello_pow,
+                                                                );
+                                                                path_like_text_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Warstwa Lamello Cabineo",
+                                                                    "Osobna warstwa złączek Cabineo oraz ich kołnierzy w pliku DXF (kolor bursztynowy).",
+                                                                    &mut cfg.dxf_layer_cabineo,
+                                                                    &def.dxf_layer_cabineo,
                                                                 );
                                                                 path_like_text_row(
                                                                     ui,
@@ -712,11 +719,30 @@ impl SettingsDialogState {
                                                                     bufs,
                                                                     row_w,
                                                                     "Grubość tarczy piły nutującej",
-                                                                    "Fizyczna grubość piły w osi X (domyślnie 4 mm).",
+                                                                    "Fizyczna grubość tarczy w osi X (4 mm — rowków węższych niż 4 mm tarcza nie wykona).",
                                                                     "mm",
                                                                     &mut cfg.saw_blade_thickness,
                                                                     def.saw_blade_thickness,
                                                                     2.0..=10.0,
+                                                                );
+                                                                num_row(
+                                                                    ui,
+                                                                    bufs,
+                                                                    row_w,
+                                                                    "Maks. szerokość nuty/wręgu tarczą (3 przejścia)",
+                                                                    "Do tej szerokości (domyślnie 12 mm = 3×4 mm) tnie piła Type=\"4\", powyżej — tylko frez ATC Type=\"3\".",
+                                                                    "mm",
+                                                                    &mut cfg.max_saw_groove_width,
+                                                                    def.max_saw_groove_width,
+                                                                    4.0..=24.0,
+                                                                );
+                                                                toggle_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Wręgi w osi X — wykonuj tarczą piły",
+                                                                    "Gdy włączone: wręgi w osi X do 12 mm (do 3 przejść) robi tarcza; gdy wyłączone — frez ATC.",
+                                                                    &mut cfg.rabbet_x_use_saw,
+                                                                    def.rabbet_x_use_saw,
                                                                 );
                                                                 num_row(
                                                                     ui,
@@ -733,12 +759,42 @@ impl SettingsDialogState {
                                                                     ui,
                                                                     bufs,
                                                                     row_w,
+                                                                    "Górny frez wrzeciona ATC — średnica",
+                                                                    "Średnica freza na górnym wrzecionie (np. Ø12 mm — 1 przejazd wręgu oraz podcięcia konturu).",
+                                                                    "mm",
+                                                                    &mut cfg.top_router_dia,
+                                                                    def.top_router_dia,
+                                                                    4.0..=25.0,
+                                                                );
+                                                                num_row(
+                                                                    ui,
+                                                                    bufs,
+                                                                    row_w,
                                                                     "Dolny frez stały — średnica",
-                                                                    "Średnica narzędzia zamontowanego na stałe na dolnym wrzecionie.",
+                                                                    "Średnica narzędzia zamontowanego na stałe na dolnym wrzecionie (przeciwny docisk obrzeża).",
                                                                     "mm",
                                                                     &mut cfg.bottom_spindle_dia,
                                                                     def.bottom_spindle_dia,
                                                                     6.0..=25.0,
+                                                                );
+                                                                num_row(
+                                                                    ui,
+                                                                    bufs,
+                                                                    row_w,
+                                                                    "Dobieg / wybieg freza poza krawędź",
+                                                                    "Domyślne wyjście freza poza obrys formatki (mm) dla wręgów i podcięć konturu.",
+                                                                    "mm",
+                                                                    &mut cfg.mill_lead_ext_mm,
+                                                                    def.mill_lead_ext_mm,
+                                                                    0.0..=25.0,
+                                                                );
+                                                                toggle_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Wykrywaj podcięcia w konturze zewnętrznym",
+                                                                    "Automatycznie generuje ścieżki F5+F6 chroniące obrzeże dla wycięć narożnych, łuków R i wcięć U.",
+                                                                    &mut cfg.detect_contour_undercuts,
+                                                                    def.detect_contour_undercuts,
                                                                 );
                                                                 num_row(
                                                                     ui,
@@ -1359,6 +1415,7 @@ fn reset_category(cfg: &mut AppConfig, cat: SettingsCategory) {
             cfg.dxf_layer_wiercenie_bok = d.dxf_layer_wiercenie_bok;
             cfg.dxf_layer_lamello_bok = d.dxf_layer_lamello_bok;
             cfg.dxf_layer_lamello_pow = d.dxf_layer_lamello_pow;
+            cfg.dxf_layer_cabineo = d.dxf_layer_cabineo;
             cfg.dxf_layer_widmo = d.dxf_layer_widmo;
             cfg.dxf_layer_strzalka = d.dxf_layer_strzalka;
         }
@@ -1386,8 +1443,13 @@ fn reset_category(cfg: &mut AppConfig, cat: SettingsCategory) {
             cfg.min_panel_width = d.min_panel_width;
             cfg.anti_pinch_warning_width = d.anti_pinch_warning_width;
             cfg.saw_blade_thickness = d.saw_blade_thickness;
+            cfg.max_saw_groove_width = d.max_saw_groove_width;
+            cfg.rabbet_x_use_saw = d.rabbet_x_use_saw;
             cfg.default_groove_width = d.default_groove_width;
+            cfg.top_router_dia = d.top_router_dia;
             cfg.bottom_spindle_dia = d.bottom_spindle_dia;
+            cfg.mill_lead_ext_mm = d.mill_lead_ext_mm;
+            cfg.detect_contour_undercuts = d.detect_contour_undercuts;
             cfg.claw_pos_pct = d.claw_pos_pct;
             cfg.claw_width_pct = d.claw_width_pct;
             cfg.claw_min_mm = d.claw_min_mm;

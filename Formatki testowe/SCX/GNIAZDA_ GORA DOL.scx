@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Root Cad="BuiltInCad" version="2.0">
+  <Project>
+    <Panels>
+      <Panel IsProduce="true" ID="GNIAZDA_ GORA DOL" Name="GNIAZDA_ GORA DOL" Length="600" Width="400" Thickness="18" Grain="L" MachiningPoint="1">
+        <Outline>
+          <Point X="500" Y="360" />
+          <Point X="496.527" Y="360.3038" />
+          <Point X="493.1596" Y="361.2061" />
+          <Point X="490" Y="362.6795" />
+          <Point X="487.1442" Y="364.6791" />
+          <Point X="484.6791" Y="367.1442" />
+          <Point X="482.6795" Y="370" />
+          <Point X="481.2061" Y="373.1596" />
+          <Point X="480.3038" Y="376.527" />
+          <Point X="480" Y="380" />
+          <Point X="480" Y="400" />
+          <Point X="0" Y="400" />
+          <Point X="0" Y="0" />
+          <Point X="600" Y="0" />
+          <Point X="600" Y="360" />
+        </Outline>
+        <Innerlines />
+        <Machines>
+          <Machining Type="3" IsGenCode="2" Face="6" X="467.8855" Y="76" Depth="5" Diameter="0" ToolOffset="Undefined" DeepOffset="0" Pocket="1" Closed="1">
+            <MillPreDefinedRectangle Length="0" Width="0" X="0" Y="0" Z="0" Radius="0" CornerBotLeft="0" CornerBotRight="0" CornerTopLeft="0" CornerTopRight="0" />
+            <Lines>
+              <Line LineID="0" EndX="483.8855" EndY="76" Angle="0" />
+              <Line LineID="1" EndX="483.8855" EndY="276" Angle="0" />
+              <Line LineID="2" EndX="467.8855" EndY="276" Angle="0" />
+              <Line LineID="3" EndX="467.8855" EndY="76" Angle="0" />
+            </Lines>
+          </Machining>
+          <Machining Type="3" IsGenCode="2" Face="5" X="160" Y="40" Depth="10" Diameter="0" ToolOffset="Undefined" DeepOffset="0" Pocket="1" Closed="1">
+            <MillPreDefinedRectangle Length="0" Width="0" X="0" Y="0" Z="0" Radius="0" CornerBotLeft="0" CornerBotRight="0" CornerTopLeft="0" CornerTopRight="0" />
+            <Lines>
+              <Line LineID="0" EndX="208" EndY="40" Angle="0" />
+              <Line LineID="1" EndX="218" EndY="50" Angle="-90" />
+              <Line LineID="2" EndX="208" EndY="60" Angle="-90" />
+              <Line LineID="3" EndX="160" EndY="60" Angle="0" />
+              <Line LineID="4" EndX="150" EndY="50" Angle="-90" />
+              <Line LineID="5" EndX="160" EndY="40" Angle="-90" />
+            </Lines>
+          </Machining>
+          <Machining Type="3" IsGenCode="2" Face="5" X="160" Y="140" Depth="10" Diameter="0" ToolOffset="Undefined" DeepOffset="0" Pocket="1" Closed="1">
+            <MillPreDefinedRectangle Length="0" Width="0" X="0" Y="0" Z="0" Radius="0" CornerBotLeft="0" CornerBotRight="0" CornerTopLeft="0" CornerTopRight="0" />
+            <Lines>
+              <Line LineID="0" EndX="208" EndY="140" Angle="0" />
+              <Line LineID="1" EndX="218" EndY="150" Angle="-90" />
+              <Line LineID="2" EndX="208" EndY="160" Angle="-90" />
+              <Line LineID="3" EndX="160" EndY="160" Angle="0" />
+              <Line LineID="4" EndX="150" EndY="150" Angle="-90" />
+              <Line LineID="5" EndX="160" EndY="140" Angle="-90" />
+            </Lines>
+          </Machining>
+          <Machining Type="3" IsGenCode="2" Face="5" X="160" Y="240" Depth="10" Diameter="0" ToolOffset="Undefined" DeepOffset="0" Pocket="1" Closed="1">
+            <MillPreDefinedRectangle Length="0" Width="0" X="0" Y="0" Z="0" Radius="0" CornerBotLeft="0" CornerBotRight="0" CornerTopLeft="0" CornerTopRight="0" />
+            <Lines>
+              <Line LineID="0" EndX="208" EndY="240" Angle="0" />
+              <Line LineID="1" EndX="218" EndY="250" Angle="-90" />
+              <Line LineID="2" EndX="208" EndY="260" Angle="-90" />
+              <Line LineID="3" EndX="160" EndY="260" Angle="0" />
+              <Line LineID="4" EndX="150" EndY="250" Angle="-90" />
+              <Line LineID="5" EndX="160" EndY="240" Angle="-90" />
+            </Lines>
+          </Machining>
+          <Machining Type="3" IsGenCode="2" Face="5" X="602" Y="402" Depth="18.1" Diameter="0" ToolOffset="Undefined" DeepOffset="0" Pocket="1" Closed="1">
+            <MillPreDefinedRectangle Length="0" Width="0" X="0" Y="0" Z="0" Radius="0" CornerBotLeft="0" CornerBotRight="0" CornerTopLeft="0" CornerTopRight="0" />
+            <Lines>
+              <Line LineID="0" EndX="480" EndY="402" Angle="0" />
+              <Line LineID="1" EndX="480" EndY="380" Angle="0" />
+              <Line LineID="2" EndX="500" EndY="360" Angle="-90" />
+              <Line LineID="3" EndX="602" EndY="360" Angle="0" />
+              <Line LineID="4" EndX="602" EndY="402" Angle="0" />
+            </Lines>
+          </Machining>
+          <Machining Type="3" IsGenCode="2" Face="6" X="608" Y="366" Depth="18.1" Diameter="0" ToolOffset="中" DeepOffset="0" Pocket="0" Closed="0">
+            <MillPreDefinedRectangle Length="0" Width="0" X="0" Y="0" Z="0" Radius="0" CornerBotLeft="0" CornerBotRight="0" CornerTopLeft="0" CornerTopRight="0" />
+            <Lines>
+              <Line LineID="0" EndX="558.2469" EndY="366" Angle="0" />
+            </Lines>
+          </Machining>
+          <Machining Type="3" IsGenCode="2" Face="5" X="486" Y="408" Depth="18.1" Diameter="0" ToolOffset="中" DeepOffset="0" Pocket="0" Closed="0">
+            <MillPreDefinedRectangle Length="0" Width="0" X="0" Y="0" Z="0" Radius="0" CornerBotLeft="0" CornerBotRight="0" CornerTopLeft="0" CornerTopRight="0" />
+            <Lines>
+              <Line LineID="0" EndX="486" EndY="380.1309" Angle="0" />
+              <Line LineID="1" EndX="486.059" EndY="378.7803" Angle="0" />
+              <Line LineID="2" EndX="486.2183" EndY="377.5699" Angle="0" />
+              <Line LineID="3" EndX="486.4826" EndY="376.378" Angle="0" />
+              <Line LineID="4" EndX="486.8497" EndY="375.2137" Angle="0" />
+              <Line LineID="5" EndX="487.3169" EndY="374.0858" Angle="0" />
+              <Line LineID="6" EndX="487.8806" EndY="373.0029" Angle="0" />
+              <Line LineID="7" EndX="488.5366" EndY="371.9732" Angle="0" />
+              <Line LineID="8" EndX="489.2798" EndY="371.0046" Angle="0" />
+              <Line LineID="9" EndX="490.1045" EndY="370.1045" Angle="0" />
+              <Line LineID="10" EndX="491.0046" EndY="369.2798" Angle="0" />
+              <Line LineID="11" EndX="491.9732" EndY="368.5366" Angle="0" />
+              <Line LineID="12" EndX="493.0029" EndY="367.8806" Angle="0" />
+              <Line LineID="13" EndX="494.0858" EndY="367.3169" Angle="0" />
+              <Line LineID="14" EndX="495.2137" EndY="366.8497" Angle="0" />
+              <Line LineID="15" EndX="496.378" EndY="366.4826" Angle="0" />
+              <Line LineID="16" EndX="497.5699" EndY="366.2183" Angle="0" />
+              <Line LineID="17" EndX="498.7803" EndY="366.059" Angle="0" />
+              <Line LineID="18" EndX="500.1309" EndY="366" Angle="0" />
+              <Line LineID="19" EndX="562.2469" EndY="366" Angle="0" />
+            </Lines>
+          </Machining>
+        </Machines>
+        <EdgeGroup X1="0" Y1="0">
+          <Edge Face="2" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+          <Edge Face="1" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+          <Edge Face="4" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+          <Edge Face="3" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+        </EdgeGroup>
+      </Panel>
+    </Panels>
+  </Project>
+</Root>

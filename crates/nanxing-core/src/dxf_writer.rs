@@ -1,4 +1,4 @@
-use crate::model::{GrainDirection, Operation, PanelProgram, Point2};
+use crate::model::{GrainDirection, Operation, PanelProgram, Point2, tessellate_loop};
 
 /// Tryb konturu zewnętrznego na warstwie rozkroju w pliku DXF (odpowiednik `TrybKonturuRozkroju` z makra bSolid).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +26,7 @@ impl DxfContourMode {
     }
 }
 
-/// Konfiguracja generatora 2D DXF pod bSolid oraz druk naklejek orientacyjnych.
+/// Konfiguracja generatora 2D DXF pod bSolid / frezowanie oraz druk naklejek orientacyjnych.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DxfExportOptions {
     pub contour_mode: DxfContourMode,
@@ -35,7 +35,7 @@ pub struct DxfExportOptions {
     /// Rozdziela otwory wiercone (`<= 36 mm`) na `WIERCENIE` oraz większe otwory/wycięcia na `FREZOWANIE`.
     /// Gdy `false`, wszystko poza rozkrojem, bokiem i strzałką trafia na wspólną warstwę `layer_widmo`.
     pub split_drill_and_mill: bool,
-    /// Tworzy osobne warstwy z głębokością dla nieprzelotowych operacji (`Wiercenie GW12`, `Frezowanie GF6`).
+    /// Tworzy osobne warstwy z głębokością dla nieprzelotowych operacji (`Wiercenie GW12`, `Frezowanie GF6`, `CABINEO GF10`).
     pub depth_layers: bool,
     pub draw_drills: bool,
     pub draw_side_holes: bool,
@@ -47,12 +47,15 @@ pub struct DxfExportOptions {
     pub arrow_scale_large: f64,
     /// Skala strzałki dla mniejszych formatek `< 300 × 200 mm` (domyślnie `0.85`).
     pub arrow_scale_small: f64,
+    pub layer_gabaryt: String,
     pub layer_rozkroj: String,
     pub layer_wiercenie: String,
     pub layer_frezowanie: String,
+    pub layer_nutowanie: String,
     pub layer_wiercenie_bok: String,
     pub layer_lamello_bok: String,
     pub layer_lamello_pow: String,
+    pub layer_cabineo: String,
     pub layer_widmo: String,
     pub layer_strzalka: String,
 }
@@ -63,7 +66,7 @@ impl Default for DxfExportOptions {
             contour_mode: DxfContourMode::RectFormat,
             hide_grain_arrow: false,
             split_drill_and_mill: true,
-            depth_layers: false,
+            depth_layers: true,
             draw_drills: true,
             draw_side_holes: true,
             draw_milling: true,
@@ -71,63 +74,384 @@ impl Default for DxfExportOptions {
             drill_max_dia_mm: 36.0,
             arrow_scale_large: 0.40,
             arrow_scale_small: 0.85,
-            layer_rozkroj: "ROZKROJ".to_string(),
+            layer_gabaryt: "GABARYT".to_string(),
+            layer_rozkroj: "KONTUR".to_string(),
             layer_wiercenie: "WIERCENIE".to_string(),
             layer_frezowanie: "FREZOWANIE".to_string(),
+            layer_nutowanie: "NUTOWANIE".to_string(),
             layer_wiercenie_bok: "WIERCENIE_BOK".to_string(),
             layer_lamello_bok: "LAMELLO_BOK".to_string(),
             layer_lamello_pow: "LAMELLO_POW".to_string(),
+            layer_cabineo: "CABINEO".to_string(),
             layer_widmo: "INSETS D 1.0".to_string(),
             layer_strzalka: "STRZALKA".to_string(),
         }
     }
 }
 
-// Standardowe kolory AutoCAD Color Index (ACI) odpowiadające stałym AcamColor z makra Alphacam + dedykowane Lamello:
-const ACI_RED: i32 = 1; // acamRED (ROZKROJ)
-const ACI_YELLOW: i32 = 2; // acamYELLOW (FREZOWANIE / INSETS D 1.0)
-const ACI_GREEN: i32 = 3; // acamGREEN (WIERCENIE_BOK)
-const ACI_CYAN: i32 = 4; // acamCYAN (WIERCENIE)
-const ACI_MAGENTA: i32 = 6; // acamMAGENTA (STRZALKA)
-const ACI_LAMELLO_EDGE: i32 = 30; // pomarańczowy (LAMELLO_BOK — łuki w krawędziach)
-const ACI_LAMELLO_FACE: i32 = 211; // jasny fiolet (LAMELLO_POW — gniazda "kości" w powierzchni)
+// Standardowe kolory AutoCAD Color Index (ACI):
+pub const ACI_RED: i32 = 1; // acamRED (KONTUR — faktyczny obrys ze STEPa)
+pub const ACI_YELLOW: i32 = 2; // acamYELLOW (FREZOWANIE / INSETS D 1.0)
+pub const ACI_GREEN: i32 = 3; // acamGREEN (WIERCENIE_BOK)
+pub const ACI_CYAN: i32 = 4; // acamCYAN (WIERCENIE)
+pub const ACI_NUTOWANIE: i32 = 5; // acamBLUE (NUTOWANIE oraz wręg w kolorze nutowania)
+pub const ACI_MAGENTA: i32 = 6; // acamMAGENTA (STRZALKA)
+pub const ACI_GABARYT: i32 = 8; // szary CAD (GABARYT — prostokątny bounding box)
+pub const ACI_LAMELLO_EDGE: i32 = 30; // pomarańczowy (LAMELLO_BOK — łuki w krawędziach)
+pub const ACI_CABINEO: i32 = 40; // złoto-bursztynowy (CABINEO — złączki Lamello Cabineo + kołnierz)
+pub const ACI_LAMELLO_FACE: i32 = 211; // jasny fiolet (LAMELLO_POW — gniazda "kości" w powierzchni)
 
-#[derive(Debug, Clone, Copy)]
-struct DxfVertex {
-    x: f64,
-    y: f64,
-    bulge: f64,
+/// Konwertuje numer koloru AutoCAD Color Index (`ACI`) na czytelny kolor RGB do podglądu CAD na czarnym tle.
+pub fn aci_to_rgb(aci: i32) -> [u8; 3] {
+    match aci {
+        1 => [244, 72, 72],     // Red (KONTUR)
+        2 => [245, 218, 66],    // Yellow (FREZOWANIE / GF)
+        3 => [72, 222, 104],    // Green (WIERCENIE_BOK)
+        4 => [66, 218, 236],    // Cyan (WIERCENIE / GW)
+        5 => [82, 152, 255],    // Blue (NUTOWANIE / wręg)
+        6 => [232, 92, 242],    // Magenta (STRZALKA)
+        7 => [226, 230, 234],   // White
+        8 => [138, 146, 154],   // Gray (GABARYT — bounding box)
+        9 => [190, 196, 202],
+        30 => [246, 146, 52],   // Orange (LAMELLO_BOK)
+        40 => [248, 184, 56],   // Amber-Gold (CABINEO)
+        211 => [216, 138, 248], // Light Violet (LAMELLO_POW)
+        other => {
+            // Deterministyczny fallback dla dowolnego innego indeksu ACI 1..255
+            let h = ((other.unsigned_abs() * 47) % 360) as f32;
+            let c = 0.72_f32;
+            let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+            let m = 0.22_f32;
+            let (r, g, b) = if h < 60.0 {
+                (c, x, 0.0)
+            } else if h < 120.0 {
+                (x, c, 0.0)
+            } else if h < 180.0 {
+                (0.0, c, x)
+            } else if h < 240.0 {
+                (0.0, x, c)
+            } else if h < 300.0 {
+                (x, 0.0, c)
+            } else {
+                (c, 0.0, x)
+            };
+            [
+                ((r + m) * 255.0).round() as u8,
+                ((g + m) * 255.0).round() as u8,
+                ((b + m) * 255.0).round() as u8,
+            ]
+        }
+    }
+}
+
+/// Zwraca skróconą nazwę warstwy DXF do kompaktowej legendy podglądu (bez utraty sufiksów głębokości `GW` / `GF`).
+pub fn short_dxf_layer_legend_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let up = trimmed.to_ascii_uppercase();
+    if up == "GABARYT" {
+        return "Gabaryt".to_string();
+    }
+    if up == "KONTUR" || up == "ROZKROJ" {
+        return "Kontur".to_string();
+    }
+    if up == "WIERCENIE" {
+        return "Wierc.".to_string();
+    }
+    if up == "WIERCENIE_BOK" {
+        return "Wierc. bok".to_string();
+    }
+    if up == "FREZOWANIE" {
+        return "Frez.".to_string();
+    }
+    if up == "NUTOWANIE" {
+        return "Nut.".to_string();
+    }
+    if up == "LAMELLO_BOK" {
+        return "Lam. bok".to_string();
+    }
+    if up == "LAMELLO_POW" {
+        return "Lam. pow.".to_string();
+    }
+    if up == "CABINEO" {
+        return "Cabineo".to_string();
+    }
+    if up == "STRZALKA" {
+        return "Strzałka".to_string();
+    }
+    if let Some((first, rest)) = trimmed.split_once(' ') {
+        let f_up = first.to_ascii_uppercase();
+        let short_first = match f_up.as_str() {
+            "WIERCENIE" => "Wierc.",
+            "FREZOWANIE" => "Frez.",
+            "NUTOWANIE" => "Nut.",
+            "CABINEO" => "Cab.",
+            "LAMELLO_POW" => "Lam. pow.",
+            "LAMELLO_BOK" => "Lam. bok",
+            _ => first,
+        };
+        return format!("{short_first} {rest}");
+    }
+    trimmed.to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DxfVertex {
+    pub x: f64,
+    pub y: f64,
+    pub bulge: f64,
 }
 
 impl DxfVertex {
-    fn plain(x: f64, y: f64) -> Self {
+    pub fn plain(x: f64, y: f64) -> Self {
         Self { x, y, bulge: 0.0 }
     }
 
-    fn with_bulge(x: f64, y: f64, bulge: f64) -> Self {
+    pub fn with_bulge(x: f64, y: f64, bulge: f64) -> Self {
         Self { x, y, bulge }
     }
 }
 
-#[derive(Debug, Clone)]
-enum DxfEntity {
+#[derive(Debug, Clone, PartialEq)]
+pub enum DxfEntity {
     ClosedPolyline {
         layer: String,
+        color_aci: Option<i32>,
+        linetype: Option<&'static str>,
+        vertices: Vec<DxfVertex>,
+    },
+    OpenPolyline {
+        layer: String,
+        color_aci: Option<i32>,
         linetype: Option<&'static str>,
         vertices: Vec<DxfVertex>,
     },
     Circle {
         layer: String,
+        color_aci: Option<i32>,
+        linetype: Option<&'static str>,
         cx: f64,
         cy: f64,
         radius: f64,
     },
 }
 
+impl DxfEntity {
+    pub fn layer(&self) -> &str {
+        match self {
+            Self::ClosedPolyline { layer, .. }
+            | Self::OpenPolyline { layer, .. }
+            | Self::Circle { layer, .. } => layer.as_str(),
+        }
+    }
+
+    pub fn color_aci(&self) -> Option<i32> {
+        match self {
+            Self::ClosedPolyline { color_aci, .. }
+            | Self::OpenPolyline { color_aci, .. }
+            | Self::Circle { color_aci, .. } => *color_aci,
+        }
+    }
+
+    pub fn is_dashed(&self) -> bool {
+        match self {
+            Self::ClosedPolyline { linetype, .. }
+            | Self::OpenPolyline { linetype, .. }
+            | Self::Circle { linetype, .. } => {
+                linetype.is_some_and(|lt| lt.eq_ignore_ascii_case("DASHED"))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxfLayerDef {
+    pub name: String,
+    pub color_aci: i32,
+}
+
+/// Kompletna scena 2D DXF (wspólne źródło prawdy dla zapisu pliku `.dxf` oraz bezpośredniego podglądu DXF w aplikacji).
 #[derive(Debug, Clone)]
-struct DxfLayerDef {
-    name: String,
-    color_aci: i32,
+pub struct DxfScene {
+    pub width_x: f64,
+    pub height_y: f64,
+    pub layers: Vec<DxfLayerDef>,
+    pub entities: Vec<DxfEntity>,
+}
+
+/// Rozwija zamkniętą polilinię `DxfVertex` (z łukami `bulge`) na gęstą listę punktów 2D `[x, y]` w układzie DXF.
+pub fn tessellate_dxf_polyline(vertices: &[DxfVertex], max_step_deg: f64) -> Vec<[f64; 2]> {
+    let n = vertices.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let step_rad = max_step_deg.clamp(2.0, 45.0).to_radians();
+    let mut out = Vec::with_capacity(n * 2);
+
+    for i in 0..n {
+        let a = vertices[i];
+        let b_pt = vertices[(i + 1) % n];
+        let b = a.bulge;
+        if b.abs() <= 1e-6 {
+            out.push([a.x, a.y]);
+            continue;
+        }
+        let dx = b_pt.x - a.x;
+        let dy = b_pt.y - a.y;
+        let chord2 = dx * dx + dy * dy;
+        if chord2 < 1e-10 {
+            out.push([a.x, a.y]);
+            continue;
+        }
+        let theta = 4.0 * b.atan();
+        let mx = 0.5 * (a.x + b_pt.x);
+        let my = 0.5 * (a.y + b_pt.y);
+        let k = (1.0 - b * b) / (4.0 * b);
+        let cx = mx - dy * k;
+        let cy = my + dx * k;
+        let r = ((a.x - cx).powi(2) + (a.y - cy).powi(2)).sqrt();
+        let a0 = (a.y - cy).atan2(a.x - cx);
+        let steps = ((theta.abs() / step_rad).ceil() as usize).clamp(2, 48);
+        for s in 0..steps {
+            let ang = a0 + theta * (s as f64 / steps as f64);
+            out.push([cx + r * ang.cos(), cy + r * ang.sin()]);
+        }
+    }
+    out
+}
+
+/// Rozwija otwartą polilinię `DxfVertex` (z łukami `bulge`) na gęstą listę punktów 2D `[x, y]` w układzie DXF.
+pub fn tessellate_dxf_open_polyline(vertices: &[DxfVertex], max_step_deg: f64) -> Vec<[f64; 2]> {
+    let n = vertices.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![[vertices[0].x, vertices[0].y]];
+    }
+    let step_rad = max_step_deg.clamp(2.0, 45.0).to_radians();
+    let mut out = Vec::with_capacity(n * 2);
+
+    for i in 0..(n - 1) {
+        let a = vertices[i];
+        let b_pt = vertices[i + 1];
+        let b = a.bulge;
+        if b.abs() <= 1e-6 {
+            out.push([a.x, a.y]);
+            continue;
+        }
+        let dx = b_pt.x - a.x;
+        let dy = b_pt.y - a.y;
+        let chord2 = dx * dx + dy * dy;
+        if chord2 < 1e-10 {
+            out.push([a.x, a.y]);
+            continue;
+        }
+        let theta = 4.0 * b.atan();
+        let mx = 0.5 * (a.x + b_pt.x);
+        let my = 0.5 * (a.y + b_pt.y);
+        let k = (1.0 - b * b) / (4.0 * b);
+        let cx = mx - dy * k;
+        let cy = my + dx * k;
+        let r = ((a.x - cx).powi(2) + (a.y - cy).powi(2)).sqrt();
+        let a0 = (a.y - cy).atan2(a.x - cx);
+        let steps = ((theta.abs() / step_rad).ceil() as usize).clamp(2, 48);
+        for s in 0..steps {
+            let ang = a0 + theta * (s as f64 / steps as f64);
+            out.push([cx + r * ang.cos(), cy + r * ang.sin()]);
+        }
+    }
+    let last = vertices[n - 1];
+    out.push([last.x, last.y]);
+    out
+}
+
+/// Obraca (o kąt `angle_rad` wokół `(0,0)`) i przesuwa (o `(tx, ty)`) encję DXF z zachowaniem łuków `bulge` i okręgów.
+pub fn transform_dxf_entity(ent: &DxfEntity, angle_rad: f64, tx: f64, ty: f64) -> DxfEntity {
+    transform_dxf_entity_ex(ent, false, angle_rad, tx, ty)
+}
+
+/// Przekształca encję DXF zgodnie z konwencją `jagua-rs`:
+/// opcjonalne odbicie względem osi X (`(x, y) -> (x, -y)` i zmiana znaku `bulge`), następnie obrót o `angle_rad` i przesunięcie `(tx, ty)`.
+pub fn transform_dxf_entity_ex(
+    ent: &DxfEntity,
+    reflected: bool,
+    angle_rad: f64,
+    tx: f64,
+    ty: f64,
+) -> DxfEntity {
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    let bulge_sign = if reflected { -1.0 } else { 1.0 };
+    let map_xy = |x: f64, y: f64| -> (f64, f64) {
+        let yr = if reflected { -y } else { y };
+        (x * cos_a - yr * sin_a + tx, x * sin_a + yr * cos_a + ty)
+    };
+    match ent {
+        DxfEntity::ClosedPolyline {
+            layer,
+            color_aci,
+            linetype,
+            vertices,
+        } => DxfEntity::ClosedPolyline {
+            layer: layer.clone(),
+            color_aci: *color_aci,
+            linetype: *linetype,
+            vertices: vertices
+                .iter()
+                .map(|v| {
+                    let (nx, ny) = map_xy(v.x, v.y);
+                    DxfVertex {
+                        x: nx,
+                        y: ny,
+                        bulge: v.bulge * bulge_sign,
+                    }
+                })
+                .collect(),
+        },
+        DxfEntity::OpenPolyline {
+            layer,
+            color_aci,
+            linetype,
+            vertices,
+        } => DxfEntity::OpenPolyline {
+            layer: layer.clone(),
+            color_aci: *color_aci,
+            linetype: *linetype,
+            vertices: vertices
+                .iter()
+                .map(|v| {
+                    let (nx, ny) = map_xy(v.x, v.y);
+                    DxfVertex {
+                        x: nx,
+                        y: ny,
+                        bulge: v.bulge * bulge_sign,
+                    }
+                })
+                .collect(),
+        },
+        DxfEntity::Circle {
+            layer,
+            color_aci,
+            linetype,
+            cx,
+            cy,
+            radius,
+        } => {
+            let (ncx, ncy) = map_xy(*cx, *cy);
+            DxfEntity::Circle {
+                layer: layer.clone(),
+                color_aci: *color_aci,
+                linetype: *linetype,
+                cx: ncx,
+                cy: ncy,
+                radius: *radius,
+            }
+        }
+    }
+}
+
+/// Serializuje dowolną scenę `DxfScene` (np. cały ułożony arkusz nestingu) do standardu AutoCAD R12 (`AC1009`).
+pub fn serialize_dxf_scene(scene: &DxfScene) -> String {
+    serialize_r12_dxf(&scene.layers, &scene.entities, scene.width_x, scene.height_y)
 }
 
 fn fmt_dxf(v: f64) -> String {
@@ -153,9 +477,8 @@ pub fn format_depth_suffix(depth: f64) -> String {
     }
 }
 
-/// Konwertuje współrzędne `(x, y)` z układu `PanelProgram` (MachiningPoint="1": `(0,0)` w prawym górnym rogu,
-/// `X` w lewo, `Y` w dół) na prawoskrętny układ kartezjański 2D DXF z `(0,0)` w lewym dolnym narożniku
-/// i widokiem z góry na stronę `Face 5` (dokładnie jak w podglądzie CAD `viewport.rs`, bez odbicia lustrzanego).
+/// Konwertuje współrzędne `(x, y)` z układu `PanelProgram` na prawoskrętny układ kartezjański 2D DXF
+/// z `(0,0)` w lewym dolnym narożniku (`det = (-1)*(-1) = +1`, zachowuje orientację i znak `bulge`).
 #[inline]
 fn to_dxf_xy(panel: &PanelProgram, x: f64, y: f64) -> (f64, f64) {
     (panel.length - x, panel.width - y)
@@ -177,33 +500,44 @@ fn ensure_layer(layers: &mut Vec<DxfLayerDef>, name: &str, color_aci: i32) {
     }
 }
 
-/// Generuje kompletny plik ASCII DXF (standard R12 `AC1009`, identyczny z `SaveDxfFile ..., 4` w Alphacamie).
-pub fn render_dxf(panel: &PanelProgram, opts: &DxfExportOptions) -> String {
+/// Buduje kompletną scenę 2D DXF (warstwy + kolory ACI + encje geometryczne) identyczną z eksportowanym plikiem `.dxf`.
+pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScene {
     let l = panel.length.max(0.0);
     let w = panel.width.max(0.0);
 
-    let lyr_roz = non_empty_or(&opts.layer_rozkroj, "ROZKROJ");
+    let lyr_gab = non_empty_or(&opts.layer_gabaryt, "GABARYT");
+    let lyr_kon = non_empty_or(&opts.layer_rozkroj, "KONTUR");
     let lyr_wierc_base = non_empty_or(&opts.layer_wiercenie, "WIERCENIE");
     let lyr_frez_base = non_empty_or(&opts.layer_frezowanie, "FREZOWANIE");
+    let lyr_nut_base = non_empty_or(&opts.layer_nutowanie, "NUTOWANIE");
     let lyr_side = non_empty_or(&opts.layer_wiercenie_bok, "WIERCENIE_BOK");
     let lyr_lam_bok = non_empty_or(&opts.layer_lamello_bok, "LAMELLO_BOK");
     let lyr_lam_pow = non_empty_or(&opts.layer_lamello_pow, "LAMELLO_POW");
+    let lyr_cabineo = non_empty_or(&opts.layer_cabineo, "CABINEO");
     let lyr_widmo = non_empty_or(&opts.layer_widmo, "INSETS D 1.0");
     let lyr_arrow = non_empty_or(&opts.layer_strzalka, "STRZALKA");
 
     let mut layers: Vec<DxfLayerDef> = Vec::new();
     let mut entities: Vec<DxfEntity> = Vec::new();
 
-    // 1. Warstwa ROZKROJ oraz ewentualny niestandardowy obrys na FREZOWANIE
-    ensure_layer(&mut layers, &lyr_roz, ACI_RED);
+    // 1. Dwie osobne warstwy konturu zewnętrznego:
+    //    - prostokątny bounding box `[0..L] × [0..W]` (warstwa GABARYT, kolor szary ACI 8)
+    //    - faktyczny kontur ze wszystkimi wycięciami/łukami ze STEPa (warstwa KONTUR, kolor czerwony ACI 1)
+    ensure_layer(&mut layers, &lyr_gab, ACI_GABARYT);
+    ensure_layer(&mut layers, &lyr_kon, ACI_RED);
 
     let pure_rect = is_pure_bounding_rect(&panel.outline, l, w);
-    let outline_dxf_pts: Vec<(f64, f64, Option<f64>)> = panel
+    let outline_dxf_pts: Vec<Point2> = panel
         .outline
         .iter()
         .map(|pt| {
             let (dx, dy) = to_dxf_xy(panel, pt.x, pt.y);
-            (dx, dy, pt.radius2)
+            Point2 {
+                x: dx,
+                y: dy,
+                radius2: pt.radius2,
+                bulge: pt.bulge,
+            }
         })
         .collect();
 
@@ -214,69 +548,43 @@ pub fn render_dxf(panel: &PanelProgram, opts: &DxfExportOptions) -> String {
         DxfVertex::plain(0.0, w),
     ];
 
-    // Przechowujemy także odcinki konturu zewnętrznego (w układzie DXF) do przyklejania otworów bocznych
+    // Warstwa 1: Prostokątny bounding box
+    entities.push(DxfEntity::ClosedPolyline {
+        layer: lyr_gab,
+        color_aci: None,
+        linetype: None,
+        vertices: rect_verts.clone(),
+    });
+
+    // Warstwa 2: Faktyczny kontur zewnętrzny z bryły STEP (ze wszystkimi łukami, narożnikami i wycięciami obwodu)
     let contour_segments_dxf: Vec<((f64, f64), (f64, f64))>;
-
-    match opts.contour_mode {
-        DxfContourMode::RectFormat => {
-            entities.push(DxfEntity::ClosedPolyline {
-                layer: lyr_roz.clone(),
-                linetype: None,
-                vertices: rect_verts,
-            });
-            contour_segments_dxf = vec![
-                ((0.0, 0.0), (l, 0.0)),
-                ((l, 0.0), (l, w)),
-                ((l, w), (0.0, w)),
-                ((0.0, w), (0.0, 0.0)),
-            ];
-
-            if !pure_rect && outline_dxf_pts.len() >= 3 && opts.draw_milling {
-                let target_frez = if opts.split_drill_and_mill {
-                    ensure_layer(&mut layers, &lyr_frez_base, ACI_YELLOW);
-                    lyr_frez_base.clone()
-                } else {
-                    ensure_layer(&mut layers, &lyr_widmo, ACI_YELLOW);
-                    lyr_widmo.clone()
-                };
-                let verts = build_contour_vertices_with_fillets(&outline_dxf_pts);
-                if verts.len() >= 3 {
-                    entities.push(DxfEntity::ClosedPolyline {
-                        layer: target_frez,
-                        linetype: None,
-                        vertices: verts,
-                    });
-                }
-            }
-        }
-        DxfContourMode::StepOutline => {
-            if !pure_rect && outline_dxf_pts.len() >= 3 {
-                let verts = build_contour_vertices_with_fillets(&outline_dxf_pts);
-                contour_segments_dxf = segments_from_plain_pts(&outline_dxf_pts);
-                entities.push(DxfEntity::ClosedPolyline {
-                    layer: lyr_roz.clone(),
-                    linetype: None,
-                    vertices: if verts.len() >= 3 { verts } else { rect_verts },
-                });
-            } else {
-                contour_segments_dxf = vec![
-                    ((0.0, 0.0), (l, 0.0)),
-                    ((l, 0.0), (l, w)),
-                    ((l, w), (0.0, w)),
-                    ((0.0, w), (0.0, 0.0)),
-                ];
-                entities.push(DxfEntity::ClosedPolyline {
-                    layer: lyr_roz.clone(),
-                    linetype: None,
-                    vertices: rect_verts,
-                });
-            }
-        }
+    if !pure_rect && outline_dxf_pts.len() >= 3 {
+        let verts = build_contour_vertices_dxf(&outline_dxf_pts);
+        contour_segments_dxf = segments_from_loop_pts(&outline_dxf_pts);
+        entities.push(DxfEntity::ClosedPolyline {
+            layer: lyr_kon,
+            color_aci: None,
+            linetype: None,
+            vertices: if verts.len() >= 2 { verts } else { rect_verts },
+        });
+    } else {
+        contour_segments_dxf = vec![
+            ((0.0, 0.0), (l, 0.0)),
+            ((l, 0.0), (l, w)),
+            ((l, w), (0.0, w)),
+            ((0.0, w), (0.0, 0.0)),
+        ];
+        entities.push(DxfEntity::ClosedPolyline {
+            layer: lyr_kon,
+            color_aci: None,
+            linetype: None,
+            vertices: rect_verts,
+        });
     }
 
     // 2. Operacje technologiczne z `PanelProgram`
     for op in &panel.operations {
-        match *op {
+        match op {
             Operation::VerticalDrill {
                 face,
                 x,
@@ -285,13 +593,13 @@ pub fn render_dxf(panel: &PanelProgram, opts: &DxfExportOptions) -> String {
                 depth,
                 is_through,
             } => {
-                if face == 6 && !opts.include_bottom_ops {
+                if *face == 6 && !opts.include_bottom_ops {
                     continue;
                 }
-                if diameter <= 0.1 {
+                if *diameter <= 0.1 {
                     continue;
                 }
-                let is_drill = diameter <= (opts.drill_max_dia_mm + 0.05);
+                let is_drill = *diameter <= (opts.drill_max_dia_mm + 0.05);
                 if is_drill && !opts.draw_drills {
                     continue;
                 }
@@ -302,30 +610,37 @@ pub fn render_dxf(panel: &PanelProgram, opts: &DxfExportOptions) -> String {
                 let (layer_name, aci) = if !opts.split_drill_and_mill {
                     (lyr_widmo.clone(), ACI_YELLOW)
                 } else if is_drill {
-                    if is_through || !opts.depth_layers || depth <= 0.05 {
+                    if *is_through || !opts.depth_layers || *depth <= 0.05 {
                         (lyr_wierc_base.clone(), ACI_CYAN)
                     } else {
                         (
-                            format!("Wiercenie GW{}", format_depth_suffix(depth)),
+                            format!("Wiercenie GW{}", format_depth_suffix(*depth)),
                             ACI_CYAN,
                         )
                     }
-                } else if is_through || !opts.depth_layers || depth <= 0.05 {
+                } else if *is_through || !opts.depth_layers || *depth <= 0.05 {
                     (lyr_frez_base.clone(), ACI_YELLOW)
                 } else {
                     (
-                        format!("Frezowanie GF{}", format_depth_suffix(depth)),
+                        format!("Frezowanie GF{}", format_depth_suffix(*depth)),
                         ACI_YELLOW,
                     )
                 };
 
                 ensure_layer(&mut layers, &layer_name, aci);
-                let (cx, cy) = to_dxf_xy(panel, x, y);
+                let (cx, cy) = to_dxf_xy(panel, *x, *y);
+                let lt = if *face == 6 && !*is_through {
+                    Some("DASHED")
+                } else {
+                    None
+                };
                 entities.push(DxfEntity::Circle {
                     layer: layer_name,
+                    color_aci: None,
+                    linetype: lt,
                     cx,
                     cy,
-                    radius: diameter * 0.5,
+                    radius: *diameter * 0.5,
                 });
             }
 
@@ -337,22 +652,23 @@ pub fn render_dxf(panel: &PanelProgram, opts: &DxfExportOptions) -> String {
                 depth,
                 ..
             } => {
-                if !opts.draw_side_holes || diameter <= 0.1 || depth <= 0.2 {
+                if !opts.draw_side_holes || *diameter <= 0.1 || *depth <= 0.2 {
                     continue;
                 }
                 ensure_layer(&mut layers, &lyr_side, ACI_GREEN);
 
                 if let Some(verts) = build_side_hole_rect_dxf(
                     panel,
-                    face,
-                    x,
-                    y,
-                    diameter * 0.5,
-                    depth,
+                    *face,
+                    *x,
+                    *y,
+                    *diameter * 0.5,
+                    *depth,
                     &contour_segments_dxf,
                 ) {
                     entities.push(DxfEntity::ClosedPolyline {
                         layer: lyr_side.clone(),
+                        color_aci: None,
                         linetype: None,
                         vertices: verts,
                     });
@@ -367,31 +683,50 @@ pub fn render_dxf(panel: &PanelProgram, opts: &DxfExportOptions) -> String {
                 end_y,
                 depth,
                 width,
-                ref tool_offset,
+                tool_offset,
+                is_rabbet,
                 ..
             } => {
-                if face == 6 && !opts.include_bottom_ops {
+                if *face == 6 && !opts.include_bottom_ops {
                     continue;
                 }
-                if !opts.draw_milling || width <= 0.1 {
+                if !opts.draw_milling || *width <= 0.1 {
                     continue;
                 }
-                let is_thru = depth >= (panel.thickness - 0.15);
-                let (layer_name, aci) = resolve_milling_layer(
-                    opts,
-                    &lyr_frez_base,
-                    &lyr_widmo,
-                    depth,
-                    is_thru,
-                );
+                let is_thru = *depth >= (panel.thickness - 0.15);
+                // Nutowanie = osobna warstwa (NUTOWANIE / Nutowanie GF..);
+                // Wręg = warstwa frezowania z głębokością (Frezowanie GF..), ale w kolorze nutowania (ACI_NUTOWANIE).
+                let (layer_name, aci, ent_aci) = if !opts.split_drill_and_mill {
+                    (lyr_widmo.clone(), ACI_NUTOWANIE, Some(ACI_NUTOWANIE))
+                } else if *is_rabbet {
+                    let lname = if !is_thru && *depth > 0.05 {
+                        format!("Frezowanie GF{}", format_depth_suffix(*depth))
+                    } else {
+                        lyr_frez_base.clone()
+                    };
+                    (lname, ACI_NUTOWANIE, Some(ACI_NUTOWANIE))
+                } else if is_thru || !opts.depth_layers || *depth <= 0.05 {
+                    (lyr_nut_base.clone(), ACI_NUTOWANIE, None)
+                } else {
+                    (
+                        format!("Nutowanie GF{}", format_depth_suffix(*depth)),
+                        ACI_NUTOWANIE,
+                        None,
+                    )
+                };
                 ensure_layer(&mut layers, &layer_name, aci);
 
                 if let Some(verts) =
-                    build_groove_rect_dxf(panel, x, y, end_x, end_y, width, tool_offset)
+                    build_groove_rect_dxf(panel, *x, *y, *end_x, *end_y, *width, tool_offset)
                 {
                     entities.push(DxfEntity::ClosedPolyline {
                         layer: layer_name,
-                        linetype: None,
+                        color_aci: ent_aci,
+                        linetype: if *face == 6 && !is_thru {
+                            Some("DASHED")
+                        } else {
+                            None
+                        },
                         vertices: verts,
                     });
                 }
@@ -405,59 +740,195 @@ pub fn render_dxf(panel: &PanelProgram, opts: &DxfExportOptions) -> String {
                 max_depth,
                 ..
             } => {
-                if (1..=4).contains(&face) {
-                    if !opts.draw_side_holes || max_depth <= 0.2 {
+                if (1..=4).contains(face) {
+                    if !opts.draw_side_holes || *max_depth <= 0.2 {
                         continue;
                     }
                     ensure_layer(&mut layers, &lyr_lam_bok, ACI_LAMELLO_EDGE);
                     if let Some(verts) = build_edge_lamello_arc_dxf(
                         panel,
-                        face,
-                        x,
-                        y,
-                        max_depth,
+                        *face,
+                        *x,
+                        *y,
+                        *max_depth,
                         &contour_segments_dxf,
                     ) {
                         entities.push(DxfEntity::ClosedPolyline {
                             layer: lyr_lam_bok.clone(),
+                            color_aci: None,
                             linetype: None,
                             vertices: verts,
                         });
                     }
                 } else {
-                    if face == 6 && !opts.include_bottom_ops {
+                    if *face == 6 && !opts.include_bottom_ops {
                         continue;
                     }
                     if !opts.draw_milling {
                         continue;
                     }
                     ensure_layer(&mut layers, &lyr_lam_pow, ACI_LAMELLO_FACE);
-                    let (cx, cy) = to_dxf_xy(panel, x, y);
-                    let verts = build_face_lamello_bone_dxf(cx, cy, direction == 'X');
+                    let (cx, cy) = to_dxf_xy(panel, *x, *y);
+                    let verts = build_face_lamello_bone_dxf(cx, cy, *direction == 'X');
                     entities.push(DxfEntity::ClosedPolyline {
                         layer: lyr_lam_pow.clone(),
-                        // Gniazda powierzchniowe ze spodu (Face 6) rysujemy linią przerywaną DASHED na tej samej warstwie LAMELLO_POW
-                        linetype: if face == 6 { Some("DASHED") } else { None },
+                        color_aci: None,
+                        linetype: if *face == 6 { Some("DASHED") } else { None },
                         vertices: verts,
                     });
                 }
             }
+
+            Operation::LamelloCabineo {
+                face,
+                depth,
+                collar_depth,
+                body_contour,
+                collar_contour,
+                ..
+            } => {
+                if *face == 6 && !opts.include_bottom_ops {
+                    continue;
+                }
+                if !opts.draw_milling {
+                    continue;
+                }
+                let lt = if *face == 6 { Some("DASHED") } else { None };
+
+                let body_layer = if opts.depth_layers && *depth > 0.05 {
+                    format!("{} GF{}", lyr_cabineo, format_depth_suffix(*depth))
+                } else {
+                    lyr_cabineo.clone()
+                };
+                if body_contour.len() >= 2 {
+                    ensure_layer(&mut layers, &body_layer, ACI_CABINEO);
+                    let verts = map_loop_to_dxf_vertices(panel, body_contour);
+                    entities.push(DxfEntity::ClosedPolyline {
+                        layer: body_layer,
+                        color_aci: None,
+                        linetype: lt,
+                        vertices: verts,
+                    });
+                }
+
+                if let Some(cd) = collar_depth {
+                    if *cd > 0.05 && collar_contour.len() >= 2 {
+                        let collar_layer = if opts.depth_layers {
+                            format!("{} GF{}", lyr_cabineo, format_depth_suffix(*cd))
+                        } else {
+                            lyr_cabineo.clone()
+                        };
+                        ensure_layer(&mut layers, &collar_layer, ACI_CABINEO);
+                        let c_verts = map_loop_to_dxf_vertices(panel, collar_contour);
+                        entities.push(DxfEntity::ClosedPolyline {
+                            layer: collar_layer,
+                            color_aci: None,
+                            linetype: lt,
+                            vertices: c_verts,
+                        });
+                    }
+                }
+            }
+
+            Operation::MillPocket {
+                face,
+                depth,
+                is_through,
+                circle,
+                contour,
+                ..
+            } => {
+                if *face == 6 && !*is_through && !opts.include_bottom_ops {
+                    continue;
+                }
+                if !opts.draw_milling {
+                    continue;
+                }
+                let is_thru = *is_through || *depth >= (panel.thickness - 0.15);
+                let (layer_name, aci) = resolve_milling_layer(
+                    opts,
+                    &lyr_frez_base,
+                    &lyr_widmo,
+                    *depth,
+                    is_thru,
+                );
+                let lt = if *face == 6 && !is_thru {
+                    Some("DASHED")
+                } else {
+                    None
+                };
+
+                if let Some((cx_pp, cy_pp, dia)) = *circle {
+                    if dia > 0.1 {
+                        ensure_layer(&mut layers, &layer_name, aci);
+                        let (cx, cy) = to_dxf_xy(panel, cx_pp, cy_pp);
+                        entities.push(DxfEntity::Circle {
+                            layer: layer_name,
+                            color_aci: None,
+                            linetype: lt,
+                            cx,
+                            cy,
+                            radius: dia * 0.5,
+                        });
+                    }
+                } else if contour.len() >= 2 {
+                    ensure_layer(&mut layers, &layer_name, aci);
+                    let verts = map_loop_to_dxf_vertices(panel, contour);
+                    entities.push(DxfEntity::ClosedPolyline {
+                        layer: layer_name,
+                        color_aci: None,
+                        linetype: lt,
+                        vertices: verts,
+                    });
+                }
+            }
+
+            // Podcięcie konturu zewnętrznego — kształt jest już rysowany na warstwie KONTUR (a obwiednia na GABARYT)
+            Operation::ContourCut { .. } => {}
         }
     }
 
-    // 3. Strzałka usłojenia na środku formatki (zgodnie z `panel.grain`)
+    // 3. Strzałka usłojenia na środku formatki (domyślnie włączona)
     if !opts.hide_grain_arrow && panel.grain != GrainDirection::None && l > 1.0 && w > 1.0 {
         if let Some(arrow_verts) = build_grain_arrow_dxf(l, w, panel.grain, opts) {
             ensure_layer(&mut layers, &lyr_arrow, ACI_MAGENTA);
             entities.push(DxfEntity::ClosedPolyline {
                 layer: lyr_arrow,
+                color_aci: None,
                 linetype: None,
                 vertices: arrow_verts,
             });
         }
     }
 
-    serialize_r12_dxf(&layers, &entities, l, w)
+    DxfScene {
+        width_x: l,
+        height_y: w,
+        layers,
+        entities,
+    }
+}
+
+/// Generuje kompletny plik ASCII DXF (standard R12 `AC1009`).
+pub fn render_dxf(panel: &PanelProgram, opts: &DxfExportOptions) -> String {
+    let scene = build_dxf_scene(panel, opts);
+    serialize_r12_dxf(&scene.layers, &scene.entities, scene.width_x, scene.height_y)
+}
+
+fn map_loop_to_dxf_vertices(panel: &PanelProgram, loop_pts: &[Point2]) -> Vec<DxfVertex> {
+    let dxf_pts: Vec<Point2> = loop_pts
+        .iter()
+        .map(|pt| {
+            let (dx, dy) = to_dxf_xy(panel, pt.x, pt.y);
+            Point2 {
+                x: dx,
+                y: dy,
+                radius2: pt.radius2,
+                bulge: pt.bulge,
+            }
+        })
+        .collect();
+    build_contour_vertices_dxf(&dxf_pts)
 }
 
 fn resolve_milling_layer(
@@ -501,7 +972,7 @@ pub fn is_pure_bounding_rect(outline: &[Point2], l: f64, w: f64) -> bool {
 
     for i in 0..4 {
         let p = outline[i];
-        if p.radius2.unwrap_or(0.0).abs() > 0.05 {
+        if p.radius2.unwrap_or(0.0).abs() > 0.05 || p.bulge.abs() > 1e-5 {
             return false;
         }
         min_x = min_x.min(p.x);
@@ -528,27 +999,28 @@ pub fn is_pure_bounding_rect(outline: &[Point2], l: f64, w: f64) -> bool {
         && (max_y - w).abs() <= tol
 }
 
-fn segments_from_plain_pts(pts: &[(f64, f64, Option<f64>)]) -> Vec<((f64, f64), (f64, f64))> {
-    let n = pts.len();
+fn segments_from_loop_pts(pts: &[Point2]) -> Vec<((f64, f64), (f64, f64))> {
+    let poly = tessellate_loop(pts, 12.0);
+    let n = poly.len();
     if n < 2 {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let a = pts[i];
-        let b = pts[(i + 1) % n];
-        out.push(((a.0, a.1), (b.0, b.1)));
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        out.push(((a[0], a[1]), (b[0], b[1])));
     }
     out
 }
 
-/// Rozwija wierzchołki konturu z opcjonalnymi zaokrągleniami narożników `radius2` na wierzchołki polilinii DXF z `bulge`.
-fn build_contour_vertices_with_fillets(pts: &[(f64, f64, Option<f64>)]) -> Vec<DxfVertex> {
+/// Konwertuje wierzchołki `Point2` (zarówno z bezpośrednim `bulge`, jak i z zaokrągleniem narożnika `radius2`) na `DxfVertex`.
+fn build_contour_vertices_dxf(pts: &[Point2]) -> Vec<DxfVertex> {
     let n = pts.len();
     if n < 3 {
         return pts
             .iter()
-            .map(|&(x, y, _)| DxfVertex::plain(x, y))
+            .map(|p| DxfVertex::with_bulge(p.x, p.y, p.bulge))
             .collect();
     }
 
@@ -558,30 +1030,34 @@ fn build_contour_vertices_with_fillets(pts: &[(f64, f64, Option<f64>)]) -> Vec<D
         let cur = pts[i];
         let next = pts[(i + 1) % n];
 
-        let r = cur.2.unwrap_or(0.0).abs();
-        if r <= 0.05 {
-            out.push(DxfVertex::plain(cur.0, cur.1));
+        if cur.bulge.abs() > 1e-6 {
+            out.push(DxfVertex::with_bulge(cur.x, cur.y, cur.bulge));
             continue;
         }
 
-        let v_in = (prev.0 - cur.0, prev.1 - cur.1);
-        let v_out = (next.0 - cur.0, next.1 - cur.1);
-        let len_in = (v_in.0 * v_in.0 + v_in.1 * v_in.1).sqrt();
-        let len_out = (v_out.0 * v_out.0 + v_out.1 * v_out.1).sqrt();
+        let r = cur.radius2.unwrap_or(0.0).abs();
+        if r <= 0.05 {
+            out.push(DxfVertex::plain(cur.x, cur.y));
+            continue;
+        }
+
+        let v_in = (prev.x - cur.x, prev.y - cur.y);
+        let v_out = (next.x - cur.x, next.y - cur.y);
+        let len_in = v_in.0.hypot(v_in.1);
+        let len_out = v_out.0.hypot(v_out.1);
 
         if len_in < 1e-4 || len_out < 1e-4 {
-            out.push(DxfVertex::plain(cur.0, cur.1));
+            out.push(DxfVertex::plain(cur.x, cur.y));
             continue;
         }
 
         let u_in = (v_in.0 / len_in, v_in.1 / len_in);
         let u_out = (v_out.0 / len_out, v_out.1 / len_out);
 
-        // Kąt wewnętrzny między u_in a u_out:
         let dot = (u_in.0 * u_out.0 + u_in.1 * u_out.1).clamp(-1.0, 1.0);
-        let alpha = dot.acos(); // (0..PI)
+        let alpha = dot.acos();
         if alpha < 0.05 || (std::f64::consts::PI - alpha) < 0.05 {
-            out.push(DxfVertex::plain(cur.0, cur.1));
+            out.push(DxfVertex::plain(cur.x, cur.y));
             continue;
         }
 
@@ -589,33 +1065,27 @@ fn build_contour_vertices_with_fillets(pts: &[(f64, f64, Option<f64>)]) -> Vec<D
         let max_tan = len_in.min(len_out) * 0.49;
         let tan_dist = (r / half_alpha.tan()).min(max_tan);
         if tan_dist <= 0.02 {
-            out.push(DxfVertex::plain(cur.0, cur.1));
+            out.push(DxfVertex::plain(cur.x, cur.y));
             continue;
         }
 
-        let p_start = (cur.0 + u_in.0 * tan_dist, cur.1 + u_in.1 * tan_dist);
-        let p_end = (cur.0 + u_out.0 * tan_dist, cur.1 + u_out.1 * tan_dist);
+        let p_start = (cur.x + u_in.0 * tan_dist, cur.y + u_in.1 * tan_dist);
+        let p_end = (cur.x + u_out.0 * tan_dist, cur.y + u_out.1 * tan_dist);
 
-        // Kąt środkowy łuku = PI - alpha. Kierunek skrętu od wektora (-u_in) do u_out:
         let dir_before = (-u_in.0, -u_in.1);
         let cross = dir_before.0 * u_out.1 - dir_before.1 * u_out.0;
         let sweep = std::f64::consts::PI - alpha;
         let sign = if cross >= 0.0 { 1.0 } else { -1.0 };
         let bulge = sign * (sweep * 0.25).tan();
 
-        out.push(DxfVertex {
-            x: p_start.0,
-            y: p_start.1,
-            bulge,
-        });
+        out.push(DxfVertex::with_bulge(p_start.0, p_start.1, bulge));
         out.push(DxfVertex::plain(p_end.0, p_end.1));
     }
 
     out
 }
 
-/// Buduje prostokąt otworu bocznego (`WIERCENIE_BOK`) przyklejony jednym bokiem do krawędzi konturu rozkroju
-/// (dokładny odpowiednik `WyciagnijOtworyWKrawedziach` + `PrzyklejBokOtworuDoKonturu` z `StepDoDXF_bSolid.bas`).
+/// Buduje prostokąt otworu bocznego (`WIERCENIE_BOK`) przyklejony jednym bokiem do krawędzi konturu rozkroju.
 fn build_side_hole_rect_dxf(
     panel: &PanelProgram,
     face: u8,
@@ -625,12 +1095,11 @@ fn build_side_hole_rect_dxf(
     depth: f64,
     contour_segments_dxf: &[((f64, f64), (f64, f64))],
 ) -> Option<Vec<DxfVertex>> {
-    // Punkt wejścia i punkt dna w układzie `PanelProgram`, następnie konwersja do DXF:
     let (p_entry_pp, p_inner_pp) = match face {
-        4 => ((x, y), (x + depth, y)), // Prawa krawędź DXF (X_dxf = L -> L - depth)
-        3 => ((x, y), (x - depth, y)), // Lewa krawędź DXF (X_dxf = 0 -> depth)
-        2 => ((x, y), (x, y + depth)), // Górna krawędź DXF (Y_dxf = W -> W - depth)
-        1 => ((x, y), (x, y - depth)), // Dolna krawędź DXF (Y_dxf = 0 -> depth)
+        4 => ((x, y), (x + depth, y)),
+        3 => ((x, y), (x - depth, y)),
+        2 => ((x, y), (x, y + depth)),
+        1 => ((x, y), (x, y - depth)),
         _ => return None,
     };
 
@@ -639,14 +1108,13 @@ fn build_side_hole_rect_dxf(
 
     let dx = x2 - x1;
     let dy = y2 - y1;
-    let len = (dx * dx + dy * dy).sqrt();
+    let len = dx.hypot(dy);
     if len <= 0.2 {
         return None;
     }
     let ux = dx / len;
     let uy = dy / len;
 
-    // Przyklejenie boku wejściowego `(x1, y1)` do najbliższego przecięcia osi z konturem rozkroju (maks. 25 mm):
     const MAX_SNAP_DIST: f64 = 25.0;
     let mut best_dist = f64::INFINITY;
     let mut best_t = 0.0_f64;
@@ -654,7 +1122,6 @@ fn build_side_hole_rect_dxf(
     for &(seg_a, seg_b) in contour_segments_dxf {
         if let Some(t_hit) = intersect_ray_line_with_segment(x1, y1, ux, uy, seg_a, seg_b) {
             let d = t_hit.abs();
-            // Po przyklejeniu długość otworu `(len - t_hit)` musi pozostać dodatnia (> 0.5 mm)
             if d < best_dist && d <= MAX_SNAP_DIST && (len - t_hit) > 0.5 {
                 best_dist = d;
                 best_t = t_hit;
@@ -694,10 +1161,10 @@ fn build_edge_lamello_arc_dxf(
     let bulge = (th * 0.5).tan();
 
     let (p_entry_pp, p_inner_pp) = match face {
-        4 => ((x, y), (x + h, y)), // Prawa krawędź DXF -> w głąb w lewo (-X)
-        3 => ((x, y), (x - h, y)), // Lewa krawędź DXF -> w głąb w prawo (+X)
-        2 => ((x, y), (x, y + h)), // Górna krawędź DXF -> w głąb w dół (-Y)
-        1 => ((x, y), (x, y - h)), // Dolna krawędź DXF -> w głąb w górę (+Y)
+        4 => ((x, y), (x + h, y)),
+        3 => ((x, y), (x - h, y)),
+        2 => ((x, y), (x, y + h)),
+        1 => ((x, y), (x, y - h)),
         _ => return None,
     };
 
@@ -705,15 +1172,13 @@ fn build_edge_lamello_arc_dxf(
     let (ix_pt, iy_pt) = to_dxf_xy(panel, p_inner_pp.0, p_inner_pp.1);
     let dx = ix_pt - mx;
     let dy = iy_pt - my;
-    let len = (dx * dx + dy * dy).sqrt();
+    let len = dx.hypot(dy);
     if len <= 0.2 {
         return None;
     }
-    // Wektor jednostkowy `I = (ix, iy)` skierowany do wewnątrz formatki
     let ix = dx / len;
     let iy = dy / len;
 
-    // Przyklejenie środka cięciwy do krawędzi konturu rozkroju (maks. 25 mm):
     const MAX_SNAP_DIST: f64 = 25.0;
     let mut best_dist = f64::INFINITY;
     let mut best_t = 0.0_f64;
@@ -731,8 +1196,6 @@ fn build_edge_lamello_arc_dxf(
         my += best_t * iy;
     }
 
-    // Wektor styczny `T = (iy, -ix)` wzdłuż krawędzi:
-    // Od P1 = M + half_chord * T do P2 = M - half_chord * T łuk CCW (`bulge > 0`) wygina się dokładnie w stronę `M + h * I`!
     let tx = iy;
     let ty = -ix;
 
@@ -752,23 +1215,22 @@ fn build_face_lamello_bone_dxf(cx: f64, cy: f64, axis_along_x: bool) -> Vec<DxfV
     let p14 = crate::lamello_p14::P14::default();
     let l = crate::lamello_p14::chord(p14.cutter_d * 0.5, p14.face_depth);
     let h = l * 0.5;
-    let nw = p14.sock_w * 0.5; // 3.5 mm
-    let e2 = p14.end_w * 0.5; // 5.0 mm
-    let el = p14.end_len; // 7.0 mm
-    let r = p14.end_r.min(el).min(e2); // 5.0 mm
+    let nw = p14.sock_w * 0.5;
+    let e2 = p14.end_w * 0.5;
+    let el = p14.end_len;
+    let r = p14.end_r.min(el).min(e2);
 
-    // 12 wierzchołków CCW w układzie lokalnym `(a, b)` z dwoma idealnymi półkolami `bulge = +1.0` na końcach:
     let local: [(f64, f64, f64); 12] = [
         (-h + el, -nw, 0.0),
         (h - el, -nw, 0.0),
         (h - el, -e2, 0.0),
-        (h - r, -e2, 1.0), // półkole prawego końca przez (h, 0)
+        (h - r, -e2, 1.0),
         (h - r, e2, 0.0),
         (h - el, e2, 0.0),
         (h - el, nw, 0.0),
         (-h + el, nw, 0.0),
         (-h + el, e2, 0.0),
-        (-h + r, e2, 1.0), // półkole lewego końca przez (-h, 0)
+        (-h + r, e2, 1.0),
         (-h + r, -e2, 0.0),
         (-h + el, -e2, 0.0),
     ];
@@ -776,7 +1238,6 @@ fn build_face_lamello_bone_dxf(cx: f64, cy: f64, axis_along_x: bool) -> Vec<DxfV
     local
         .into_iter()
         .map(|(a, b, bulge)| {
-            // Obie macierze mają wyznacznik +1, więc znak `bulge` (CCW) zostaje zachowany bez odwrócenia!
             let (dx, dy) = if axis_along_x {
                 (cx + a, cy + b)
             } else {
@@ -821,16 +1282,14 @@ fn build_groove_rect_dxf(
     width: f64,
     tool_offset: &str,
 ) -> Option<Vec<DxfVertex>> {
-    // Wyznaczamy lewą i prawą krawędź rowka najpierw w układzie `PanelProgram`, a potem mapujemy przez `to_dxf_xy`.
     let dx = end_x - x;
     let dy = end_y - y;
-    let len = (dx * dx + dy * dy).sqrt();
+    let len = dx.hypot(dy);
     if len <= 0.1 {
         return None;
     }
     let ux = dx / len;
     let uy = dy / len;
-    // Wektor normalny w lewo względem kierunku ruchu w układzie `PanelProgram`:
     let nx = -uy;
     let ny = ux;
 
@@ -858,8 +1317,6 @@ fn build_groove_rect_dxf(
     )
 }
 
-/// Rysuje symetryczną strzałkę usłojenia o stałej proporcji `1.5 : 1` na środku formatki
-/// (adaptacja `NarysujStrzalkeNaSrodku` z obsługą `GrainDirection::Length` -> `+X` oraz `GrainDirection::Width` -> `+Y`).
 fn build_grain_arrow_dxf(
     d_x: f64,
     d_y: f64,
@@ -895,7 +1352,6 @@ fn build_grain_arrow_dxf(
 
     const RATIO_LEN_TO_WIDTH: f64 = 1.5;
 
-    // Wymiar wzdłużny (`along_dim`) i poprzeczny (`cross_dim`) zależnie od kierunku usłojenia:
     let (along_dim, cross_dim) = match grain {
         GrainDirection::Length => (d_x, d_y),
         GrainDirection::Width => (d_y, d_x),
@@ -935,7 +1391,6 @@ fn build_grain_arrow_dxf(
     let b_shaft = h_shaft * 0.5;
     let b_head = h_head * 0.5;
 
-    // 7 unikalnych wierzchołków w układzie lokalnym `(a, b)`, gdzie `a` to kierunek grotu:
     let local_pts = [
         (a_start, -b_shaft),
         (a_neck, -b_shaft),
@@ -1009,13 +1464,21 @@ fn serialize_r12_dxf(
         match ent {
             DxfEntity::Circle {
                 layer,
+                color_aci,
+                linetype,
                 cx,
                 cy,
                 radius,
             } => {
+                out.push_str(&format!("0\r\nCIRCLE\r\n8\r\n{}\r\n", layer));
+                if let Some(c) = color_aci {
+                    out.push_str(&format!("62\r\n{}\r\n", c));
+                }
+                if let Some(lt) = linetype {
+                    out.push_str(&format!("6\r\n{}\r\n", lt));
+                }
                 out.push_str(&format!(
-                    "0\r\nCIRCLE\r\n8\r\n{}\r\n10\r\n{}\r\n20\r\n{}\r\n30\r\n0.0\r\n40\r\n{}\r\n",
-                    layer,
+                    "10\r\n{}\r\n20\r\n{}\r\n30\r\n0.0\r\n40\r\n{}\r\n",
                     fmt_dxf(*cx),
                     fmt_dxf(*cy),
                     fmt_dxf(*radius)
@@ -1023,23 +1486,51 @@ fn serialize_r12_dxf(
             }
             DxfEntity::ClosedPolyline {
                 layer,
+                color_aci,
                 linetype,
                 vertices,
             } => {
                 if vertices.len() < 2 {
                     continue;
                 }
-                if let Some(lt) = linetype {
-                    out.push_str(&format!(
-                        "0\r\nPOLYLINE\r\n8\r\n{}\r\n6\r\n{}\r\n66\r\n1\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n70\r\n1\r\n",
-                        layer, lt
-                    ));
-                } else {
-                    out.push_str(&format!(
-                        "0\r\nPOLYLINE\r\n8\r\n{}\r\n66\r\n1\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n70\r\n1\r\n",
-                        layer
-                    ));
+                out.push_str(&format!("0\r\nPOLYLINE\r\n8\r\n{}\r\n", layer));
+                if let Some(c) = color_aci {
+                    out.push_str(&format!("62\r\n{}\r\n", c));
                 }
+                if let Some(lt) = linetype {
+                    out.push_str(&format!("6\r\n{}\r\n", lt));
+                }
+                out.push_str("66\r\n1\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n70\r\n1\r\n");
+                for v in vertices {
+                    out.push_str(&format!(
+                        "0\r\nVERTEX\r\n8\r\n{}\r\n10\r\n{}\r\n20\r\n{}\r\n30\r\n0.0\r\n",
+                        layer,
+                        fmt_dxf(v.x),
+                        fmt_dxf(v.y)
+                    ));
+                    if v.bulge.abs() > 1e-6 {
+                        out.push_str(&format!("42\r\n{}\r\n", fmt_dxf(v.bulge)));
+                    }
+                }
+                out.push_str(&format!("0\r\nSEQEND\r\n8\r\n{}\r\n", layer));
+            }
+            DxfEntity::OpenPolyline {
+                layer,
+                color_aci,
+                linetype,
+                vertices,
+            } => {
+                if vertices.len() < 2 {
+                    continue;
+                }
+                out.push_str(&format!("0\r\nPOLYLINE\r\n8\r\n{}\r\n", layer));
+                if let Some(c) = color_aci {
+                    out.push_str(&format!("62\r\n{}\r\n", c));
+                }
+                if let Some(lt) = linetype {
+                    out.push_str(&format!("6\r\n{}\r\n", lt));
+                }
+                out.push_str("66\r\n1\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n70\r\n0\r\n");
                 for v in vertices {
                     out.push_str(&format!(
                         "0\r\nVERTEX\r\n8\r\n{}\r\n10\r\n{}\r\n20\r\n{}\r\n30\r\n0.0\r\n",
@@ -1062,7 +1553,7 @@ fn serialize_r12_dxf(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::EdgeBanding;
+    use crate::model::{EdgeBanding, make_circle_loop};
 
     fn sample_panel() -> PanelProgram {
         PanelProgram {
@@ -1080,7 +1571,6 @@ mod tests {
                 Point2::new(600.0, 0.0),
             ],
             operations: vec![
-                // Wiercenie <= 36 mm nieprzelotowe (d=12)
                 Operation::VerticalDrill {
                     face: 5,
                     x: 100.0,
@@ -1089,16 +1579,14 @@ mod tests {
                     depth: 12.0,
                     is_through: false,
                 },
-                // Duży otwór > 36 mm (Ø40 przelotowy -> FREZOWANIE)
-                Operation::VerticalDrill {
+                Operation::MillPocket {
                     face: 5,
-                    x: 300.0,
-                    y: 200.0,
-                    diameter: 40.0,
                     depth: 18.0,
                     is_through: true,
+                    circle: Some((300.0, 200.0, 60.0)),
+                    contour: make_circle_loop(300.0, 200.0, 30.0),
+                    mill_config: Default::default(),
                 },
-                // Otwór boczny na prawym boku (Face 4: x=0 w PanelProgram -> X_dxf = 600)
                 Operation::HorizontalDrill {
                     face: 4,
                     x: 0.0,
@@ -1107,7 +1595,6 @@ mod tests {
                     diameter: 8.0,
                     depth: 30.0,
                 },
-                // Nuta wzdłuż X
                 Operation::Groove {
                     face: 5,
                     x: 0.0,
@@ -1119,6 +1606,9 @@ mod tests {
                     depth: 6.5,
                     width: 4.0,
                     tool_offset: "中".into(),
+                    is_rabbet: false,
+                    prefer_saw: true,
+                    mill_config: Default::default(),
                 },
             ],
             edges: EdgeBanding::default(),
@@ -1130,35 +1620,38 @@ mod tests {
     #[test]
     fn test_bsolid_layers_and_coordinates() {
         let panel = sample_panel();
-        let opts = DxfExportOptions::default();
+        let mut opts = DxfExportOptions::default();
+        opts.depth_layers = false;
         let dxf = render_dxf(&panel, &opts);
 
         assert!(dxf.contains("AC1009"));
-        assert!(dxf.contains("\r\nROZKROJ\r\n"));
+        assert!(dxf.contains("\r\nGABARYT\r\n"));
+        assert!(dxf.contains("\r\nKONTUR\r\n"));
         assert!(dxf.contains("\r\nWIERCENIE\r\n"));
         assert!(dxf.contains("\r\nFREZOWANIE\r\n"));
+        assert!(dxf.contains("\r\nNUTOWANIE\r\n"));
         assert!(dxf.contains("\r\nWIERCENIE_BOK\r\n"));
         assert!(dxf.contains("\r\nSTRZALKA\r\n"));
 
-        // Otwór pionowy (x=100, y=50) w PanelProgram -> w DXF (600 - 100 = 500, 400 - 50 = 350), promień 4.0
         assert!(
             dxf.contains("0\r\nCIRCLE\r\n8\r\nWIERCENIE\r\n10\r\n500.0\r\n20\r\n350.0\r\n30\r\n0.0\r\n40\r\n4.0\r\n")
         );
-        // Otwór Ø40 -> na warstwie FREZOWANIE, promień 20.0
         assert!(
-            dxf.contains("0\r\nCIRCLE\r\n8\r\nFREZOWANIE\r\n10\r\n300.0\r\n20\r\n200.0\r\n30\r\n0.0\r\n40\r\n20.0\r\n")
+            dxf.contains("0\r\nCIRCLE\r\n8\r\nFREZOWANIE\r\n10\r\n300.0\r\n20\r\n200.0\r\n30\r\n0.0\r\n40\r\n30.0\r\n")
         );
     }
 
     #[test]
-    fn test_depth_layers_gw_gf() {
+    fn test_depth_layers_gw_gf_default_enabled() {
         let panel = sample_panel();
-        let mut opts = DxfExportOptions::default();
-        opts.depth_layers = true;
+        let opts = DxfExportOptions::default();
+        assert!(opts.depth_layers);
         let dxf = render_dxf(&panel, &opts);
 
         assert!(dxf.contains("\r\nWiercenie GW12\r\n"));
-        assert!(dxf.contains("\r\nFrezowanie GF6.5\r\n"));
+        assert!(dxf.contains("\r\nNutowanie GF6.5\r\n"));
+        // Przelotowy Ø60 trafia na główną warstwę FREZOWANIE (bez sufiksu GF)
+        assert!(dxf.contains("0\r\nCIRCLE\r\n8\r\nFREZOWANIE\r\n"));
     }
 
     #[test]
@@ -1166,16 +1659,13 @@ mod tests {
         let mut panel = sample_panel();
         let opts = DxfExportOptions::default();
 
-        // 1. GrainDirection::Length -> strzałka skierowana w +X: L = min(240, 600*0.4) = 240 -> grot w (300 + 120 = 420, 200)
         let dxf_l = render_dxf(&panel, &opts);
         assert!(dxf_l.contains("0\r\nVERTEX\r\n8\r\nSTRZALKA\r\n10\r\n420.0\r\n20\r\n200.0\r\n"));
 
-        // 2. Brak usłojenia -> brak warstwy STRZALKA
         panel.grain = GrainDirection::None;
         let dxf_none = render_dxf(&panel, &opts);
         assert!(!dxf_none.contains("\r\nSTRZALKA\r\n"));
 
-        // 3. GrainDirection::Width -> strzałka skierowana w +Y: max_allowed_len = 400*0.4 = 160 -> grot w (300, 200 + 80 = 280)
         panel.grain = GrainDirection::Width;
         let dxf_w = render_dxf(&panel, &opts);
         assert!(dxf_w.contains("\r\nSTRZALKA\r\n"));
@@ -1183,10 +1673,9 @@ mod tests {
     }
 
     #[test]
-    fn test_non_rect_outline_split_in_rect_format_mode() {
+    fn test_dual_contour_layers_gabaryt_and_kontur() {
         let mut panel = sample_panel();
         panel.operations.clear();
-        // Kształt L: 6 wierzchołków
         panel.outline = vec![
             Point2::new(0.0, 0.0),
             Point2::new(300.0, 0.0),
@@ -1196,29 +1685,18 @@ mod tests {
             Point2::new(0.0, 400.0),
         ];
 
-        let opts_rect = DxfExportOptions {
-            contour_mode: DxfContourMode::RectFormat,
-            ..DxfExportOptions::default()
-        };
-        let dxf_rect = render_dxf(&panel, &opts_rect);
-        // W trybie RectFormat gabaryt jest na ROZKROJ, a kształt L trafia na FREZOWANIE:
-        assert!(dxf_rect.contains("0\r\nPOLYLINE\r\n8\r\nROZKROJ\r\n"));
-        assert!(dxf_rect.contains("0\r\nPOLYLINE\r\n8\r\nFREZOWANIE\r\n"));
-
-        let opts_step = DxfExportOptions {
-            contour_mode: DxfContourMode::StepOutline,
-            ..DxfExportOptions::default()
-        };
-        let dxf_step = render_dxf(&panel, &opts_step);
-        assert!(dxf_step.contains("0\r\nPOLYLINE\r\n8\r\nROZKROJ\r\n"));
-        assert!(!dxf_step.contains("0\r\nPOLYLINE\r\n8\r\nFREZOWANIE\r\n"));
+        let opts = DxfExportOptions::default();
+        let dxf = render_dxf(&panel, &opts);
+        // Obie warstwy konturu są obecne: prostokątny GABARYT oraz rzeczywisty KONTUR (bez dublowania na FREZOWANIE)
+        assert!(dxf.contains("0\r\nPOLYLINE\r\n8\r\nGABARYT\r\n"));
+        assert!(dxf.contains("0\r\nPOLYLINE\r\n8\r\nKONTUR\r\n"));
+        assert!(!dxf.contains("0\r\nPOLYLINE\r\n8\r\nFREZOWANIE\r\n"));
     }
 
     #[test]
     fn test_lamello_bok_arc_and_lamello_pow_bone_layers() {
         let mut panel = sample_panel();
         panel.operations = vec![
-            // Gniazdo w krawędzi lewej (Face 3: x=600 w PanelProgram -> X_dxf = 0, w głąb +X do 14 mm)
             Operation::LamelloP14 {
                 face: 3,
                 direction: 'Y',
@@ -1229,7 +1707,6 @@ mod tests {
                 width: 10.15,
                 max_depth: 14.0,
             },
-            // Gniazdo powierzchniowe na górze (Face 5)
             Operation::LamelloP14 {
                 face: 5,
                 direction: 'Y',
@@ -1240,7 +1717,6 @@ mod tests {
                 width: 9.8,
                 max_depth: 14.0,
             },
-            // Gniazdo powierzchniowe na dole (Face 6 -> przerywane DASHED na LAMELLO_POW)
             Operation::LamelloP14 {
                 face: 6,
                 direction: 'Y',
@@ -1258,15 +1734,12 @@ mod tests {
 
         assert!(dxf.contains("\r\nLAMELLO_BOK\r\n"));
         assert!(dxf.contains("\r\nLAMELLO_POW\r\n"));
-        // Łuk gniazda krawędziowego ma bulge (kod 42)
         assert!(dxf.contains("0\r\nPOLYLINE\r\n8\r\nLAMELLO_BOK\r\n"));
         assert!(dxf.contains("\r\n42\r\n"));
-        // Kształt kości ma półkola z bulge = 1.0, a dolne gniazdo ma LTYPE = DASHED
         assert!(dxf.contains("0\r\nPOLYLINE\r\n8\r\nLAMELLO_POW\r\n66\r\n1\r\n"));
         assert!(dxf.contains("0\r\nPOLYLINE\r\n8\r\nLAMELLO_POW\r\n6\r\nDASHED\r\n"));
         assert!(dxf.contains("42\r\n1.0\r\n"));
 
-        // Sprawdźmy matematyczny środek łuku dla krawędzi Face 3 (X_dxf = 0, Y_dxf = 200, w głąb +X = 14 mm):
         let verts = build_edge_lamello_arc_dxf(&panel, 3, 600.0, 200.0, 14.0, &[((0.0, 0.0), (0.0, 400.0))]).unwrap();
         assert_eq!(verts.len(), 2);
         let p1 = verts[0];
@@ -1274,10 +1747,50 @@ mod tests {
         assert!(p1.x.abs() < 1e-6 && p2.x.abs() < 1e-6);
         let dx = p2.x - p1.x;
         let dy = p2.y - p1.y;
-        // Środek łuku CCW w DXF: M + (bulge/2) * (dy, -dx)
         let arc_mid_x = 0.5 * (p1.x + p2.x) + 0.5 * p1.bulge * dy;
         let arc_mid_y = 0.5 * (p1.y + p2.y) + 0.5 * p1.bulge * (-dx);
         assert!((arc_mid_x - 14.0).abs() < 1e-6);
         assert!((arc_mid_y - 200.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_dxf_scene_layers_colors_and_arc_tessellation() {
+        let mut panel = sample_panel();
+        panel.operations.push(Operation::VerticalDrill {
+            face: 6,
+            x: 150.0,
+            y: 120.0,
+            diameter: 10.0,
+            depth: 11.0,
+            is_through: false,
+        });
+        let opts = DxfExportOptions::default();
+        let scene = build_dxf_scene(&panel, &opts);
+
+        assert!((scene.width_x - 600.0).abs() < 1e-6);
+        assert!((scene.height_y - 400.0).abs() < 1e-6);
+        // Sprawdź przypisanie standardowych kolorów ACI dla obu warstw konturu (GABARYT + KONTUR) oraz NUTOWANIE
+        let gab = scene.layers.iter().find(|l| l.name == "GABARYT").unwrap();
+        assert_eq!(gab.color_aci, ACI_GABARYT);
+        let kon = scene.layers.iter().find(|l| l.name == "KONTUR").unwrap();
+        assert_eq!(kon.color_aci, ACI_RED);
+        assert_eq!(aci_to_rgb(kon.color_aci), [244, 72, 72]);
+        let nut = scene
+            .layers
+            .iter()
+            .find(|l| l.name == "Nutowanie GF6.5")
+            .unwrap();
+        assert_eq!(nut.color_aci, ACI_NUTOWANIE);
+
+        // Otwór od dołu (Face 6) ma is_dashed() == true
+        assert!(scene.entities.iter().any(|e| e.is_dashed()));
+
+        // Teselacja półkola z bulge = 1.0 przechodzi przez wierzchołek promienia
+        let verts = vec![
+            DxfVertex::with_bulge(0.0, -10.0, 1.0),
+            DxfVertex::plain(0.0, 10.0),
+        ];
+        let poly = tessellate_dxf_polyline(&verts, 10.0);
+        assert!(poly.iter().any(|q| (q[0] - 10.0).abs() < 0.05 && q[1].abs() < 0.05));
     }
 }

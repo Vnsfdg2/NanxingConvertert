@@ -1,4 +1,9 @@
-use crate::model::{ConvertOptions, EdgeBanding, GrainDirection, Operation, PanelProgram, Point2};
+use crate::mill_planner::reverse_open_chain_after_reflection;
+use crate::model::{
+    ConvertOptions, EdgeBanding, GrainDirection, Operation, PanelProgram, Point2,
+    groove_can_use_saw_width, groove_uses_saw_blade, reverse_loop_after_reflection,
+    tessellate_loop,
+};
 
 /// Transformacje orientacji formatki na stole 6-stronnej wiertarki Nanxing
 /// (układ podglądu: punkt (0,0) w prawym górnym narożniku przy bolcu, łapy u góry Y=0).
@@ -56,7 +61,6 @@ pub fn push_simplified_transform(steps: &mut Vec<PanelTransform>, next: PanelTra
         }
     }
     steps.push(next);
-    // 4 obroty o 90° w tę samą stronę = pełne 360° (powrót)
     if steps.len() >= 4 {
         let n = steps.len();
         if steps[n - 4..]
@@ -130,20 +134,22 @@ pub fn apply_panel_transform(
         }
     };
 
-    let map_side_face = |f: u8| -> u8 {
+    // Mapa dla operacji <Machining Face="1..4">:
+    // 1 = Tył/Dół ekranu (Y = W), 2 = Przód/Góra ekranu (Y = 0), 3 = Lewo ekranu (X = L), 4 = Prawo ekranu (X = 0)
+    let map_machining_side_face = |f: u8| -> u8 {
         match xf {
             PanelTransform::Rotate90Plus => match f {
-                2 => 4, // Góra -> Prawo
-                4 => 1, // Prawo -> Dół
-                1 => 3, // Dół -> Lewo
-                3 => 2, // Lewo -> Góra
+                2 => 4, // Góra (Y=0) -> Prawo (X=0)
+                4 => 1, // Prawo (X=0) -> Dół (Y=W)
+                1 => 3, // Dół (Y=W) -> Lewo (X=L)
+                3 => 2, // Lewo (X=L) -> Góra (Y=0)
                 other => other,
             },
             PanelTransform::Rotate90Minus => match f {
-                2 => 3, // Góra -> Lewo
-                3 => 1, // Lewo -> Dół
-                1 => 4, // Dół -> Prawo
-                4 => 2, // Prawo -> Góra
+                2 => 3, // Góra (Y=0) -> Lewo (X=L)
+                3 => 1, // Lewo (X=L) -> Dół (Y=W)
+                1 => 4, // Dół (Y=W) -> Prawo (X=0)
+                4 => 2, // Prawo (X=0) -> Góra (Y=0)
                 other => other,
             },
             PanelTransform::MirrorTopBottom | PanelTransform::FlipUpsideDown => match f {
@@ -159,6 +165,24 @@ pub fn apply_panel_transform(
         }
     };
 
+    let is_reflection = matches!(
+        xf,
+        PanelTransform::MirrorTopBottom
+            | PanelTransform::MirrorLeftRight
+            | PanelTransform::FlipUpsideDown
+    );
+
+    let transform_loop = |pts: &mut Vec<Point2>| {
+        for p in pts.iter_mut() {
+            let (nx, ny) = map_xy(p.x, p.y);
+            p.x = clean_zero(nx);
+            p.y = clean_zero(ny);
+        }
+        if is_reflection {
+            reverse_loop_after_reflection(pts);
+        }
+    };
+
     // 1. Wymiary i usłojenie
     if matches!(xf, PanelTransform::Rotate90Plus | PanelTransform::Rotate90Minus) {
         panel.length = old_w;
@@ -171,25 +195,13 @@ pub fn apply_panel_transform(
     }
 
     // 2. Kontur <Outline>
-    for p in &mut panel.outline {
-        let (nx, ny) = map_xy(p.x, p.y);
-        p.x = clean_zero(nx);
-        p.y = clean_zero(ny);
-    }
-    if matches!(
-        xf,
-        PanelTransform::MirrorTopBottom
-            | PanelTransform::MirrorLeftRight
-            | PanelTransform::FlipUpsideDown
-    ) {
-        panel.outline.reverse();
-    }
+    transform_loop(&mut panel.outline);
 
     // 3. Obrzeża <EdgeGroup> (1=Dół, 2=Góra, 3=Lewo, 4=Prawo)
     let old_edges = panel.edges.clone();
     let mut new_edges = EdgeBanding::default();
     for old_f in 1..=4u8 {
-        let new_f = map_side_face(old_f);
+        let new_f = map_machining_side_face(old_f);
         new_edges.set(new_f, old_edges.get(old_f));
     }
     panel.edges = new_edges;
@@ -198,7 +210,7 @@ pub fn apply_panel_transform(
         let old_m = *m;
         let mut new_m = [false; 4];
         for old_f in 1..=4u8 {
-            let new_f = map_side_face(old_f);
+            let new_f = map_machining_side_face(old_f);
             new_m[(new_f - 1) as usize] = old_m[(old_f - 1) as usize];
         }
         *m = new_m;
@@ -216,7 +228,7 @@ pub fn apply_panel_transform(
                 let (nx, ny) = map_xy(*x, *y);
                 *x = clean_zero(nx);
                 *y = clean_zero(ny);
-                *face = map_side_face(*face);
+                *face = map_machining_side_face(*face);
                 if flip_z {
                     *z = clean_zero(t - *z);
                 }
@@ -250,13 +262,40 @@ pub fn apply_panel_transform(
                     *direction = if *direction == 'X' { 'Y' } else { 'X' };
                 }
                 if (1..=4).contains(face) {
-                    *face = map_side_face(*face);
+                    *face = map_machining_side_face(*face);
                     if flip_z {
                         *z = clean_zero(t - *z);
                     }
                 } else if flip_z {
                     *face = if *face == 5 { 6 } else { 5 };
                     *z = if *face == 5 { t } else { 0.0 };
+                }
+            }
+            Operation::LamelloCabineo {
+                face,
+                edge_face,
+                x,
+                y,
+                drills,
+                body_contour,
+                collar_contour,
+                ..
+            } => {
+                let (nx, ny) = map_xy(*x, *y);
+                *x = clean_zero(nx);
+                *y = clean_zero(ny);
+                *edge_face = map_machining_side_face(*edge_face);
+                if flip_z {
+                    *face = if *face == 5 { 6 } else { 5 };
+                }
+                for d in drills.iter_mut() {
+                    let (dx, dy) = map_xy(d.0, d.1);
+                    d.0 = clean_zero(dx);
+                    d.1 = clean_zero(dy);
+                }
+                transform_loop(body_contour);
+                if !collar_contour.is_empty() {
+                    transform_loop(collar_contour);
                 }
             }
             Operation::Groove {
@@ -279,6 +318,49 @@ pub fn apply_panel_transform(
                     *face = if *face == 5 { 6 } else { 5 };
                     *z = clean_zero(t - *z);
                     *end_z = clean_zero(t - *end_z);
+                }
+            }
+            Operation::MillPocket {
+                face,
+                is_through,
+                circle,
+                contour,
+                ..
+            } => {
+                if flip_z && !*is_through {
+                    *face = if *face == 5 { 6 } else { 5 };
+                }
+                if let Some((cx, cy, _)) = circle.as_mut() {
+                    let (ncx, ncy) = map_xy(*cx, *cy);
+                    *cx = clean_zero(ncx);
+                    *cy = clean_zero(ncy);
+                }
+                transform_loop(contour);
+            }
+            Operation::ContourCut {
+                chain,
+                entry_edge_face,
+                exit_edge_face,
+                scrap_poly,
+                ..
+            } => {
+                for p in chain.iter_mut() {
+                    let (nx, ny) = map_xy(p.x, p.y);
+                    p.x = clean_zero(nx);
+                    p.y = clean_zero(ny);
+                }
+                let mapped_entry = map_machining_side_face(*entry_edge_face);
+                let mapped_exit = map_machining_side_face(*exit_edge_face);
+                if is_reflection {
+                    reverse_open_chain_after_reflection(chain);
+                    *entry_edge_face = mapped_exit;
+                    *exit_edge_face = mapped_entry;
+                } else {
+                    *entry_edge_face = mapped_entry;
+                    *exit_edge_face = mapped_exit;
+                }
+                if !scrap_poly.is_empty() {
+                    transform_loop(scrap_poly);
                 }
             }
         }
@@ -321,36 +403,83 @@ pub fn recompute_panel_warnings(panel: &mut PanelProgram, opts: &ConvertOptions)
         .count();
     let other_ops_cnt = panel.operations.len().saturating_sub(f6_lamello_cnt);
 
-    // Ostrzegaj wyłącznie wtedy, gdy formatka ma TYLKO gniazda od spodu i żadnych innych operacji
-    // (przy dwustronnym Lamello program automatycznie dzieli obróbkę na 2 przejścia SCX bez zbędnego alarmu).
     if f6_lamello_cnt > 0 && other_ops_cnt == 0 {
         panel.warnings.push(
             "UWAGA: Gniazda powierzchniowe Lamello P14 są od spodu (Face 6) — obróć formatkę do góry nogami.".to_string(),
         );
     }
 
-    let has_bad_groove = panel.operations.iter().any(|o| {
-        if let Operation::Groove { y, end_y, .. } = *o {
-            (end_y - y).abs() > 0.05
-        } else {
-            false
+    let mut narrow_nut_warn = false;
+    let mut y_nut_warn = false;
+    let mut f6_saw_warn = false;
+    let mut f6_cabineo_warn = false;
+
+    for op in &panel.operations {
+        match *op {
+            Operation::Groove {
+                face,
+                y,
+                end_y,
+                width,
+                is_rabbet,
+                prefer_saw,
+                ..
+            } => {
+                // Ostrzeżenia tarczy dotyczą wyłącznie operacji oznaczonych do wykonania tarczą (prefer_saw = true).
+                // Frezowanie (prefer_saw = false) może być wykonywane z obu stron (Face 5 i Face 6) oraz w obu osiach.
+                if prefer_saw {
+                    if !is_rabbet && width < opts.saw_blade_thickness - 0.05 {
+                        narrow_nut_warn = true;
+                    } else if groove_can_use_saw_width(
+                        width,
+                        opts.saw_blade_thickness,
+                        opts.max_saw_groove_width,
+                    ) {
+                        if (end_y - y).abs() >= 0.05 {
+                            y_nut_warn = true;
+                        }
+                        if face == 6 {
+                            f6_saw_warn = true;
+                        }
+                    }
+                }
+            }
+            Operation::LamelloCabineo { face: 6, .. } => {
+                f6_cabineo_warn = true;
+            }
+            _ => {}
         }
-    });
-    if has_bad_groove {
-        panel
-            .warnings
-            .push("UWAGA: Nuta piłą nie leży w osi X — obróć formatkę o 90°.".to_string());
+    }
+
+    if narrow_nut_warn {
+        panel.warnings.push(format!(
+            "UWAGA: Nuta węższa niż tarcza {:.1} mm — tarcza jej nie wykona (przełączono na frez ATC).",
+            opts.saw_blade_thickness
+        ));
+    }
+    if y_nut_warn {
+        panel.warnings.push(
+            "UWAGA: Nuta/wręg pod tarczę leży w osi Y — tarcza tnie wyłącznie w osi X (obróć o 90° lub przełącz na frez)."
+                .to_string(),
+        );
+    }
+    if f6_saw_warn {
+        panel.warnings.push(
+            "UWAGA: Nuta/wręg pod tarczę na spodzie (Face 6) — tarcza jest tylko u góry (obróć formatkę do góry nogami)."
+                .to_string(),
+        );
+    }
+    if f6_cabineo_warn {
+        panel.warnings.push(
+            "UWAGA: Lamello Cabineo na spodzie (Face 6) — obróć formatkę do góry nogami (kołnierz wymaga górnego ATC)."
+                .to_string(),
+        );
     }
 }
 
-/// Automatycznie dobiera optymalny obrót w osi Z (0°, +90°, 180°, −90°) przy wczytywaniu formatki:
-/// 1. Dla kształtów nieprostokątnych (L, skosy, wycięcia):
-///    - wymaga kąta prostego 90° w prawym górnym narożniku `(0,0)` (dosunięcie do rolek na łapach Y=0 i bolca z prawej X=0),
-///    - wymaga podparcia pod obiema łapami i preferuje najdłuższy prosty bok bez ścięć i wycięć od strony łap (Y=0).
-/// 2. Dla prostokątów:
-///    - ustawia wyłącznie dłuższy bok od strony łap (np. 500×120 nigdy nie stanie bokiem 120 mm do łap; dla kwadratów dopuszcza wszystkie 4 boki),
-///    - minimalizuje liczbę wierceń bocznych / gniazd na krawędzi od strony łap (`Face 2`, Y=0).
-pub fn auto_orient_in_z(panel: &mut PanelProgram, opts: &ConvertOptions) {
+/// Automatycznie dobiera optymalny obrót w osi Z (0°, +90°, 180°, −90°) przy wczytywaniu formatki.
+/// Zwraca liczbę kroków `Rotate90Plus` (`0..=3`), o jaką obrócono program maszynowy względem natywnego STEPa.
+pub fn auto_orient_in_z(panel: &mut PanelProgram, opts: &ConvertOptions) -> usize {
     let is_rect = is_axis_aligned_rectangle(&panel.outline, panel.length, panel.width);
 
     let mut candidates: Vec<(usize, PanelProgram)> = Vec::with_capacity(4);
@@ -374,6 +503,7 @@ pub fn auto_orient_in_z(panel: &mut PanelProgram, opts: &ConvertOptions) {
     } else {
         recompute_panel_warnings(panel, opts);
     }
+    best_idx
 }
 
 fn score_z_candidate(
@@ -381,42 +511,60 @@ fn score_z_candidate(
     is_rect: bool,
     rot_steps: usize,
     opts: &ConvertOptions,
-) -> (bool, bool, bool, bool, i64, bool, i64, i64) {
+) -> (bool, bool, bool, bool, i64, i64, i64, i64) {
     let l = cand.length;
     let w = cand.width;
 
-    // 1. Szerokość powyżej minimalnego limitu maszyny Pr90011 (45 mm)
     let valid_min_width = w + 1e-3 >= opts.min_panel_width;
-
-    // Analiza krawędzi przy łapach (Y = 0) oraz prawego bolca (X = 0) dla narożnika (0,0)
     let geom = analyze_datum_edges(&cand.outline, l, w);
 
-    // Liczba otworów bocznych / gniazd od strony łap (Face 2, Y = 0) — im mniej, tym lepiej (ujemna do max_by_key)
     let ops_at_clamps = cand
         .operations
         .iter()
         .filter(|op| {
             matches!(
                 op,
-                Operation::HorizontalDrill { face: 2, .. } | Operation::LamelloP14 { face: 2, .. }
+                Operation::HorizontalDrill { face: 2, .. }
+                    | Operation::LamelloP14 { face: 2, .. }
+                    | Operation::LamelloCabineo { edge_face: 2, .. }
             )
         })
         .count() as i64;
 
-    // Zgodność ewentualnych nut piłą z osią X
-    let grooves_ok = !cand.operations.iter().any(|op| {
-        if let Operation::Groove { y, end_y, .. } = *op {
-            (end_y - y).abs() > 0.05
-        } else {
-            false
-        }
-    });
+    // Liczba nut/wręgów kwalifikujących się na tarczę piły w osi X (także przy podziale dwustronnym _STR2)
+    let saw_grooves_in_x = cand
+        .operations
+        .iter()
+        .filter(|op| {
+            if let Operation::Groove {
+                face,
+                y,
+                end_y,
+                width,
+                is_rabbet,
+                prefer_saw,
+                ..
+            } = **op
+            {
+                groove_uses_saw_blade(
+                    if face == 6 { 5 } else { face },
+                    y,
+                    end_y,
+                    width,
+                    is_rabbet,
+                    prefer_saw,
+                    opts.saw_blade_thickness,
+                    opts.max_saw_groove_width,
+                )
+            } else {
+                false
+            }
+        })
+        .count() as i64;
 
-    // Preferuj brak zbędnego obrotu w razie pełnego remisu
     let tie_break = -(rot_steps as i64);
 
     if is_rect {
-        // Dla prostokątów: TYLKO dłuższe boki do łap (np. 500×120 -> L=500 >= W=120; kwadrat 400×400 -> wszystkie 4 boki)
         let is_longer_side = l + 0.5 >= w;
         (
             valid_min_width,
@@ -424,16 +572,11 @@ fn score_z_candidate(
             true,
             true,
             0,
-            grooves_ok,
+            saw_grooves_in_x,
             -ops_at_clamps,
             tie_break,
         )
     } else {
-        // Dla kształtów nieprostokątnych (L, skosy, wycięcia):
-        // - kąt prosty w (0,0) (styk z rolkami Y=0 oraz prawym bolcem X=0),
-        // - podparcie obu łap i brak wycięcia/ścięcia na krawędzi łap (pełny prosty odcinek na Y=0),
-        // - najdłuższy prosty bok bez ścięć i wycięć od strony łap (zaokrąglony do 1 mm),
-        // - ale nie kosztem wąskiego paska < 110 mm przy łapach jeśli istnieje dłuższy bok!
         let not_too_narrow_for_clamps = l >= 130.0 || l + 0.5 >= w;
         let straight_top_mm = (geom.longest_top_segment_len * 10.0).round() as i64;
         (
@@ -442,7 +585,7 @@ fn score_z_candidate(
             geom.square_top_right_corner,
             geom.full_unbroken_top_edge,
             straight_top_mm,
-            grooves_ok,
+            saw_grooves_in_x,
             -ops_at_clamps,
             tie_break,
         )
@@ -467,19 +610,19 @@ fn analyze_datum_edges(outline: &[Point2], length: f64, _width: f64) -> DatumEdg
     }
 
     const TOL: f64 = 0.6;
-    // Zbierz odcinki leżące na górnej linii łap (Y = 0) oraz prawej linii bolca (X = 0)
     let mut top_intervals: Vec<(f64, f64)> = Vec::new();
     let mut right_intervals: Vec<(f64, f64)> = Vec::new();
 
-    let n = outline.len();
+    let poly = tessellate_loop(outline, 10.0);
+    let n = poly.len();
     for i in 0..n {
-        let a = outline[i];
-        let b = outline[(i + 1) % n];
-        if a.y.abs() <= TOL && b.y.abs() <= TOL && (a.x - b.x).abs() > 1e-3 {
-            top_intervals.push((a.x.min(b.x), a.x.max(b.x)));
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        if a[1].abs() <= TOL && b[1].abs() <= TOL && (a[0] - b[0]).abs() > 1e-3 {
+            top_intervals.push((a[0].min(b[0]), a[0].max(b[0])));
         }
-        if a.x.abs() <= TOL && b.x.abs() <= TOL && (a.y - b.y).abs() > 1e-3 {
-            right_intervals.push((a.y.min(b.y), a.y.max(b.y)));
+        if a[0].abs() <= TOL && b[0].abs() <= TOL && (a[1] - b[1]).abs() > 1e-3 {
+            right_intervals.push((a[1].min(b[1]), a[1].max(b[1])));
         }
     }
 
@@ -491,13 +634,10 @@ fn analyze_datum_edges(outline: &[Point2], length: f64, _width: f64) -> DatumEdg
         .map(|(x0, x1)| x1 - x0)
         .fold(0.0_f64, f64::max);
 
-    // Pełny bok bez ścięć i wycięć od X=0 do X=Length
     let full_unbroken_top = merged_top.len() == 1
         && merged_top[0].0 <= TOL + 0.5
         && (length - merged_top[0].1) <= TOL + 0.5;
 
-    // Kąt prosty w narożniku bazowym (0,0): krawędź Y=0 zaczyna się w X=0 (min 25 mm styku)
-    // ORAZ krawędź X=0 zaczyna się w Y=0 (min 25 mm styku z bolcem pozycjonującym)
     let min_ref = 25.0_f64.min(length * 0.4);
     let top_touches_origin = merged_top
         .iter()
@@ -507,7 +647,6 @@ fn analyze_datum_edges(outline: &[Point2], length: f64, _width: f64) -> DatumEdg
         .any(|&(y0, y1)| y0 <= TOL + 0.5 && y1 >= 18.0);
     let square_top_right = top_touches_origin && right_touches_origin;
 
-    // Sprawdź, czy obie łapy (w okolicach 20% i 80% długości) mają materiał na krawędzi Y=0
     let c1 = length * 0.20;
     let c2 = length * 0.80;
     let clamp1_ok = merged_top
@@ -546,11 +685,16 @@ fn is_axis_aligned_rectangle(outline: &[Point2], length: f64, width: f64) -> boo
     if outline.is_empty() {
         return true;
     }
+    if outline
+        .iter()
+        .any(|p| p.bulge.abs() > 1e-5 || p.radius2.unwrap_or(0.0).abs() > 0.05)
+    {
+        return false;
+    }
     let a = analyze_datum_edges(outline, length, width);
     if !a.full_unbroken_top_edge || !a.square_top_right_corner {
         return false;
     }
-    // Sprawdź także przeciwległe dwa boki (Y = Width oraz X = Length)
     const TOL: f64 = 0.6;
     let mut bot = Vec::new();
     let mut left = Vec::new();
@@ -559,7 +703,6 @@ fn is_axis_aligned_rectangle(outline: &[Point2], length: f64, width: f64) -> boo
     for i in 0..n {
         let p = outline[i];
         let q = outline[(i + 1) % n];
-        // Każdy punkt prostokąta leży na obwodzie ramki [0..L] × [0..W]
         let on_box = p.x.abs() <= TOL
             || (p.x - length).abs() <= TOL
             || p.y.abs() <= TOL
@@ -596,31 +739,99 @@ fn clean_zero(v: f64) -> f64 {
 /// Pojedyncze przejście obróbcze SCX dla wiertarki Nanxing (1 lub 2 przejścia przy dwustronnym Lamello P14).
 #[derive(Debug, Clone)]
 pub struct ScxProgramPass {
-    /// Sufiks nazwy pliku ("" dla 1. programu, "_STR2" dla 2. programu po obrocie o 180°).
     pub file_suffix: &'static str,
-    /// Program przekazywany do generatora XML `.scx` (zawiera wyłącznie operacje wykonywane w tym przejściu).
     pub scx_program: PanelProgram,
-    /// Operacje z drugiej strony / drugiego przejścia widoczne w podglądzie CAD jako półprzezroczyste duchy.
     pub ghost_operations: Vec<Operation>,
-    /// Oznacza drugi program (`_STR2`) po fizycznym obrocie o 180° wokół dłuższego boku.
     pub is_second_side_pass: bool,
 }
 
-/// Zwraca `true`, jeśli formatka wymaga wygenerowania dwóch programów SCX (posiada gniazda powierzchniowe
-/// Lamello P14 na dolnej ścianie `Face 6` oraz inne operacje wykonywane w pierwszym przejściu).
-pub fn has_dual_scx_passes(panel: &PanelProgram) -> bool {
-    let f6_lam = panel
-        .operations
-        .iter()
-        .filter(|o| matches!(o, Operation::LamelloP14 { face: 6, .. }))
-        .count();
-    let other_ops = panel.operations.len().saturating_sub(f6_lam);
-    f6_lam > 0 && other_ops > 0
+fn op_needs_top_head_from_f6(op: &Operation, saw_thickness: f64, max_saw_width: f64) -> bool {
+    match *op {
+        Operation::LamelloP14 { face: 6, .. } => true,
+        Operation::Groove {
+            face: 6,
+            width,
+            prefer_saw: true,
+            ..
+        } => groove_can_use_saw_width(width, saw_thickness, max_saw_width),
+        _ => false,
+    }
 }
 
-/// Obraca formatkę o 180° wokół jej dłuższego boku:
-/// - gdy `length >= width` (dłuższy bok wzdłuż X): `X -> X, Y -> W - Y, Z -> T - Z` (`FlipUpsideDown`),
-/// - gdy `width > length` (dłuższy bok wzdłuż Y): `X -> L - X, Y -> Y, Z -> T - Z`.
+fn op_is_top_head_locked_on_f5(op: &Operation, saw_thickness: f64, max_saw_width: f64) -> bool {
+    match *op {
+        Operation::LamelloP14 { face: 5, .. } => true,
+        Operation::Groove {
+            face: 5,
+            width,
+            prefer_saw: true,
+            ..
+        } => groove_can_use_saw_width(width, saw_thickness, max_saw_width),
+        _ => false,
+    }
+}
+
+/// Jeśli na spodzie (Face 6) znajduje się nutowanie/wręg wybrane pod tarczę (albo Lamello P14),
+/// a na górze (Face 5) nie ma żadnych operacji wymagających górnego agregatu, automatycznie obraca
+/// formatkę do góry nogami, aby tarcza zawsze cięła od góry (Face 5). Zwraca `true`, jeśli obrócono.
+pub fn ensure_saw_grooves_on_top(
+    panel: &mut PanelProgram,
+    edge_manual: Option<&mut [bool; 4]>,
+    opts: &ConvertOptions,
+) -> bool {
+    let f6_top_req = panel
+        .operations
+        .iter()
+        .any(|o| op_needs_top_head_from_f6(o, opts.saw_blade_thickness, opts.max_saw_groove_width));
+    if !f6_top_req {
+        return false;
+    }
+    let f5_top_req = panel.operations.iter().any(|o| {
+        op_is_top_head_locked_on_f5(o, opts.saw_blade_thickness, opts.max_saw_groove_width)
+    });
+    if f5_top_req {
+        return false;
+    }
+
+    if panel.length + 1e-6 >= panel.width {
+        apply_panel_transform(panel, edge_manual, PanelTransform::FlipUpsideDown, opts);
+    } else {
+        let mut em = edge_manual;
+        apply_panel_transform(
+            panel,
+            em.as_deref_mut(),
+            PanelTransform::FlipUpsideDown,
+            opts,
+        );
+        apply_panel_transform(
+            panel,
+            em.as_deref_mut(),
+            PanelTransform::Rotate90Plus,
+            opts,
+        );
+        apply_panel_transform(panel, em, PanelTransform::Rotate90Plus, opts);
+    }
+    true
+}
+
+pub fn has_dual_scx_passes(panel: &PanelProgram) -> bool {
+    has_dual_scx_passes_with_saw(panel, 4.0, 12.0)
+}
+
+pub fn has_dual_scx_passes_with_saw(
+    panel: &PanelProgram,
+    saw_thickness: f64,
+    max_saw_width: f64,
+) -> bool {
+    let f6_top_only = panel
+        .operations
+        .iter()
+        .filter(|o| op_needs_top_head_from_f6(o, saw_thickness, max_saw_width))
+        .count();
+    let other_ops = panel.operations.len().saturating_sub(f6_top_only);
+    f6_top_only > 0 && other_ops > 0
+}
+
 pub fn flip_around_longer_edge(panel: &mut PanelProgram, opts: &ConvertOptions) {
     if panel.length + 1e-6 >= panel.width {
         apply_panel_transform(panel, None, PanelTransform::FlipUpsideDown, opts);
@@ -631,13 +842,8 @@ pub fn flip_around_longer_edge(panel: &mut PanelProgram, opts: &ConvertOptions) 
     }
 }
 
-/// Dzieli `PanelProgram` na 1 lub 2 przejścia SCX:
-/// - Przejście 1 (`""`): wszystkie operacje oprócz dolnych gniazd powierzchniowych `LamelloP14 (Face 6)`,
-///   które trafiają do `ghost_operations` jako półprzezroczyste duchy.
-/// - Przejście 2 (`"_STR2"`, `ID` z `"_2"`): formatka obrócona o 180° wokół dłuższego boku, zawierająca w `scx_program`
-///   WYŁĄCZNIE gniazda Lamello z drugiej strony (teraz na `Face 5`), a pozostałe operacje z 1. strony w `ghost_operations`.
 pub fn build_scx_passes(panel: &PanelProgram, opts: &ConvertOptions) -> Vec<ScxProgramPass> {
-    if !has_dual_scx_passes(panel) {
+    if !has_dual_scx_passes_with_saw(panel, opts.saw_blade_thickness, opts.max_saw_groove_width) {
         return vec![ScxProgramPass {
             file_suffix: "",
             scx_program: panel.clone(),
@@ -646,14 +852,13 @@ pub fn build_scx_passes(panel: &PanelProgram, opts: &ConvertOptions) -> Vec<ScxP
         }];
     }
 
-    // ── Pass 1: Strona główna (większa liczba operacji na górze) ──
     let mut pass1_prog = panel.clone();
     let mut pass1_ops = Vec::with_capacity(panel.operations.len());
     let mut pass1_ghosts = Vec::new();
     let mut is_second_pass_op = Vec::with_capacity(panel.operations.len());
 
     for op in &panel.operations {
-        if matches!(op, Operation::LamelloP14 { face: 6, .. }) {
+        if op_needs_top_head_from_f6(op, opts.saw_blade_thickness, opts.max_saw_groove_width) {
             pass1_ghosts.push(op.clone());
             is_second_pass_op.push(true);
         } else {
@@ -664,7 +869,6 @@ pub fn build_scx_passes(panel: &PanelProgram, opts: &ConvertOptions) -> Vec<ScxP
     pass1_prog.operations = pass1_ops;
     recompute_panel_warnings(&mut pass1_prog, opts);
 
-    // ── Pass 2: Druga strona po obrocie o 180° wokół dłuższego boku ──
     let mut flipped_full = panel.clone();
     flip_around_longer_edge(&mut flipped_full, opts);
     flipped_full.id = format!("{}_2", panel.id);

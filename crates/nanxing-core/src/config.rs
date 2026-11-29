@@ -24,12 +24,15 @@ pub struct AppConfig {
     pub dxf_drill_max_dia_mm: f64,
     pub dxf_arrow_scale_large: f64,
     pub dxf_arrow_scale_small: f64,
+    pub dxf_layer_gabaryt: String,
     pub dxf_layer_rozkroj: String,
     pub dxf_layer_wiercenie: String,
     pub dxf_layer_frezowanie: String,
+    pub dxf_layer_nutowanie: String,
     pub dxf_layer_wiercenie_bok: String,
     pub dxf_layer_lamello_bok: String,
     pub dxf_layer_lamello_pow: String,
+    pub dxf_layer_cabineo: String,
     pub dxf_layer_widmo: String,
     pub dxf_layer_strzalka: String,
 
@@ -57,10 +60,15 @@ pub struct AppConfig {
     pub min_panel_width: f64,
     pub anti_pinch_warning_width: f64,
     pub saw_blade_thickness: f64,
+    pub max_saw_groove_width: f64,
+    pub rabbet_x_use_saw: bool,
     pub default_groove_width: f64,
+    pub top_router_dia: f64,
     pub bottom_spindle_dia: f64,
+    pub mill_lead_ext_mm: f64,
+    pub detect_contour_undercuts: bool,
 
-    // [Clamping] (parametry łap i bolca z makiety rev2)
+    // [Clamping]
     pub claw_pos_pct: f64,
     pub claw_width_pct: f64,
     pub claw_min_mm: f64,
@@ -73,6 +81,25 @@ pub struct AppConfig {
 
     // [Viewport]
     pub grid_step_mm: f64,
+
+    // [Nesting]
+    pub nest_sheet_length: f64,
+    pub nest_sheet_width: f64,
+    pub nest_trim_mm: f64,
+    pub nest_kerf_mm: f64,
+    pub nest_time_secs: u64,
+    pub nest_rotation_mode: String,
+    pub nest_group_by_material: bool,
+    pub nest_allow_mirror: bool,
+    pub nest_mirror_skip_asymmetric: bool,
+    pub nest_pair_slanted: bool,
+    pub nest_pair_min_gain_pct: f64,
+    pub nest_fill_frame_holes: bool,
+    pub nest_min_hole_dim_mm: f64,
+    pub nest_workers: usize,
+    pub nest_simplify_tol: f64,
+    pub nest_explore_pct: u64,
+    pub nest_rng_seed: u64,
 }
 
 impl Default for AppConfig {
@@ -86,7 +113,7 @@ impl Default for AppConfig {
             dxf_contour_mode: DxfContourMode::RectFormat,
             dxf_hide_grain_arrow: false,
             dxf_split_drill_and_mill: true,
-            dxf_depth_layers: false,
+            dxf_depth_layers: true,
             dxf_draw_drills: true,
             dxf_draw_side_holes: true,
             dxf_draw_milling: true,
@@ -94,12 +121,15 @@ impl Default for AppConfig {
             dxf_drill_max_dia_mm: 36.0,
             dxf_arrow_scale_large: 0.40,
             dxf_arrow_scale_small: 0.85,
-            dxf_layer_rozkroj: "ROZKROJ".to_string(),
+            dxf_layer_gabaryt: "GABARYT".to_string(),
+            dxf_layer_rozkroj: "KONTUR".to_string(),
             dxf_layer_wiercenie: "WIERCENIE".to_string(),
             dxf_layer_frezowanie: "FREZOWANIE".to_string(),
+            dxf_layer_nutowanie: "NUTOWANIE".to_string(),
             dxf_layer_wiercenie_bok: "WIERCENIE_BOK".to_string(),
             dxf_layer_lamello_bok: "LAMELLO_BOK".to_string(),
             dxf_layer_lamello_pow: "LAMELLO_POW".to_string(),
+            dxf_layer_cabineo: "CABINEO".to_string(),
             dxf_layer_widmo: "INSETS D 1.0".to_string(),
             dxf_layer_strzalka: "STRZALKA".to_string(),
 
@@ -124,8 +154,13 @@ impl Default for AppConfig {
             min_panel_width: 45.0,
             anti_pinch_warning_width: 100.0,
             saw_blade_thickness: 4.0,
+            max_saw_groove_width: 12.0,
+            rabbet_x_use_saw: true,
             default_groove_width: 6.0,
+            top_router_dia: 12.0,
             bottom_spindle_dia: 12.0,
+            mill_lead_ext_mm: 8.0,
+            detect_contour_undercuts: true,
 
             claw_pos_pct: 20.0,
             claw_width_pct: 16.0,
@@ -138,6 +173,24 @@ impl Default for AppConfig {
             pin_dia_mm: 14.0,
 
             grid_step_mm: 100.0,
+
+            nest_sheet_length: 2800.0,
+            nest_sheet_width: 2070.0,
+            nest_trim_mm: 10.0,
+            nest_kerf_mm: 12.0,
+            nest_time_secs: 15,
+            nest_rotation_mode: "grain".to_string(),
+            nest_group_by_material: true,
+            nest_allow_mirror: false,
+            nest_mirror_skip_asymmetric: true,
+            nest_pair_slanted: true,
+            nest_pair_min_gain_pct: 8.0,
+            nest_fill_frame_holes: true,
+            nest_min_hole_dim_mm: 120.0,
+            nest_workers: 0,
+            nest_simplify_tol: 0.001,
+            nest_explore_pct: 78,
+            nest_rng_seed: 0,
         }
     }
 }
@@ -176,6 +229,14 @@ impl AppConfig {
             } else {
                 0.0
             },
+            max_drill_diameter: self.dxf_drill_max_dia_mm,
+            saw_blade_thickness: self.saw_blade_thickness,
+            max_saw_groove_width: self.max_saw_groove_width,
+            rabbet_x_use_saw: self.rabbet_x_use_saw,
+            top_router_dia: self.top_router_dia,
+            bottom_spindle_dia: self.bottom_spindle_dia,
+            mill_lead_ext_mm: self.mill_lead_ext_mm,
+            detect_contour_undercuts: self.detect_contour_undercuts,
             lamello_surface_width: self.lamello_surface_width,
             lamello_surface_depth: self.lamello_surface_depth,
             lamello_edge_width: self.lamello_edge_width,
@@ -186,7 +247,7 @@ impl AppConfig {
             min_panel_width: self.min_panel_width,
             anti_pinch_warning_width: self.anti_pinch_warning_width,
             material: None,
-            grain: GrainDirection::None,
+            grain: GrainDirection::Length,
         }
     }
 
@@ -203,12 +264,15 @@ impl AppConfig {
             drill_max_dia_mm: self.dxf_drill_max_dia_mm,
             arrow_scale_large: self.dxf_arrow_scale_large,
             arrow_scale_small: self.dxf_arrow_scale_small,
+            layer_gabaryt: self.dxf_layer_gabaryt.clone(),
             layer_rozkroj: self.dxf_layer_rozkroj.clone(),
             layer_wiercenie: self.dxf_layer_wiercenie.clone(),
             layer_frezowanie: self.dxf_layer_frezowanie.clone(),
+            layer_nutowanie: self.dxf_layer_nutowanie.clone(),
             layer_wiercenie_bok: self.dxf_layer_wiercenie_bok.clone(),
             layer_lamello_bok: self.dxf_layer_lamello_bok.clone(),
             layer_lamello_pow: self.dxf_layer_lamello_pow.clone(),
+            layer_cabineo: self.dxf_layer_cabineo.clone(),
             layer_widmo: self.dxf_layer_widmo.clone(),
             layer_strzalka: self.dxf_layer_strzalka.clone(),
         }
@@ -227,7 +291,7 @@ impl AppConfig {
              dxf_contour_mode = {}\r\n\
              dxf_hide_grain_arrow = {}\r\n\
              dxf_split_drill_and_mill = {}\r\n\
-             dxf_depth_layers = {}\r\n\
+             dxf_depth_layers_v2 = {}\r\n\
              dxf_draw_drills = {}\r\n\
              dxf_draw_side_holes = {}\r\n\
              dxf_draw_milling = {}\r\n\
@@ -235,12 +299,15 @@ impl AppConfig {
              dxf_drill_max_dia_mm = {}\r\n\
              dxf_arrow_scale_large = {}\r\n\
              dxf_arrow_scale_small = {}\r\n\
+             dxf_layer_gabaryt = {}\r\n\
              dxf_layer_rozkroj = {}\r\n\
              dxf_layer_wiercenie = {}\r\n\
              dxf_layer_frezowanie = {}\r\n\
+             dxf_layer_nutowanie = {}\r\n\
              dxf_layer_wiercenie_bok = {}\r\n\
              dxf_layer_lamello_bok = {}\r\n\
              dxf_layer_lamello_pow = {}\r\n\
+             dxf_layer_cabineo = {}\r\n\
              dxf_layer_widmo = {}\r\n\
              dxf_layer_strzalka = {}\r\n\
              \r\n\
@@ -268,8 +335,13 @@ impl AppConfig {
              min_panel_width = {}\r\n\
              anti_pinch_warning_width = {}\r\n\
              saw_blade_thickness = {}\r\n\
+             max_saw_groove_width = {}\r\n\
+             rabbet_x_use_saw = {}\r\n\
              default_groove_width = {}\r\n\
+             top_router_dia = {}\r\n\
              bottom_spindle_dia = {}\r\n\
+             mill_lead_ext_mm = {}\r\n\
+             detect_contour_undercuts = {}\r\n\
              \r\n\
              [Clamping]\r\n\
              claw_pos_pct = {}\r\n\
@@ -283,7 +355,26 @@ impl AppConfig {
              pin_dia_mm = {}\r\n\
              \r\n\
              [Viewport]\r\n\
-             grid_step_mm = {}\r\n",
+             grid_step_mm = {}\r\n\
+             \r\n\
+             [Nesting]\r\n\
+             nest_sheet_length = {}\r\n\
+             nest_sheet_width = {}\r\n\
+             nest_trim_mm = {}\r\n\
+             nest_kerf_mm = {}\r\n\
+             nest_time_secs = {}\r\n\
+             nest_rotation_mode = {}\r\n\
+             nest_group_by_material = {}\r\n\
+             nest_allow_mirror = {}\r\n\
+             nest_mirror_skip_asymmetric = {}\r\n\
+             nest_pair_slanted = {}\r\n\
+             nest_pair_min_gain_pct = {}\r\n\
+             nest_fill_frame_holes = {}\r\n\
+             nest_min_hole_dim_mm = {}\r\n\
+             nest_workers = {}\r\n\
+             nest_simplify_tol = {}\r\n\
+             nest_explore_pct = {}\r\n\
+             nest_rng_seed = {}\r\n",
             self.default_open_dir,
             self.default_save_dir,
             self.default_csv_dir,
@@ -299,12 +390,15 @@ impl AppConfig {
             self.dxf_drill_max_dia_mm,
             self.dxf_arrow_scale_large,
             self.dxf_arrow_scale_small,
+            self.dxf_layer_gabaryt,
             self.dxf_layer_rozkroj,
             self.dxf_layer_wiercenie,
             self.dxf_layer_frezowanie,
+            self.dxf_layer_nutowanie,
             self.dxf_layer_wiercenie_bok,
             self.dxf_layer_lamello_bok,
             self.dxf_layer_lamello_pow,
+            self.dxf_layer_cabineo,
             self.dxf_layer_widmo,
             self.dxf_layer_strzalka,
             self.lamello_surface_width,
@@ -326,8 +420,13 @@ impl AppConfig {
             self.min_panel_width,
             self.anti_pinch_warning_width,
             self.saw_blade_thickness,
+            self.max_saw_groove_width,
+            self.rabbet_x_use_saw,
             self.default_groove_width,
+            self.top_router_dia,
             self.bottom_spindle_dia,
+            self.mill_lead_ext_mm,
+            self.detect_contour_undercuts,
             self.claw_pos_pct,
             self.claw_width_pct,
             self.claw_min_mm,
@@ -338,6 +437,23 @@ impl AppConfig {
             self.pin_dy_mm,
             self.pin_dia_mm,
             self.grid_step_mm,
+            self.nest_sheet_length,
+            self.nest_sheet_width,
+            self.nest_trim_mm,
+            self.nest_kerf_mm,
+            self.nest_time_secs,
+            self.nest_rotation_mode,
+            self.nest_group_by_material,
+            self.nest_allow_mirror,
+            self.nest_mirror_skip_asymmetric,
+            self.nest_pair_slanted,
+            self.nest_pair_min_gain_pct,
+            self.nest_fill_frame_holes,
+            self.nest_min_hole_dim_mm,
+            self.nest_workers,
+            self.nest_simplify_tol,
+            self.nest_explore_pct,
+            self.nest_rng_seed,
         )
     }
 
@@ -366,11 +482,12 @@ impl AppConfig {
                 "default_save_dir" => cfg.default_save_dir = val.to_string(),
                 "default_csv_dir" => cfg.default_csv_dir = val.to_string(),
                 "output_subfolder" => {
-                    cfg.output_subfolder = if val.eq_ignore_ascii_case("SCX_NANXING") || val.is_empty() {
-                        "SCX".to_string()
-                    } else {
-                        val.to_string()
-                    };
+                    cfg.output_subfolder =
+                        if val.eq_ignore_ascii_case("SCX_NANXING") || val.is_empty() {
+                            "SCX".to_string()
+                        } else {
+                            val.to_string()
+                        };
                 }
                 "dxf_contour_mode" => cfg.dxf_contour_mode = DxfContourMode::from_ini_str(val),
                 "dxf_hide_grain_arrow" => {
@@ -383,9 +500,16 @@ impl AppConfig {
                         cfg.dxf_split_drill_and_mill = b;
                     }
                 }
-                "dxf_depth_layers" => {
+                "dxf_depth_layers_v2" => {
                     if let Ok(b) = val.parse() {
                         cfg.dxf_depth_layers = b;
+                    }
+                }
+                "dxf_depth_layers" => {
+                    // Starsze pliki INI z v0.1.x miały domyślnie false — przyjmujemy tylko true,
+                    // natomiast jawny wybór użytkownika zapisuje się w dxf_depth_layers_v2 (domyślnie true).
+                    if val.eq_ignore_ascii_case("true") {
+                        cfg.dxf_depth_layers = true;
                     }
                 }
                 "dxf_draw_drills" => {
@@ -423,9 +547,19 @@ impl AppConfig {
                         cfg.dxf_arrow_scale_small = n;
                     }
                 }
+                "dxf_layer_gabaryt" => {
+                    if !val.is_empty() {
+                        cfg.dxf_layer_gabaryt = val.to_string();
+                    }
+                }
                 "dxf_layer_rozkroj" => {
                     if !val.is_empty() {
-                        cfg.dxf_layer_rozkroj = val.to_string();
+                        // Migracja starej domyślnej nazwy ROZKROJ -> KONTUR, z zachowaniem niestandardowych nazw
+                        cfg.dxf_layer_rozkroj = if val.eq_ignore_ascii_case("ROZKROJ") {
+                            "KONTUR".to_string()
+                        } else {
+                            val.to_string()
+                        };
                     }
                 }
                 "dxf_layer_wiercenie" => {
@@ -436,6 +570,11 @@ impl AppConfig {
                 "dxf_layer_frezowanie" => {
                     if !val.is_empty() {
                         cfg.dxf_layer_frezowanie = val.to_string();
+                    }
+                }
+                "dxf_layer_nutowanie" => {
+                    if !val.is_empty() {
+                        cfg.dxf_layer_nutowanie = val.to_string();
                     }
                 }
                 "dxf_layer_wiercenie_bok" => {
@@ -451,6 +590,11 @@ impl AppConfig {
                 "dxf_layer_lamello_pow" => {
                     if !val.is_empty() {
                         cfg.dxf_layer_lamello_pow = val.to_string();
+                    }
+                }
+                "dxf_layer_cabineo" => {
+                    if !val.is_empty() {
+                        cfg.dxf_layer_cabineo = val.to_string();
                     }
                 }
                 "dxf_layer_widmo" => {
@@ -558,9 +702,34 @@ impl AppConfig {
                         cfg.saw_blade_thickness = n;
                     }
                 }
+                "max_saw_groove_width" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.max_saw_groove_width = n;
+                    }
+                }
+                "rabbet_x_use_saw" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.rabbet_x_use_saw = b;
+                    }
+                }
                 "default_groove_width" => {
                     if let Ok(n) = val.parse() {
                         cfg.default_groove_width = n;
+                    }
+                }
+                "top_router_dia" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.top_router_dia = n;
+                    }
+                }
+                "mill_lead_ext_mm" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.mill_lead_ext_mm = n;
+                    }
+                }
+                "detect_contour_undercuts" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.detect_contour_undercuts = b;
                     }
                 }
                 "bottom_spindle_dia" => {
@@ -616,6 +785,91 @@ impl AppConfig {
                 "grid_step_mm" => {
                     if let Ok(n) = val.parse() {
                         cfg.grid_step_mm = n;
+                    }
+                }
+                "nest_sheet_length" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.nest_sheet_length = n;
+                    }
+                }
+                "nest_sheet_width" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.nest_sheet_width = n;
+                    }
+                }
+                "nest_trim_mm" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.nest_trim_mm = n;
+                    }
+                }
+                "nest_kerf_mm" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.nest_kerf_mm = n;
+                    }
+                }
+                "nest_time_secs" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.nest_time_secs = n;
+                    }
+                }
+                "nest_rotation_mode" => {
+                    if !val.is_empty() {
+                        cfg.nest_rotation_mode = val.to_string();
+                    }
+                }
+                "nest_group_by_material" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.nest_group_by_material = b;
+                    }
+                }
+                "nest_allow_mirror" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.nest_allow_mirror = b;
+                    }
+                }
+                "nest_mirror_skip_asymmetric" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.nest_mirror_skip_asymmetric = b;
+                    }
+                }
+                "nest_pair_slanted" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.nest_pair_slanted = b;
+                    }
+                }
+                "nest_pair_min_gain_pct" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.nest_pair_min_gain_pct = n;
+                    }
+                }
+                "nest_fill_frame_holes" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.nest_fill_frame_holes = b;
+                    }
+                }
+                "nest_min_hole_dim_mm" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.nest_min_hole_dim_mm = n;
+                    }
+                }
+                "nest_workers" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.nest_workers = n;
+                    }
+                }
+                "nest_simplify_tol" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.nest_simplify_tol = n;
+                    }
+                }
+                "nest_explore_pct" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.nest_explore_pct = n;
+                    }
+                }
+                "nest_rng_seed" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.nest_rng_seed = n;
                     }
                 }
                 _ => {}

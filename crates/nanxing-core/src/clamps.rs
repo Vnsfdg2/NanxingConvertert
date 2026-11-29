@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::lamello_p14::{self, Edge, P14};
-use crate::model::{Operation, PanelProgram};
+use crate::mill_planner::tessellate_open_chain;
+use crate::model::{Operation, PanelProgram, tessellate_loop};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClampBox {
@@ -12,8 +13,6 @@ pub struct ClampBox {
 
 pub fn compute_clamps(panel: &PanelProgram, cfg: &AppConfig) -> [ClampBox; 2] {
     let a = panel.length.max(1.0);
-    // Stała proporcja szerokości do wysokości (96 × 38 mm), odsunięta w całości ponad górną krawędź formatki (Y < 0),
-    // aby nie przysłaniać otworów ani oznaczeń obrzeża F2.
     const BASE_W_MM: f64 = 96.0;
     const BASE_H_MM: f64 = 38.0;
     const GAP_ABOVE_MM: f64 = 26.0;
@@ -86,6 +85,26 @@ pub fn op_bbox_mm(op: &Operation, panel: &PanelProgram) -> (f64, f64, f64, f64) 
                 bbox_of_pts(&pts)
             }
         }
+        Operation::LamelloCabineo {
+            body_contour,
+            collar_contour,
+            drills,
+            drill_diameter,
+            ..
+        } => {
+            let mut pts = tessellate_loop(body_contour, 10.0);
+            if !collar_contour.is_empty() {
+                pts.extend(tessellate_loop(collar_contour, 10.0));
+            }
+            if pts.is_empty() {
+                let r = drill_diameter * 0.5;
+                for &(dx, dy) in drills {
+                    pts.push([dx - r, dy - r]);
+                    pts.push([dx + r, dy + r]);
+                }
+            }
+            bbox_of_pts(&pts)
+        }
         Operation::Groove {
             x,
             y,
@@ -95,12 +114,46 @@ pub fn op_bbox_mm(op: &Operation, panel: &PanelProgram) -> (f64, f64, f64, f64) 
             ..
         } => {
             let h = width * 0.5;
-            (
-                x.min(*end_x) - h,
-                y.min(*end_y) - h,
-                x.max(*end_x) + h,
-                y.max(*end_y) + h,
-            )
+            if (end_y - y).abs() < 0.05 {
+                (x.min(*end_x), y - h, x.max(*end_x), y + h)
+            } else if (end_x - x).abs() < 0.05 {
+                (x - h, y.min(*end_y), x + h, y.max(*end_y))
+            } else {
+                (
+                    x.min(*end_x) - h,
+                    y.min(*end_y) - h,
+                    x.max(*end_x) + h,
+                    y.max(*end_y) + h,
+                )
+            }
+        }
+        Operation::MillPocket {
+            circle, contour, ..
+        } => {
+            if let Some((cx, cy, dia)) = *circle {
+                let r = dia * 0.5;
+                (cx - r, cy - r, cx + r, cy + r)
+            } else {
+                let pts = tessellate_loop(contour, 10.0);
+                if pts.is_empty() {
+                    (0.0, 0.0, 0.0, 0.0)
+                } else {
+                    bbox_of_pts(&pts)
+                }
+            }
+        }
+        Operation::ContourCut {
+            chain, scrap_poly, ..
+        } => {
+            let mut pts = tessellate_open_chain(chain, 8.0);
+            if !scrap_poly.is_empty() {
+                pts.extend(tessellate_loop(scrap_poly, 10.0));
+            }
+            if pts.is_empty() {
+                (0.0, 0.0, 0.0, 0.0)
+            } else {
+                bbox_of_pts(&pts)
+            }
         }
     }
 }

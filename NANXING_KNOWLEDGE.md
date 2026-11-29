@@ -32,19 +32,28 @@ Samodzielny konwerter i edytor orientacji formatek (`STEP` → `.scx`) dla **6-s
 
 ### Agregaty i wrzeciona
 1. **Głowica wiertarska 6-stronna**: wiercenia pionowe (`Face 5, 6`) i poziome (`Face 1..4`).
-2. **Agregat do nutowania (piła)**:
-   - tnie **wyłącznie w osi `X`**,
-   - fizyczna tarcza ma grubość **`4 mm`** (domyślna szerokość rowka w programie: **`6 mm`**),
-   - wybór odsunięcia / strony względem linii tarczy (`ToolOffset="中"` = środek; przy szerokości większej niż `4 mm` maszyna wykonuje przejścia po obu stronach).
+2. **Agregat do nutowania (piła tarczowa w osi `X`) oraz reguły Nut / Wręgów**:
+   - tnie **wyłącznie od góry (`Face="5"`) i wyłącznie wzdłuż osi `X`** (na rowkach/wręgach przelotowych — mających wyjście narzędzia na krawędź lub w wycięcie narożne),
+   - fizyczna tarcza piły ma grubość **`4.0 mm`**,
+   - **Rowek `< 4.0 mm` (np. `3 mm`)**: tarcza `4 mm` **nie jest w stanie go wykonać** — konwerter zgłasza ostrzeżenie technologiczne i przekierowuje obróbkę na frezowanie górnym wrzecionem ATC (`Type="3"`),
+   - **Szerokość `4.0 mm`**: **1 przejście tarczy** (`Type="4"`, `Width="4"`, `ToolOffset="中"`),
+   - **Szerokość `> 4.0 mm` do `12.0 mm` włącznie**: **wieloprzejściowo tarczą (2–3 przejścia, maks. `3 × 4 mm = 12 mm`)** (`Type="4"`, `Width="<szer>"`, `ToolOffset="中"` — CAM maszyny automatycznie rozkłada przejścia po obu stronach osi),
+   - **Szerokość `> 12.0 mm`** (powyżej 3 przejść tarczy): **wyłącznie frezowanie górnym wrzecionem ATC (`Type="3"`, `Pocket="1" Closed="1"`)**,
+   - **Wręgi (felce krawędziowe)**:
+     - wręg leżący w osi `X` o szerokości `4.0 ..= 12.0 mm` (do 3 przejść) ma **możliwość wyboru narzędzia** (globalnie w *Ustawienia → Maszyna i Mocowanie* oraz indywidualnie na wybranym wręgu w tabeli operacji): **tarcza piły `Type="4"`** lub **frez ATC `Type="3"`**,
+     - wręgi szersze niż `12.0 mm` (powyżej 3 przejść) oraz wszystkie wręgi biegnące w osi `Y` wykonywane są **wyłącznie frezem górnego wrzeciona ATC (`Type="3"`)**.
 3. **Górne wrzeciono z wymianą narzędzi (ATC, `Face="5"`)**:
-   - kanały pod taśmy LED,
-   - duże otwory przelotowe w blacie (np. `Ø60` na przewody),
-   - wycięcia brzegowe i ścięcia narożników,
+   - kanały pod taśmy LED i gniazda nieprzelotowe (prostokątne oraz zaokrąglone „fasolki”),
+   - duże otwory okrągłe wykrywane osobną metodą powyżej średnicy wierteł `> 36 mm` (np. przelotowe `Ø60` na przewody — `Type="3"` z 4 ćwiartkami `Angle="-90"`),
+   - przelotowe wycięcia wewnętrzne („okienka”, np. `15 × 200 mm` — `Depth = T + 0.1`, np. `18.1` dla płyty `18 mm`), choć zazwyczaj wycinane są już na nestingu, wiertarka również w pełni je obsługuje frezem,
+   - wycięcia brzegowe, ścięcia narożników oraz płytkie kołnierze pod zaślepkę złączki **Lamello Cabineo** (`Depth ≈ 1.0 mm`),
    - frezowanie gniazd powierzchniowych Lamello P14 (`Face="5"`).
 4. **Dolne stałe wrzeciono (`Face="6"`)**:
    - zamontowany na stałe frez **`Ø12 mm`**,
-   - otwarte kontury / gniazda wychodzące w krawędź od spodu formatki.
-5. **Tarcza boczna Lamello**: gniazda Lamello P14 w 4 krawędziach (`Face 1..4`).
+   - otwarte kontury / gniazda od spodu formatki (w plikach 2D DXF wszystkie operacje z dołu `Face="6"` rysowane są linią przerywaną `DASHED`).
+5. **Tarcza boczna Lamello + obsługa Lamello Cabineo**:
+   - **Lamello P14**: gniazda w 4 krawędziach (`Face 1..4`, tarcza `Width="10,15"`) oraz w powierzchni (`Face 5`, frez `Width="9,8"`; przy dwustronnym Lamello powierzchniowym generowane są 2 programy `.scx` z sufiksem `_STR2` po obrocie o 180° wokół dłuższego boku; uwaga na przecinek dziesiętny wymagany przez parser `Type="1002"`),
+   - **Lamello Cabineo**: w konwerterze widoczne jako pojedyncza operacja `Lamello Cabineo` (w pliku 2D DXF trafia na osobną warstwę `CABINEO` / `CABINEO GF...`), natomiast przy zapisie do `.scx` automatycznie rozwija się na **3 nakładające się wiercenia pionowe `Ø15 mm`** (`Type="2"`) oraz — w wariancie wpuszczanym z kołnierzem pod zaślepkę — dodatkowe płytkie **frezowanie kołnierza górnym wrzecionem ATC (`Type="3"`)**.
 
 ---
 

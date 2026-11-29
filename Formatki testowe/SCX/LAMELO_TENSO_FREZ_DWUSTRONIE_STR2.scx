@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Root Cad="BuiltInCad" version="2.0">
+  <Project>
+    <Panels>
+      <Panel IsProduce="true" ID="S6_25_2" Name="LAMELO_TENSO_FREZ_DWUSTRONIE_STR2" Length="1582" Width="290" Thickness="19" Grain="L" MachiningPoint="1">
+        <Outline>
+          <Point X="0" Y="0" />
+          <Point X="1582" Y="0" />
+          <Point X="1582" Y="290" />
+          <Point X="0" Y="290" />
+        </Outline>
+        <Innerlines />
+        <Machines>
+          <Machining Type="1002" IsGenCode="2" Face="5" Direction="Y" X="71.5" Y="70" Z="19" Length="66" Width="9,8" MaxDepth="14" />
+          <Machining Type="1002" IsGenCode="2" Face="5" Direction="Y" X="71.5" Y="226" Z="19" Length="66" Width="9,8" MaxDepth="14" />
+          <Machining Type="1002" IsGenCode="2" Face="5" Direction="Y" X="1510.5" Y="70" Z="19" Length="66" Width="9,8" MaxDepth="14" />
+          <Machining Type="1002" IsGenCode="2" Face="5" Direction="Y" X="1510.5" Y="226" Z="19" Length="66" Width="9,8" MaxDepth="14" />
+        </Machines>
+        <EdgeGroup X1="0" Y1="0">
+          <Edge Face="2" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+          <Edge Face="1" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+          <Edge Face="4" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+          <Edge Face="3" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+        </EdgeGroup>
+      </Panel>
+    </Panels>
+  </Project>
+</Root>

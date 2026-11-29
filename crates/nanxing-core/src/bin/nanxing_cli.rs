@@ -176,7 +176,7 @@ fn main() {
         }
 
         if do_dxf {
-            match save_program_dxf(panel, &loaded.file_stem, &dxf_dir, &dxf_opts) {
+            match save_program_dxf(&loaded.dxf_program, &loaded.file_stem, &dxf_dir, &dxf_opts) {
                 Ok(p) => {
                     dxf_saved += 1;
                     dxf_msg = format!("DXF={}", p.display());

@@ -25,31 +25,37 @@ pub const PRI_BORDER: Color32 = Color32::from_rgb(14, 109, 139); // #0e6d8b
 pub const WARN: Color32 = Color32::from_rgb(214, 162, 74); // #d6a24a
 pub const OK: Color32 = Color32::from_rgb(95, 174, 109); // #5fae6d
 
-// Kolory operacji (KC z makiety + rozróżnienie przelotu)
+// Kolory operacji (KC z makiety + rozróżnienie przelotu, Cabineo i frezowania)
 pub const COL_VDRILL: Color32 = Color32::from_rgb(79, 159, 208); // #4f9fd0 (wiercenie pionowe góra / dół)
 pub const COL_VDRILL_THRU: Color32 = Color32::from_rgb(62, 207, 142); // #3ecf8e (wiercenie przelotowe góra+dół)
-pub const COL_SDRILL: Color32 = Color32::from_rgb(214, 176, 74); // #d6b04a
-pub const COL_LAMELLO: Color32 = Color32::from_rgb(148, 134, 214); // #9486d6 (nuta w krawędzi — delikatnie w granat/indygo)
-pub const COL_LAMELLO_FACE: Color32 = Color32::from_rgb(168, 146, 228); // #a892e4 (gniazdo w powierzchni — delikatnie w granat/indygo)
+pub const COL_SDRILL: Color32 = Color32::from_rgb(214, 176, 74); // #d6b04a (wiercenie boczne)
+pub const COL_LAMELLO: Color32 = Color32::from_rgb(148, 134, 214); // #9486d6 (Lamello P14 w krawędzi)
+pub const COL_LAMELLO_FACE: Color32 = Color32::from_rgb(168, 146, 228); // #a892e4 (Lamello P14 w powierzchni)
 pub const COL_LAMELLO_KEY: Color32 = Color32::from_rgb(236, 210, 247); // #ecd2f7 (otwór pod klucz Clamex)
-pub const COL_GROOVE: Color32 = Color32::from_rgb(212, 104, 95); // #d4685f
-pub const COL_EDGE: Color32 = Color32::from_rgb(207, 212, 216); // #cfd4d8
+pub const COL_CABINEO: Color32 = Color32::from_rgb(232, 142, 74); // #e88e4a (Lamello Cabineo + kołnierz)
+pub const COL_GROOVE: Color32 = Color32::from_rgb(212, 104, 95); // #d4685f (Nuta / Wręg)
+pub const COL_MILL: Color32 = Color32::from_rgb(224, 198, 78); // #e0c64e (Frezowanie / Gniazdo / Przelot)
+pub const COL_EDGE: Color32 = Color32::from_rgb(207, 212, 216); // #cfd4d8 (Obrzeże CSV)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LayerKind {
     VDrill,
     SDrill,
     Lamello,
+    Cabineo,
     Groove,
+    Mill,
     Edge,
 }
 
 impl LayerKind {
-    pub const ALL: [LayerKind; 5] = [
+    pub const ALL: [LayerKind; 7] = [
         LayerKind::VDrill,
         LayerKind::SDrill,
         LayerKind::Lamello,
+        LayerKind::Cabineo,
         LayerKind::Groove,
+        LayerKind::Mill,
         LayerKind::Edge,
     ];
 
@@ -58,7 +64,9 @@ impl LayerKind {
             Self::VDrill => COL_VDRILL,
             Self::SDrill => COL_SDRILL,
             Self::Lamello => COL_LAMELLO,
+            Self::Cabineo => COL_CABINEO,
             Self::Groove => COL_GROOVE,
+            Self::Mill => COL_MILL,
             Self::Edge => COL_EDGE,
         }
     }
@@ -68,7 +76,9 @@ impl LayerKind {
             Self::VDrill => "Wiercenie pionowe",
             Self::SDrill => "Wiercenie boczne",
             Self::Lamello => "Lamello P14",
-            Self::Groove => "Nuta piłą w osi X",
+            Self::Cabineo => "Lamello Cabineo",
+            Self::Groove => "Nuta / Wręg",
+            Self::Mill => "Frezowanie / Gniazdo",
             Self::Edge => "Obrzeże CSV",
         }
     }
@@ -78,7 +88,9 @@ impl LayerKind {
             Self::VDrill => "WIERC. PION.",
             Self::SDrill => "WIERC. BOK.",
             Self::Lamello => "LAMELLO P14",
-            Self::Groove => "NUTA PIŁA X",
+            Self::Cabineo => "CABINEO",
+            Self::Groove => "NUTA / WRĘG",
+            Self::Mill => "FREZOWANIE",
             Self::Edge => "OBRZEŻE",
         }
     }
@@ -88,13 +100,14 @@ impl LayerKind {
             Operation::VerticalDrill { .. } => Self::VDrill,
             Operation::HorizontalDrill { .. } => Self::SDrill,
             Operation::LamelloP14 { .. } => Self::Lamello,
+            Operation::LamelloCabineo { .. } => Self::Cabineo,
             Operation::Groove { .. } => Self::Groove,
+            Operation::MillPocket { .. } | Operation::ContourCut { .. } => Self::Mill,
         }
     }
 }
 
 pub fn face_short_label(face: u8) -> &'static str {
-    // Zgodne z widokiem maszyny (baza 0,0 w prawym górnym narożniku przy bolcu)
     match face {
         1 => "F1 DÓŁ",
         2 => "F2 GÓRA",
@@ -107,7 +120,6 @@ pub fn face_short_label(face: u8) -> &'static str {
 }
 
 pub fn edge_face_label(face: u8) -> &'static str {
-    // Zweryfikowane mapowanie <EdgeGroup> w NangXinPCDrillCAM
     match face {
         1 => "F1 Dół",
         2 => "F2 Góra",

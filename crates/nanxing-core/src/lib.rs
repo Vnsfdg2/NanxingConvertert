@@ -2,9 +2,12 @@ pub mod clamps;
 pub mod config;
 pub mod csv_edges;
 pub mod detector;
+pub mod dxf_reader;
 pub mod dxf_writer;
 pub mod lamello_p14;
+pub mod mill_planner;
 pub mod model;
+pub mod nesting;
 pub mod scx_writer;
 pub mod step_parser;
 pub mod transforms;
@@ -12,13 +15,13 @@ pub mod transforms;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::detector::detect_panel_program;
+use crate::detector::detect_panel_program_raw;
 use crate::dxf_writer::{DxfExportOptions, render_dxf};
-use crate::model::{ConvertOptions, PanelProgram};
-use crate::scx_writer::render_scx_xml;
+use crate::model::{ConvertOptions, GrainDirection, PanelProgram};
+use crate::scx_writer::render_scx_xml_full;
 use crate::step_parser::{NormalizedStepSolid, parse_and_normalize_step};
 use crate::transforms::{
-    PanelTransform, ScxProgramPass, apply_panel_transform, build_scx_passes,
+    PanelTransform, ScxProgramPass, apply_panel_transform, auto_orient_in_z, build_scx_passes,
     push_simplified_transform,
 };
 
@@ -48,12 +51,16 @@ pub fn resolve_export_dirs(base_dir: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// Wczytany plik STEP gotowy do podglądu i wielokrotnego przeliczania po zmianie ustawień.
+/// - `program`: program technologiczny na wiertarkę Nanxing (po auto-orientacji Z pod łapy oraz ręcznych obrotach/odbiciach).
+/// - `dxf_program`: natywny układ 2D DXF stały względem formatki (nie zmienia osi ani strony Lewo/Prawo przy obracaniu pod łapy).
 #[derive(Debug, Clone)]
 pub struct LoadedStepPanel {
     pub source_path: Option<PathBuf>,
     pub file_stem: String,
     pub solid: Option<NormalizedStepSolid>,
     pub program: PanelProgram,
+    pub dxf_program: PanelProgram,
+    pub auto_z_rot_steps: usize,
     pub edge_manual: [bool; 4],
     pub user_transforms: Vec<PanelTransform>,
     pub manual_skip: bool,
@@ -61,28 +68,68 @@ pub struct LoadedStepPanel {
 
 impl LoadedStepPanel {
     /// Ponownie uruchamia silnik detekcji na zapisanej bryle B-Rep z nowymi opcjami,
-    /// zachowując ręczne pominięcie, obrzeża oraz wykonane przez użytkownika obroty/odbicia.
+    /// zachowując ręczne pominięcie, obrzeża, kierunek usłojenia oraz wykonane obroty/odbicia.
     pub fn redetect(&mut self, opts: &ConvertOptions) {
         if let Some(ref solid) = self.solid {
             let prev_edges = self.program.edges.clone();
             let prev_mat = self.program.material.clone();
-            let prev_grain = self.program.grain;
-            let mut next = detect_panel_program(solid, &self.file_stem, opts);
+            let prev_dxf_grain = self.dxf_program.grain;
+
+            let mut raw_dxf = detect_panel_program_raw(solid, &self.file_stem, opts);
+            if raw_dxf.material.is_none() {
+                raw_dxf.material = prev_mat.clone();
+            }
+            raw_dxf.grain = prev_dxf_grain;
+
+            let mut next = raw_dxf.clone();
+            let auto_steps = if opts.auto_flip_top_bottom {
+                auto_orient_in_z(&mut next, opts)
+            } else {
+                0
+            };
             for &xf in &self.user_transforms {
                 apply_panel_transform(&mut next, None, xf, opts);
             }
             next.edges = prev_edges;
-            if next.material.is_none() {
-                next.material = prev_mat;
-            }
-            if next.grain == model::GrainDirection::None {
-                next.grain = prev_grain;
-            }
+
+            self.dxf_program = raw_dxf;
+            self.auto_z_rot_steps = auto_steps;
             self.program = next;
         }
     }
 
-    /// Aplikuje obrót lub odbicie lustrzane na gotowych parametrach `PanelProgram` (natychmiastowo, wraz z obrzeżami).
+    /// Zwraca pełną listę transformacji ekranowych łączących stały układ `dxf_program` z aktualnym ułożeniem na ekranie.
+    pub fn dxf_display_transforms(&self) -> Vec<PanelTransform> {
+        let mut steps = Vec::with_capacity(self.auto_z_rot_steps + self.user_transforms.len());
+        for _ in 0..self.auto_z_rot_steps {
+            push_simplified_transform(&mut steps, PanelTransform::Rotate90Plus);
+        }
+        for &xf in &self.user_transforms {
+            push_simplified_transform(&mut steps, xf);
+        }
+        steps
+    }
+
+    /// Ustawia kierunek strzałki usłojenia w stałym układzie DXF i synchronizuje `program` maszyny.
+    pub fn set_dxf_grain(&mut self, dxf_grain: GrainDirection) {
+        self.dxf_program.grain = dxf_grain;
+        let rot90_cnt = self
+            .dxf_display_transforms()
+            .iter()
+            .filter(|xf| matches!(xf, PanelTransform::Rotate90Plus | PanelTransform::Rotate90Minus))
+            .count();
+        self.program.grain = if rot90_cnt % 2 == 1 {
+            match dxf_grain {
+                GrainDirection::Length => GrainDirection::Width,
+                GrainDirection::Width => GrainDirection::Length,
+                GrainDirection::None => GrainDirection::None,
+            }
+        } else {
+            dxf_grain
+        };
+    }
+
+    /// Aplikuje obrót lub odbicie lustrzane na parametrach maszyny `PanelProgram` (DXF zostaje stały względem formatki).
     pub fn apply_transform(&mut self, xf: PanelTransform, opts: &ConvertOptions) {
         apply_panel_transform(&mut self.program, Some(&mut self.edge_manual), xf, opts);
         push_simplified_transform(&mut self.user_transforms, xf);
@@ -120,13 +167,21 @@ pub fn load_step_panel(
         .to_string();
 
     let solid = parse_and_normalize_step(&content)?;
-    let program = detect_panel_program(&solid, &stem, opts);
+    let dxf_program = detect_panel_program_raw(&solid, &stem, opts);
+    let mut program = dxf_program.clone();
+    let auto_z_rot_steps = if opts.auto_flip_top_bottom {
+        auto_orient_in_z(&mut program, opts)
+    } else {
+        0
+    };
 
     Ok(LoadedStepPanel {
         source_path: Some(input_path.to_path_buf()),
         file_stem: stem,
         solid: Some(solid),
         program,
+        dxf_program,
+        auto_z_rot_steps,
         edge_manual: [false; 4],
         user_transforms: Vec::new(),
         manual_skip: false,
@@ -154,7 +209,13 @@ pub fn save_program_scx_passes(
             continue;
         }
         let out_path = output_dir.join(format!("{}{}.scx", file_stem, pass.file_suffix));
-        let xml = render_scx_xml(&pass.scx_program);
+        let xml = render_scx_xml_full(
+            &pass.scx_program,
+            opts.saw_blade_thickness,
+            opts.max_saw_groove_width,
+            opts.top_router_dia,
+            opts.bottom_spindle_dia,
+        );
         fs::write(&out_path, xml.as_bytes())
             .map_err(|e| format!("Błąd zapisu '{}': {}", out_path.display(), e))?;
         written.push(out_path);
@@ -243,15 +304,21 @@ mod tests {
         cfg.default_open_dir = r"C:\Projekty\Test\STEP".into();
         cfg.default_save_dir = r"C:\Projekty\Test".into();
         cfg.lamello_surface_depth = 14.1;
-        cfg.dxf_depth_layers = true;
+        cfg.dxf_depth_layers = false;
         cfg.dxf_layer_rozkroj = "CUT".into();
+        cfg.dxf_layer_cabineo = "CAB_LAYER".into();
+        cfg.rabbet_x_use_saw = false;
+        cfg.max_saw_groove_width = 10.0;
         let ini = cfg.to_ini();
         let parsed = AppConfig::from_ini(&ini);
         assert_eq!(parsed.default_open_dir, r"C:\Projekty\Test\STEP");
         assert_eq!(parsed.default_save_dir, r"C:\Projekty\Test");
         assert_eq!(parsed.lamello_surface_depth, 14.1);
-        assert!(parsed.dxf_depth_layers);
+        assert!(!parsed.dxf_depth_layers);
         assert_eq!(parsed.dxf_layer_rozkroj, "CUT");
+        assert_eq!(parsed.dxf_layer_cabineo, "CAB_LAYER");
+        assert!(!parsed.rabbet_x_use_saw);
+        assert_eq!(parsed.max_saw_groove_width, 10.0);
     }
 
     #[test]
@@ -594,5 +661,394 @@ mod tests {
             .iter()
             .any(|pt| (pt.x - 600.0).abs() < 0.5 && pt.y.abs() < 0.5);
         assert!(has_origin && has_top_left);
+    }
+
+    #[test]
+    fn test_saw_groove_and_rabbet_width_rules() {
+        use crate::model::{
+            ConvertOptions, EdgeBanding, GrainDirection, Operation, PanelProgram, Point2,
+            groove_saw_passes, groove_uses_saw_blade,
+        };
+        use crate::scx_writer::render_scx_xml_with_saw_limits;
+        use crate::transforms::recompute_panel_warnings;
+
+        // 1. 3 mm (< 4 mm tarczy) -> tarcza nie wykona, przełącza na frez ATC + ostrzeżenie
+        assert!(!groove_uses_saw_blade(5, 10.0, 10.0, 3.0, false, true, 4.0, 12.0));
+        // 2. 4 mm -> 1 przejście tarczy
+        assert!(groove_uses_saw_blade(5, 10.0, 10.0, 4.0, false, true, 4.0, 12.0));
+        assert_eq!(groove_saw_passes(4.0, 4.0), 1);
+        // 3. 6 mm / 12 mm -> 2 / 3 przejścia tarczy
+        assert_eq!(groove_saw_passes(6.0, 4.0), 2);
+        assert_eq!(groove_saw_passes(12.0, 4.0), 3);
+        assert!(groove_uses_saw_blade(5, 10.0, 10.0, 12.0, true, true, 4.0, 12.0));
+        // 4. > 12 mm (np. 14 mm) -> wyłącznie frezowanie ATC
+        assert!(!groove_uses_saw_blade(5, 10.0, 10.0, 14.0, true, true, 4.0, 12.0));
+        assert!(!groove_uses_saw_blade(5, 10.0, 10.0, 14.0, false, true, 4.0, 12.0));
+        // 5. Wręg w osi X (6 mm) z wyłączonym prefer_saw -> frez ATC Type="3"
+        assert!(!groove_uses_saw_blade(5, 3.0, 3.0, 6.0, true, false, 4.0, 12.0));
+
+        let mut p = PanelProgram {
+            id: "WR1".into(),
+            name: "WR1".into(),
+            length: 600.0,
+            width: 400.0,
+            thickness: 18.0,
+            material: None,
+            grain: GrainDirection::None,
+            outline: vec![
+                Point2::new(600.0, 400.0),
+                Point2::new(0.0, 400.0),
+                Point2::new(0.0, 0.0),
+                Point2::new(600.0, 0.0),
+            ],
+            operations: vec![
+                Operation::Groove {
+                    face: 5,
+                    x: 0.0,
+                    y: 3.0,
+                    z: 18.0,
+                    end_x: 600.0,
+                    end_y: 3.0,
+                    end_z: 18.0,
+                    depth: 10.0,
+                    width: 6.0,
+                    tool_offset: "中".into(),
+                    is_rabbet: true,
+                    prefer_saw: false,
+                    mill_config: Default::default(),
+                },
+                Operation::Groove {
+                    face: 5,
+                    x: 0.0,
+                    y: 50.0,
+                    z: 18.0,
+                    end_x: 600.0,
+                    end_y: 50.0,
+                    end_z: 18.0,
+                    depth: 8.0,
+                    width: 3.0,
+                    tool_offset: "中".into(),
+                    is_rabbet: false,
+                    prefer_saw: true,
+                    mill_config: Default::default(),
+                },
+            ],
+            edges: EdgeBanding::default(),
+            warnings: vec![],
+            flipped_top_bottom: false,
+        };
+        recompute_panel_warnings(&mut p, &ConvertOptions::default());
+        assert!(p.warnings.iter().any(|w| w.contains("węższa niż tarcza")));
+        let xml = render_scx_xml_with_saw_limits(&p, 4.0, 12.0);
+        assert!(!xml.contains("Type=\"4\""));
+        assert_eq!(xml.matches("Type=\"3\"").count(), 2);
+    }
+
+    #[test]
+    fn test_five_solidcraft_ap242_sample_panels() {
+        use crate::dxf_writer::{DxfExportOptions, render_dxf};
+        use crate::model::{ConvertOptions, Operation};
+        use crate::scx_writer::render_scx_xml;
+        use std::path::PathBuf;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap()
+            .join("Formatki testowe");
+        if !dir.is_dir() {
+            return;
+        }
+
+        let opts = ConvertOptions::default();
+        let dxf_opts = DxfExportOptions::default();
+
+        // 1. OTWOR W BRZEGU 75mm.step -> 3 otwory boczne (75 mm obcięte do 50 mm) + podcięcie narożne R20 (ContourCut F6+F5)
+        let p_edge = super::load_step_panel(&dir.join("OTWOR W BRZEGU 75mm.step"), &opts).unwrap();
+        assert_eq!(p_edge.program.operations.len(), 4);
+        assert!(p_edge.program.operations.iter().any(|o| matches!(
+            o,
+            Operation::HorizontalDrill { depth, diameter, .. }
+                if (*diameter - 5.0).abs() < 0.1 && (*depth - 50.0).abs() < 0.01
+        )));
+        assert!(p_edge.program.operations.iter().any(|o| matches!(
+            o,
+            Operation::ContourCut { .. }
+        )));
+        let scx_edge = render_scx_xml(&p_edge.program);
+        assert!(scx_edge.contains("Face=\"6\"") && scx_edge.contains("Face=\"5\""));
+        assert!(scx_edge.contains("Pocket=\"0\" Closed=\"0\""));
+        let dxf_edge = render_dxf(&p_edge.program, &dxf_opts);
+        assert!(dxf_edge.contains("42\r\n-0.4142\r\n"));
+        assert!(dxf_edge.contains("\r\nWIERCENIE_BOK\r\n"));
+
+        // 2. OTWORY_PRZELOTOWE.step -> duży okrąg Ø60 + okienko przelotowe 15×200 + podcięcie narożne R20 (ContourCut)
+        let p_thru = super::load_step_panel(&dir.join("OTWORY_PRZELOTOWE.step"), &opts).unwrap();
+        assert_eq!(p_thru.program.operations.len(), 3);
+        let scx_thru = render_scx_xml(&p_thru.program);
+        assert!(scx_thru.matches("Type=\"3\"").count() >= 4); // Ø60 Pocket + 15×200 Pocket + podcięcie R20 (trociny + F6 + F5)
+        assert!(scx_thru.contains("Depth=\"18.1\""));
+        assert!(scx_thru.contains("Angle=\"-90\""));
+        let dxf_thru = render_dxf(&p_thru.program, &dxf_opts);
+        assert!(dxf_thru.contains("0\r\nCIRCLE\r\n8\r\nFREZOWANIE\r\n"));
+
+        // 3. Wreg_Nut.step -> Nuta 4×8 (Nutowanie GF8) + Wręg 6×10 (Frezowanie GF10) + podcięcie narożne R20 (ContourCut)
+        let p_wn = super::load_step_panel(&dir.join("Wreg_Nut.step"), &opts).unwrap();
+        assert_eq!(p_wn.program.operations.len(), 3);
+        let scx_wn = render_scx_xml(&p_wn.program);
+        assert_eq!(scx_wn.matches("Type=\"4\"").count(), 2);
+        let dxf_wn = render_dxf(&p_wn.dxf_program, &dxf_opts);
+        assert!(dxf_wn.contains("\r\nNutowanie GF8\r\n"));
+        assert!(dxf_wn.contains("\r\nFrezowanie GF10\r\n"));
+
+        // 4. GNIAZDA_ GORA DOL.step -> 3 fasolki R10 u góry (Face 5) + 1 prostokąt od spodu (Face 6 -> DASHED w DXF) + podcięcie R20
+        let p_pock = super::load_step_panel(&dir.join("GNIAZDA_ GORA DOL.step"), &opts).unwrap();
+        assert_eq!(p_pock.program.operations.len(), 5);
+        let dxf_pock = render_dxf(&p_pock.program, &dxf_opts);
+        assert!(dxf_pock.contains("0\r\nPOLYLINE\r\n8\r\nFrezowanie GF5\r\n6\r\nDASHED\r\n"));
+        assert!(dxf_pock.contains("\r\nFrezowanie GF10\r\n"));
+
+        // 5. LAMELO_CABINEO.step -> 5 wierceń pionowych + 2 złączki Lamello Cabineo + podcięcie narożne R20
+        let p_cab = super::load_step_panel(&dir.join("LAMELO_CABINEO.step"), &opts).unwrap();
+        assert_eq!(p_cab.program.operations.len(), 8);
+        let cab_cnt = p_cab
+            .program
+            .operations
+            .iter()
+            .filter(|o| matches!(o, Operation::LamelloCabineo { .. }))
+            .count();
+        assert_eq!(cab_cnt, 2);
+        let scx_cab = render_scx_xml(&p_cab.program);
+        // 5 zwykłych wierceń + 2×3 = 6 wierceń Ø15 pod Cabineo = 11 operacji Type="2" oraz kołnierz Type="3" Depth="1" + podcięcie R20
+        assert_eq!(scx_cab.matches("Type=\"2\"").count(), 11);
+        assert_eq!(scx_cab.matches("Diameter=\"15\" Depth=\"10\"").count(), 6);
+        assert!(scx_cab.matches("Type=\"3\"").count() >= 3);
+        assert!(scx_cab.contains("Depth=\"1\""));
+        let dxf_cab = render_dxf(&p_cab.dxf_program, &dxf_opts);
+        assert!(dxf_cab.contains("\r\nCABINEO GF10\r\n"));
+        assert!(dxf_cab.contains("\r\nCABINEO GF1\r\n"));
+        assert!(dxf_cab.contains("\r\nSTRZALKA\r\n"));
+
+        // 6. TopSolid pełna geometria 3D gniazd T-slot Lamello P14 w krawędziach -> ZERO fałszywych kieszeni MillPocket!
+        let p_ts_dwu =
+            super::load_step_panel(&dir.join("LAMELO_TENSO_FREZ_DWUSTRONIE.STEP"), &opts).unwrap();
+        assert_eq!(
+            p_ts_dwu
+                .program
+                .operations
+                .iter()
+                .filter(|o| matches!(o, Operation::MillPocket { .. }))
+                .count(),
+            0
+        );
+        assert_eq!(p_ts_dwu.program.operations.len(), 13); // 12× Lamello P14 + 1× Wręg/Nuta
+
+        let p_ts_tar =
+            super::load_step_panel(&dir.join("LAMELO_TENSO_TARCZA.STEP"), &opts).unwrap();
+        assert_eq!(
+            p_ts_tar
+                .program
+                .operations
+                .iter()
+                .filter(|o| matches!(o, Operation::MillPocket { .. }))
+                .count(),
+            0
+        );
+        assert_eq!(p_ts_tar.program.operations.len(), 5); // 4× Lamello P14 w krawędziach + 1× Wręg/Nuta
+    }
+
+    #[test]
+    fn test_dxf_stays_fixed_relative_to_panel_under_rotations_and_mirrors() {
+        use crate::dxf_writer::{DxfExportOptions, render_dxf};
+        use crate::model::{ConvertOptions, EdgeBanding, GrainDirection, Operation, PanelProgram, Point2};
+        use crate::transforms::{PanelTransform, ensure_saw_grooves_on_top};
+
+        let opts = ConvertOptions::default();
+        let dxf_opts = DxfExportOptions::default();
+
+        let base_prog = PanelProgram {
+            id: "FRONT_L".into(),
+            name: "FRONT_LEWY".into(),
+            length: 716.0,
+            width: 396.0,
+            thickness: 18.0,
+            material: None,
+            grain: GrainDirection::Length,
+            outline: vec![
+                Point2::new(716.0, 396.0),
+                Point2::new(0.0, 396.0),
+                Point2::new(0.0, 0.0),
+                Point2::new(716.0, 0.0),
+            ],
+            operations: vec![
+                // Puszki zawiasów przy krawędzi Y = 22 (od strony łap w układzie początkowym)
+                Operation::VerticalDrill {
+                    face: 5,
+                    x: 100.0,
+                    y: 22.0,
+                    diameter: 35.0,
+                    depth: 13.0,
+                    is_through: false,
+                },
+                Operation::VerticalDrill {
+                    face: 5,
+                    x: 616.0,
+                    y: 22.0,
+                    diameter: 35.0,
+                    depth: 13.0,
+                    is_through: false,
+                },
+            ],
+            edges: EdgeBanding::default(),
+            warnings: vec![],
+            flipped_top_bottom: false,
+        };
+
+        let mut loaded = super::LoadedStepPanel {
+            source_path: None,
+            file_stem: "FRONT_LEWY".into(),
+            solid: None,
+            program: base_prog.clone(),
+            dxf_program: base_prog,
+            auto_z_rot_steps: 0,
+            edge_manual: [false; 4],
+            user_transforms: Vec::new(),
+            manual_skip: false,
+        };
+
+        let dxf_before = render_dxf(&loaded.dxf_program, &dxf_opts);
+
+        // Operator obraca formatkę o 180° (+90° dwa razy), aby puszki były naprzeciw łap w maszynie:
+        loaded.apply_transform(PanelTransform::Rotate90Plus, &opts);
+        loaded.apply_transform(PanelTransform::Rotate90Plus, &opts);
+        if let Operation::VerticalDrill { y, .. } = loaded.program.operations[0] {
+            assert!((y - 374.0).abs() < 1e-4);
+        }
+        // Natomiast DXF pozostaje stały względem formatki (nie zamienia lewej w prawą!):
+        let dxf_after_180 = render_dxf(&loaded.dxf_program, &dxf_opts);
+        assert_eq!(dxf_before, dxf_after_180);
+
+        // Nawet po obrocie +90° lub odbiciu lustrzanym na maszynie — DXF dalej jest stały względem formatki:
+        loaded.apply_transform(PanelTransform::Rotate90Plus, &opts);
+        loaded.apply_transform(PanelTransform::MirrorLeftRight, &opts);
+        assert_eq!(dxf_before, render_dxf(&loaded.dxf_program, &dxf_opts));
+
+        // Nutowanie wybrane tarczą na spodzie (Face 6) automatycznie obraca formatkę tarczą do góry (Face 5):
+        let mut groove_panel = loaded.dxf_program.clone();
+        groove_panel.operations.push(Operation::Groove {
+            face: 6,
+            x: 716.0,
+            y: 50.0,
+            z: 0.0,
+            end_x: 0.0,
+            end_y: 50.0,
+            end_z: 0.0,
+            depth: 8.0,
+            width: 4.0,
+            tool_offset: "中".into(),
+            is_rabbet: false,
+            prefer_saw: true,
+            mill_config: Default::default(),
+        });
+        assert!(ensure_saw_grooves_on_top(&mut groove_panel, None, &opts));
+        assert!(groove_panel.operations.iter().any(|o| matches!(
+            o,
+            Operation::Groove { face: 5, prefer_saw: true, .. }
+        )));
+    }
+
+    #[test]
+    fn test_mill_planner_rabbet_pocket_and_dual_spindle_undercut() {
+        use crate::mill_planner::{detect_contour_undercuts, plan_operation_passes};
+        use crate::model::{
+            EdgeBanding, GrainDirection, MillPathConfig, Operation, PanelProgram, Point2,
+        };
+        use crate::scx_writer::render_scx_xml_full;
+
+        // Kontur z wycięciem narożnym L (60×60 mm w lewym dolnym narożniku X=600, Y=400), CW na ekranie:
+        let outline = vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(0.0, 400.0),
+            Point2::new(540.0, 400.0),
+            Point2::new(540.0, 340.0),
+            Point2::new(600.0, 340.0),
+            Point2::new(600.0, 0.0),
+        ];
+        let undercuts = detect_contour_undercuts(&outline, 600.0, 400.0, 8.0);
+        assert_eq!(undercuts.len(), 1);
+
+        let rabbet_op = Operation::Groove {
+            face: 5,
+            x: 0.0,
+            y: 3.0,
+            z: 18.0,
+            end_x: 600.0,
+            end_y: 3.0,
+            end_z: 18.0,
+            depth: 10.0,
+            width: 6.0,
+            tool_offset: "中".into(),
+            is_rabbet: true,
+            prefer_saw: false,
+            mill_config: MillPathConfig::with_lead(8.0),
+        };
+
+        let pocket_op = Operation::MillPocket {
+            face: 5,
+            depth: 8.0,
+            is_through: false,
+            circle: None,
+            contour: vec![
+                Point2::new(200.0, 150.0),
+                Point2::new(300.0, 150.0),
+                Point2::new(300.0, 200.0),
+                Point2::new(200.0, 200.0),
+            ],
+            mill_config: MillPathConfig::with_lead(8.0),
+        };
+
+        let panel = PanelProgram {
+            id: "MP_1".into(),
+            name: "MILL_PLAN_TEST".into(),
+            length: 600.0,
+            width: 400.0,
+            thickness: 18.0,
+            material: None,
+            grain: GrainDirection::Length,
+            outline,
+            operations: vec![rabbet_op.clone(), pocket_op.clone(), undercuts[0].clone()],
+            edges: EdgeBanding {
+                face1_bottom: 2.0,
+                face2_top: 2.0,
+                face3_left: 2.0,
+                face4_right: 2.0,
+            },
+            warnings: vec![],
+            flipped_top_bottom: false,
+        };
+
+        // 1. Wręg 6 mm frezem Ø12 -> 1 otwarta linia (Pocket=0, Closed=0), środek freza na Y = 6 - 6 = 0.0 mm (krawędź freza idealnie na progu wręgu Y=6!)
+        let rabbet_passes = plan_operation_passes(&rabbet_op, &panel, 12.0, 12.0, 4.0, 12.0);
+        assert_eq!(rabbet_passes.len(), 1);
+        assert!(!rabbet_passes[0].pocket && !rabbet_passes[0].closed);
+        assert_eq!(rabbet_passes[0].scx_vertices.len(), 2);
+        assert!((rabbet_passes[0].scx_vertices[0].y - 0.0).abs() < 1e-4);
+        assert!(rabbet_passes[0].scx_vertices[0].x <= -7.9 || rabbet_passes[0].scx_vertices[1].x <= -7.9);
+
+        // 2. Gniazdo wewnętrzne -> zawsze Pocket=1, Closed=1 (na trociny)
+        let pocket_passes = plan_operation_passes(&pocket_op, &panel, 12.0, 12.0, 4.0, 12.0);
+        assert_eq!(pocket_passes.len(), 1);
+        assert!(pocket_passes[0].pocket && pocket_passes[0].closed);
+
+        // 3. Wycięcie narożne L 60×60 mm z oklejonymi krawędziami -> rozbicie klocka na trociny + wejście F6 (lewa) + wejście F5 (prawa)
+        let uc_passes = plan_operation_passes(&undercuts[0], &panel, 12.0, 12.0, 4.0, 12.0);
+        assert!(uc_passes.len() >= 2);
+        assert!(uc_passes.iter().any(|p| p.face == 6 && !p.closed));
+        assert!(uc_passes.iter().any(|p| p.face == 5 && !p.closed));
+        assert!(uc_passes.iter().any(|p| p.pocket && p.closed));
+
+        let xml = render_scx_xml_full(&panel, 4.0, 12.0, 12.0, 12.0);
+        assert!(xml.contains("Pocket=\"1\" Closed=\"1\""));
+        assert!(xml.contains("Pocket=\"0\" Closed=\"0\""));
     }
 }

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Root Cad="BuiltInCad" version="2.0">
+  <Project>
+    <Panels>
+      <Panel IsProduce="true" ID="S1_01" Name="LAMELO_TENSO_FREZ" Length="500" Width="271" Thickness="19" Grain="L" MachiningPoint="1">
+        <Outline>
+          <Point X="500" Y="271" />
+          <Point X="0" Y="271" />
+          <Point X="0" Y="0" />
+          <Point X="500" Y="0" />
+        </Outline>
+        <Innerlines />
+        <Machines>
+          <Machining Type="2" IsGenCode="2" Face="5" X="250" Y="38" Diameter="8" Depth="15.4034" />
+          <Machining Type="2" IsGenCode="2" Face="5" X="250" Y="138.5" Diameter="8" Depth="15.4034" />
+          <Machining Type="2" IsGenCode="2" Face="5" X="250" Y="239" Diameter="8" Depth="15.4034" />
+          <Machining Type="1" IsGenCode="2" Face="3" X="500" Y="26" Z="9.5" Diameter="8" Depth="30.4034" />
+          <Machining Type="1" IsGenCode="2" Face="3" X="500" Y="166" Z="9.5" Diameter="8" Depth="30.4034" />
+          <Machining Type="2" IsGenCode="2" Face="5" X="53" Y="233" Diameter="5" Depth="14.5022" />
+          <Machining Type="2" IsGenCode="2" Face="5" X="85" Y="233" Diameter="5" Depth="14.5022" />
+          <Machining Type="2" IsGenCode="2" Face="5" X="415" Y="233" Diameter="5" Depth="14.5022" />
+          <Machining Type="2" IsGenCode="2" Face="5" X="447" Y="233" Diameter="5" Depth="14.5022" />
+          <Machining Type="1002" IsGenCode="2" Face="5" Direction="Y" X="490.5" Y="70" Z="19" Length="66" Width="9,8" MaxDepth="14" />
+          <Machining Type="1002" IsGenCode="2" Face="5" Direction="Y" X="490.5" Y="207" Z="19" Length="66" Width="9,8" MaxDepth="14" />
+          <Machining Type="1002" IsGenCode="2" Face="5" Direction="Y" X="9.5" Y="70" Z="19" Length="66" Width="9,8" MaxDepth="14" />
+          <Machining Type="1002" IsGenCode="2" Face="5" Direction="Y" X="9.5" Y="207" Z="19" Length="66" Width="9,8" MaxDepth="14" />
+          <Machining Type="4" IsGenCode="2" Face="5" X="500" Y="3" Z="19" EndX="0" EndY="3" EndZ="19" Depth="10" Width="6" ToolOffset="中" />
+        </Machines>
+        <EdgeGroup X1="0" Y1="0">
+          <Edge Face="2" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+          <Edge Face="1" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+          <Edge Face="4" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+          <Edge Face="3" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+        </EdgeGroup>
+      </Panel>
+    </Panels>
+  </Project>
+</Root>

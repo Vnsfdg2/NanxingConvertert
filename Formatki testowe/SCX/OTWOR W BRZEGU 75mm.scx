@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Root Cad="BuiltInCad" version="2.0">
+  <Project>
+    <Panels>
+      <Panel IsProduce="true" ID="OTWOR W BRZEGU 75mm" Name="OTWOR W BRZEGU 75mm" Length="600" Width="400" Thickness="18" Grain="L" MachiningPoint="1">
+        <Outline>
+          <Point X="0" Y="360" />
+          <Point X="0" Y="0" />
+          <Point X="600" Y="0" />
+          <Point X="600" Y="400" />
+          <Point X="120" Y="400" />
+          <Point X="120" Y="380" />
+          <Point X="119.6962" Y="376.527" />
+          <Point X="118.7939" Y="373.1596" />
+          <Point X="117.3205" Y="370" />
+          <Point X="115.3209" Y="367.1442" />
+          <Point X="112.8558" Y="364.6791" />
+          <Point X="110" Y="362.6795" />
+          <Point X="106.8404" Y="361.2061" />
+          <Point X="103.473" Y="360.3038" />
+          <Point X="100" Y="360" />
+        </Outline>
+        <Innerlines />
+        <Machines>
+          <Machining Type="1" IsGenCode="2" Face="3" X="600" Y="221.5768" Z="9" Diameter="8" Depth="34.4034" />
+          <Machining Type="1" IsGenCode="2" Face="3" X="600" Y="268.0591" Z="9" Diameter="8" Depth="34.4034" />
+          <Machining Type="1" IsGenCode="2" Face="3" X="600" Y="73.4138" Z="9" Diameter="5" Depth="50" />
+          <Machining Type="3" IsGenCode="2" Face="5" X="-2" Y="360" Depth="18.1" Diameter="0" ToolOffset="Undefined" DeepOffset="0" Pocket="1" Closed="1">
+            <MillPreDefinedRectangle Length="0" Width="0" X="0" Y="0" Z="0" Radius="0" CornerBotLeft="0" CornerBotRight="0" CornerTopLeft="0" CornerTopRight="0" />
+            <Lines>
+              <Line LineID="0" EndX="100" EndY="360" Angle="0" />
+              <Line LineID="1" EndX="120" EndY="380" Angle="-90" />
+              <Line LineID="2" EndX="120" EndY="402" Angle="0" />
+              <Line LineID="3" EndX="-2" EndY="402" Angle="0" />
+              <Line LineID="4" EndX="-2" EndY="360" Angle="0" />
+            </Lines>
+          </Machining>
+          <Machining Type="3" IsGenCode="2" Face="6" X="114" Y="408" Depth="18.1" Diameter="0" ToolOffset="中" DeepOffset="0" Pocket="0" Closed="0">
+            <MillPreDefinedRectangle Length="0" Width="0" X="0" Y="0" Z="0" Radius="0" CornerBotLeft="0" CornerBotRight="0" CornerTopLeft="0" CornerTopRight="0" />
+            <Lines>
+              <Line LineID="0" EndX="114" EndY="380.1309" Angle="0" />
+              <Line LineID="1" EndX="113.941" EndY="378.7803" Angle="0" />
+              <Line LineID="2" EndX="113.7817" EndY="377.5699" Angle="0" />
+              <Line LineID="3" EndX="113.5174" EndY="376.378" Angle="0" />
+              <Line LineID="4" EndX="113.1503" EndY="375.2137" Angle="0" />
+              <Line LineID="5" EndX="112.6831" EndY="374.0858" Angle="0" />
+              <Line LineID="6" EndX="112.1194" EndY="373.0029" Angle="0" />
+              <Line LineID="7" EndX="111.4634" EndY="371.9732" Angle="0" />
+              <Line LineID="8" EndX="110.7202" EndY="371.0046" Angle="0" />
+              <Line LineID="9" EndX="109.8955" EndY="370.1045" Angle="0" />
+              <Line LineID="10" EndX="108.9954" EndY="369.2798" Angle="0" />
+              <Line LineID="11" EndX="108.0268" EndY="368.5366" Angle="0" />
+              <Line LineID="12" EndX="106.9971" EndY="367.8806" Angle="0" />
+              <Line LineID="13" EndX="105.9142" EndY="367.3169" Angle="0" />
+              <Line LineID="14" EndX="104.7863" EndY="366.8497" Angle="0" />
+              <Line LineID="15" EndX="103.622" EndY="366.4826" Angle="0" />
+              <Line LineID="16" EndX="102.4301" EndY="366.2183" Angle="0" />
+              <Line LineID="17" EndX="101.2197" EndY="366.059" Angle="0" />
+              <Line LineID="18" EndX="100.222" EndY="366.0154" Angle="0" />
+            </Lines>
+          </Machining>
+          <Machining Type="3" IsGenCode="2" Face="5" X="-8" Y="366" Depth="18.1" Diameter="0" ToolOffset="中" DeepOffset="0" Pocket="0" Closed="0">
+            <MillPreDefinedRectangle Length="0" Width="0" X="0" Y="0" Z="0" Radius="0" CornerBotLeft="0" CornerBotRight="0" CornerTopLeft="0" CornerTopRight="0" />
+            <Lines>
+              <Line LineID="0" EndX="99.8691" EndY="366" Angle="0" />
+              <Line LineID="1" EndX="101.2197" EndY="366.059" Angle="0" />
+              <Line LineID="2" EndX="102.4301" EndY="366.2183" Angle="0" />
+              <Line LineID="3" EndX="103.622" EndY="366.4826" Angle="0" />
+              <Line LineID="4" EndX="104.1557" EndY="366.6509" Angle="0" />
+            </Lines>
+          </Machining>
+        </Machines>
+        <EdgeGroup X1="0" Y1="0">
+          <Edge Face="2" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+          <Edge Face="1" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+          <Edge Face="4" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+          <Edge Face="3" Thickness="0" Pre_Milling="0" X="0" Y="0" CentralAngle="0" />
+        </EdgeGroup>
+      </Panel>
+    </Panels>
+  </Project>
+</Root>
