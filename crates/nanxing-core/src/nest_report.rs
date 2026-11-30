@@ -676,7 +676,7 @@ fn write_sheet_page(
         list_cls = list_density_cls,
     );
 
-    for (code, full_name, qty) in &rows {
+    for (_code, full_name, qty) in &rows {
         let qty_html = if *qty > 1 {
             format!(r#"<span class="part-qty">×{qty}</span>"#)
         } else {
@@ -684,9 +684,8 @@ fn write_sheet_page(
         };
         let _ = writeln!(
             html,
-            r#"          <li class="part-row" title="{title}"><span class="part-code">{code}</span><span class="part-name">{name}</span>{qty}</li>"#,
+            r#"          <li class="part-row" title="{title}"><span class="part-name">{name}</span>{qty}</li>"#,
             title = escape_html(full_name),
-            code = escape_html(code),
             name = escape_html(full_name),
             qty = qty_html,
         );
@@ -822,6 +821,7 @@ mod tests {
             area_mm2: bbox_w * bbox_h,
             paired_slant: false,
             inside_frame: false,
+            frozen: false,
         }
     }
 

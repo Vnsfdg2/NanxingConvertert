@@ -11,6 +11,8 @@ use egui::{
     ScrollArea, Sense, Shape, Stroke, StrokeKind, Vec2,
 };
 use nanxing_core::config::AppConfig;
+use nanxing_core::csv_edges::update_csv_with_nesting_file;
+use nanxing_core::dxf_reader::poly_bbox;
 use nanxing_core::dxf_writer::{
     DxfEntity, aci_to_rgb, tessellate_dxf_open_polyline, tessellate_dxf_polyline,
     transform_dxf_entity_ex,
@@ -20,8 +22,8 @@ use nanxing_core::nest_report::{
     NEST_REPORT_FILENAME, NestReportOptions, render_nesting_html_report,
 };
 use nanxing_core::nesting::{
-    NestConfig, NestInputPart, NestResult, NestRotationMode, NestedSheet, export_nested_sheet_dxf,
-    point_in_polygon, run_nesting_with_progress,
+    FrozenPlacement, NestConfig, NestInputPart, NestResult, NestRotationMode, NestedSheet,
+    export_nested_sheet_dxf, point_in_polygon, run_nesting_with_frozen,
 };
 use nanxing_core::{LoadedStepPanel, format_num};
 
@@ -56,6 +58,7 @@ impl Default for StepNestOverride {
 #[derive(Debug, Clone)]
 pub struct StandaloneDxfEntry {
     pub id: u64,
+    #[allow(dead_code)]
     pub source_path: PathBuf,
     pub enabled: bool,
     pub part: NestInputPart,
@@ -71,6 +74,8 @@ pub struct NestingUiState {
     pub left_tab: NestLeftTab,
     pub drawer_open: bool,
     pub export_modal_open: bool,
+    pub loaded_csv_path: Option<PathBuf>,
+    pub update_csv_on_export: bool,
 
     pub step_overrides: HashMap<String, StepNestOverride>,
     pub dxf_entries: Vec<StandaloneDxfEntry>,
@@ -80,6 +85,8 @@ pub struct NestingUiState {
     pub show_unplaced_tab: bool,
     pub selected_part_id: Option<u64>,
     pub hovered_instance_idx: Option<usize>,
+    /// (sheet_idx, inst_idx, part_id, part_name, is_frozen, menu_pos)
+    pub ctx_menu_part: Option<(usize, usize, u64, String, bool, Pos2)>,
 
     pub zoom: f32,
     pub pan: Vec2,
@@ -102,6 +109,8 @@ impl Default for NestingUiState {
             left_tab: NestLeftTab::Parts,
             drawer_open: false,
             export_modal_open: false,
+            loaded_csv_path: None,
+            update_csv_on_export: true,
             step_overrides: HashMap::new(),
             dxf_entries: Vec::new(),
             next_dxf_id: DXF_PART_ID_BASE,
@@ -109,6 +118,7 @@ impl Default for NestingUiState {
             show_unplaced_tab: false,
             selected_part_id: None,
             hovered_instance_idx: None,
+            ctx_menu_part: None,
             zoom: 1.0,
             pan: Vec2::ZERO,
             cursor_mm: None,
@@ -314,7 +324,9 @@ impl NestingUiState {
         // Automatyczne przełączenie lewego panelu na zakładkę "Płyty" i schowanie wysuwanego menu
         self.left_tab = NestLeftTab::Sheets;
         self.drawer_open = false;
+        self.ctx_menu_part = None;
 
+        let frozen_placements = self.collect_frozen_placements();
         let total_pcs: usize = parts.iter().map(|p| p.quantity).sum();
         self.last_parts_snapshot = parts.iter().map(|p| (p.part_id, p.clone())).collect();
         self.active_sheet_idx = 0;
@@ -353,10 +365,16 @@ impl NestingUiState {
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
             let ctx_prog = ctx_clone.clone();
-            let outcome = run_nesting_with_progress(&parts, &nest_cfg, cancel_for_thread, move |res| {
-                let _ = tx_prog.send(WorkerMsg::Progress(res));
-                ctx_prog.request_repaint();
-            })
+            let outcome = run_nesting_with_frozen(
+                &parts,
+                &nest_cfg,
+                &frozen_placements,
+                cancel_for_thread,
+                move |res| {
+                    let _ = tx_prog.send(WorkerMsg::Progress(res));
+                    ctx_prog.request_repaint();
+                },
+            )
             .map_err(|e| e.to_string());
 
             let _ = tx.send(WorkerMsg::Finished(outcome));
@@ -366,6 +384,45 @@ impl NestingUiState {
         Ok(format!(
             "Uruchomiono nesting v0.5 dla {} poz. ({total_pcs} szt.)…",
             self.last_parts_snapshot.len()
+        ))
+    }
+
+    pub fn open_or_update_csv_dialog(&mut self, default_dir: &str) -> Result<String, String> {
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Wybierz plik .CSV do zapisu pozycji nestingu (kol. 35..38)")
+            .add_filter("CSV (*.csv)", &["csv", "CSV"]);
+        if let Some(ref prev) = self.loaded_csv_path {
+            if let Some(parent) = prev.parent() {
+                if parent.is_dir() {
+                    dlg = dlg.set_directory(parent);
+                }
+            }
+        } else if let Some(dir) = existing_dir(default_dir) {
+            dlg = dlg.set_directory(dir);
+        }
+
+        let Some(file) = dlg.pick_file() else {
+            return Err(String::new());
+        };
+        let fname = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plik.csv")
+            .to_string();
+        self.loaded_csv_path = Some(file.clone());
+
+        if let Some(ref res) = self.result {
+            if !res.sheets.is_empty() {
+                let stats = update_csv_with_nesting_file(&file, &res.sheets)?;
+                return Ok(format!(
+                    "Zaktualizowano {fname}: dopisano kol. 35..38 (dopasowano {}/{} wierszy, układ górny lewy)",
+                    stats.matched_rows, stats.total_rows
+                ));
+            }
+        }
+
+        Ok(format!(
+            "Podpięto CSV: {fname} — uruchom nesting, a następnie kliknij ponownie CSV lub Eksport DXF"
         ))
     }
 
@@ -427,8 +484,16 @@ impl NestingUiState {
             report_note = format!(" + {NEST_REPORT_FILENAME}");
         }
 
+        let mut csv_note = String::new();
+        if self.update_csv_on_export {
+            if let Some(ref csv_path) = self.loaded_csv_path {
+                let stats = update_csv_with_nesting_file(csv_path, &res.sheets)?;
+                csv_note = format!(" + CSV ({}/{})", stats.matched_rows, stats.total_rows);
+            }
+        }
+
         Ok(format!(
-            "Zapisano {} płyt ({prefix}_01.dxf…){report_note} w {}",
+            "Zapisano {} płyt ({prefix}_01.dxf…){report_note}{csv_note} w {}",
             res.sheets.len(),
             folder.display()
         ))
@@ -666,6 +731,19 @@ impl NestingUiState {
                     });
                 }
 
+                let frozen_ids: std::collections::HashSet<u64> = self
+                    .result
+                    .as_ref()
+                    .map(|r| {
+                        r.sheets
+                            .iter()
+                            .flat_map(|s| s.placed.iter())
+                            .filter(|inst| inst.frozen)
+                            .map(|inst| inst.part_id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
                 let mut pending_select_part: Option<u64> = None;
 
                 // 1. Formatki wczytane ze STEP
@@ -717,11 +795,12 @@ impl NestingUiState {
                             })
                     };
 
-                    let _ = draw_nest_part_row_inner(
+                    draw_nest_part_row_inner(
                         ui,
                         ("step_nest_row", idx),
                         row_outer_w,
                         is_sel,
+                        frozen_ids.contains(&part_id),
                         &mut enabled,
                         &loaded.program.name,
                         "STEP",
@@ -729,13 +808,11 @@ impl NestingUiState {
                         loaded.dxf_program.length,
                         loaded.dxf_program.width,
                         loaded.dxf_program.thickness,
-                        loaded.dxf_program.material.as_deref().unwrap_or("Płyta"),
                         &mut ov.quantity,
                         cur_grain,
                         ov.mirror_override,
                         step_slanted,
                         step_holes,
-                        false,
                         &mut clicked_row,
                         &mut grain_cycled,
                         &mut mirror_cycled,
@@ -755,9 +832,8 @@ impl NestingUiState {
                 }
 
                 // 2. Zewnętrzne formatki DXF
-                let mut remove_dxf_idx: Option<usize> = None;
                 let cur_selected_id = self.selected_part_id;
-                for (d_idx, entry) in self.dxf_entries.iter_mut().enumerate() {
+                for entry in self.dxf_entries.iter_mut() {
                     if !q.is_empty() && !entry.part.name.to_lowercase().contains(&q) {
                         continue;
                     }
@@ -768,11 +844,12 @@ impl NestingUiState {
                     let mut grain_cycled = false;
                     let mut mirror_cycled = false;
 
-                    let del_clicked = draw_nest_part_row_inner(
+                    draw_nest_part_row_inner(
                         ui,
                         ("dxf_nest_row", part_id),
                         row_outer_w,
                         is_sel,
+                        frozen_ids.contains(&part_id),
                         &mut entry.enabled,
                         &entry.part.name,
                         "DXF",
@@ -780,13 +857,11 @@ impl NestingUiState {
                         entry.part.length,
                         entry.part.width,
                         entry.part.thickness,
-                        &entry.source_path.display().to_string(),
                         &mut entry.part.quantity,
                         cur_grain,
                         entry.part.mirror_override,
                         entry.part.has_slanted_edge,
                         entry.part.inner_holes.len(),
-                        true,
                         &mut clicked_row,
                         &mut grain_cycled,
                         &mut mirror_cycled,
@@ -799,16 +874,11 @@ impl NestingUiState {
                         entry.part.mirror_override =
                             cycle_mirror_override(entry.part.mirror_override);
                     }
-                    if del_clicked {
-                        remove_dxf_idx = Some(d_idx);
-                    } else if clicked_row {
+                    if clicked_row {
                         pending_select_part = Some(part_id);
                     }
                 }
 
-                if let Some(rem_i) = remove_dxf_idx {
-                    self.dxf_entries.remove(rem_i);
-                }
                 if let Some(pid) = pending_select_part {
                     self.select_part_and_jump_to_sheet(pid);
                 }
@@ -1088,14 +1158,18 @@ impl NestingUiState {
         &mut self,
         ctx: &egui::Context,
         ui: &mut egui::Ui,
-        step_panels: &[LoadedStepPanel],
+        step_panels: &mut [LoadedStepPanel],
         cfg: &mut AppConfig,
     ) -> (bool, Option<String>) {
         let mut cfg_changed = false;
         let mut status_msg: Option<String> = None;
 
-        if self.drawer_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.drawer_open = false;
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.ctx_menu_part.is_some() {
+                self.ctx_menu_part = None;
+            } else if self.drawer_open {
+                self.drawer_open = false;
+            }
         }
 
         // 1. Kompaktowy dolny pasek z najczęściej używanymi parametrami + przycisk wysuwanego segmentu
@@ -1315,7 +1389,7 @@ impl NestingUiState {
         if self.show_unplaced_tab {
             self.draw_unplaced_list(ui);
         } else {
-            self.draw_sheet_canvas(ui, cfg, drawer_rect_opt);
+            self.draw_sheet_canvas(ui, step_panels, cfg, drawer_rect_opt);
         }
 
         // 4. Wysuwany w górę segment zaawansowanych opcji (przysłania dolną część płyty, podzielony na 4 sekcje)
@@ -1325,7 +1399,93 @@ impl NestingUiState {
             }
         }
 
-        // 5. Okno dialogowe eksportu DXF (prefiks nazwy płyt + opcja nest_raport.html)
+        // 5. Menu kontekstowe PPM dla formatki na płycie (bez błękitnych otoczek, krótkie polecenia)
+        if let Some((sheet_idx, inst_idx, part_id, part_name, is_frozen, menu_pos)) =
+            self.ctx_menu_part.clone()
+        {
+            let sheet_has_frozen = self
+                .result
+                .as_ref()
+                .and_then(|r| r.sheets.get(sheet_idx))
+                .is_some_and(|s| s.placed.iter().any(|p| p.frozen));
+            let mut close_menu = false;
+
+            let area_resp = egui::Area::new(egui::Id::new("nest_sheet_part_ctx_menu"))
+                .order(Order::Foreground)
+                .fixed_pos(menu_pos)
+                .show(ctx, |ui| {
+                    Frame::NONE
+                        .fill(BG_1)
+                        .stroke(Stroke::new(1.0_f32, LINE_2))
+                        .inner_margin(Margin::same(4))
+                        .show(ui, |ui| {
+                            ui.set_min_width(126.0_f32);
+                            ui.spacing_mut().item_spacing.y = 2.0_f32;
+
+                            let freeze_lbl = if is_frozen { "Odmróź" } else { "Zamróź" };
+                            let freeze_col = if is_frozen { TX } else { Color32::from_rgb(96, 224, 148) };
+                            if draw_ctx_menu_item(ui, freeze_lbl, freeze_col) {
+                                if let Some(new_state) =
+                                    self.toggle_freeze_instance(sheet_idx, inst_idx)
+                                {
+                                    status_msg = Some(if new_state {
+                                        format!("Zamrożono: {part_name}")
+                                    } else {
+                                        format!("Odmrożono: {part_name}")
+                                    });
+                                }
+                                close_menu = true;
+                            }
+
+                            if draw_ctx_menu_item(ui, "Odznacz", TX) {
+                                if self.uncheck_part_by_id(part_id, step_panels) {
+                                    // Odznaczona formatka nie powinna pozostać zamrożona
+                                    if let Some(ref mut res) = self.result {
+                                        for s in &mut res.sheets {
+                                            for p in &mut s.placed {
+                                                if p.part_id == part_id {
+                                                    p.frozen = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    status_msg = Some(format!("Odznaczono: {part_name}"));
+                                }
+                                close_menu = true;
+                            }
+
+                            if sheet_has_frozen {
+                                ui.add_space(2.0_f32);
+                                let sep_r = ui.available_rect_before_wrap();
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(sep_r.left() + 4.0, sep_r.top()),
+                                        Pos2::new(sep_r.right() - 4.0, sep_r.top()),
+                                    ],
+                                    Stroke::new(1.0_f32, LINE),
+                                );
+                                ui.add_space(3.0_f32);
+                                if draw_ctx_menu_item(ui, "Odmróź płytę", TX_2) {
+                                    let cnt = self.unfreeze_sheet(sheet_idx);
+                                    status_msg = Some(format!(
+                                        "Odmrożono {cnt} formatek na płycie {}",
+                                        sheet_idx + 1
+                                    ));
+                                    close_menu = true;
+                                }
+                            }
+                        });
+                });
+            let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
+                && ctx
+                    .input(|i| i.pointer.interact_pos())
+                    .is_some_and(|p| !area_resp.response.rect.contains(p));
+            if close_menu || clicked_outside {
+                self.ctx_menu_part = None;
+            }
+        }
+
+        // 6. Okno dialogowe eksportu DXF (prefiks nazwy płyt + opcja nest_raport.html)
         if self.export_modal_open {
             if let Some(msg) = self.draw_export_modal(ctx, cfg, &mut cfg_changed) {
                 status_msg = Some(msg);
@@ -1333,6 +1493,78 @@ impl NestingUiState {
         }
 
         (cfg_changed, status_msg)
+    }
+
+    fn collect_frozen_placements(&self) -> Vec<FrozenPlacement> {
+        let Some(ref res) = self.result else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (s_idx, sheet) in res.sheets.iter().enumerate() {
+            for inst in &sheet.placed {
+                if inst.frozen {
+                    out.push(FrozenPlacement {
+                        sheet_index: s_idx,
+                        material_group: sheet.material_group.clone(),
+                        instance: inst.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn toggle_freeze_instance(&mut self, sheet_idx: usize, inst_idx: usize) -> Option<bool> {
+        let res = self.result.as_mut()?;
+        let sheet = res.sheets.get_mut(sheet_idx)?;
+        let inst = sheet.placed.get_mut(inst_idx)?;
+        inst.frozen = !inst.frozen;
+        Some(inst.frozen)
+    }
+
+    fn unfreeze_sheet(&mut self, sheet_idx: usize) -> usize {
+        let Some(ref mut res) = self.result else {
+            return 0;
+        };
+        let Some(sheet) = res.sheets.get_mut(sheet_idx) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for inst in &mut sheet.placed {
+            if inst.frozen {
+                inst.frozen = false;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn is_part_enabled(&self, part_id: u64, step_panels: &[LoadedStepPanel]) -> bool {
+        if part_id >= STEP_PART_ID_BASE && part_id < DXF_PART_ID_BASE {
+            let idx = (part_id - STEP_PART_ID_BASE) as usize;
+            return step_panels.get(idx).map(|p| !p.manual_skip).unwrap_or(true);
+        }
+        self.dxf_entries
+            .iter()
+            .find(|e| e.id == part_id)
+            .map(|e| e.enabled)
+            .unwrap_or(true)
+    }
+
+    fn uncheck_part_by_id(&mut self, part_id: u64, step_panels: &mut [LoadedStepPanel]) -> bool {
+        if part_id >= STEP_PART_ID_BASE && part_id < DXF_PART_ID_BASE {
+            let idx = (part_id - STEP_PART_ID_BASE) as usize;
+            if let Some(p) = step_panels.get_mut(idx) {
+                p.manual_skip = true;
+                return true;
+            }
+            return false;
+        }
+        if let Some(e) = self.dxf_entries.iter_mut().find(|e| e.id == part_id) {
+            e.enabled = false;
+            return true;
+        }
+        false
     }
 
     fn build_active_sheet_status_line(&self, cfg: &AppConfig) -> (String, Color32) {
@@ -1815,6 +2047,16 @@ impl NestingUiState {
                 {
                     *cfg_changed = true;
                 }
+                if let Some(ref csv_path) = self.loaded_csv_path {
+                    let csv_fname = csv_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("plik.csv");
+                    ui.checkbox(
+                        &mut self.update_csv_on_export,
+                        format!("Dopisz pozycje (kol. 35..38) do: {csv_fname}"),
+                    );
+                }
 
                 ui.add_space(14.0_f32);
                 ui.horizontal(|ui| {
@@ -1904,6 +2146,7 @@ impl NestingUiState {
     fn draw_sheet_canvas(
         &mut self,
         ui: &mut egui::Ui,
+        step_panels: &[LoadedStepPanel],
         cfg: &AppConfig,
         occluded_bottom_rect: Option<Rect>,
     ) {
@@ -2008,7 +2251,8 @@ impl NestingUiState {
             let my = ((oy_bottom - p.y) / scale) as f64;
             (mx, my)
         });
-        self.cursor_mm = pointer_mm;
+        // Odczyt współrzędnych kursora względem górnego lewego rogu płyty
+        self.cursor_mm = pointer_mm.map(|(mx, my)| (mx, sheet_w - my));
 
         let sheet_rect =
             Rect::from_min_max(Pos2::new(ox_left, oy_top), Pos2::new(ox_right, oy_bottom));
@@ -2053,6 +2297,7 @@ impl NestingUiState {
             for (inst_idx, inst) in sheet.placed.iter().enumerate() {
                 let is_hov = self.hovered_instance_idx == Some(inst_idx);
                 let is_sel = self.selected_part_id == Some(inst.part_id);
+                let is_enabled = self.is_part_enabled(inst.part_id, step_panels);
 
                 let pts: Vec<Pos2> = inst
                     .transformed_contour
@@ -2062,8 +2307,12 @@ impl NestingUiState {
 
                 if pts.len() >= 3 {
                     let base_tint = part_color_tint(inst.part_id);
-                    let fill_col = if is_hov {
+                    let fill_col = if !is_enabled {
+                        Color32::from_rgba_unmultiplied(40, 44, 48, 36)
+                    } else if is_hov {
                         Color32::from_rgba_unmultiplied(36, 152, 196, 72)
+                    } else if inst.frozen {
+                        Color32::from_rgba_unmultiplied(46, 178, 102, 46)
                     } else if is_sel {
                         Color32::from_rgba_unmultiplied(24, 128, 168, 56)
                     } else {
@@ -2150,6 +2399,8 @@ impl NestingUiState {
                 if pts.len() >= 2 {
                     let stroke = if is_hov {
                         Stroke::new(2.0_f32, Color32::WHITE)
+                    } else if inst.frozen {
+                        Stroke::new(1.9_f32, Color32::from_rgb(74, 212, 128))
                     } else if is_sel {
                         Stroke::new(1.8_f32, ACC_2)
                     } else if inst.inside_frame {
@@ -2192,10 +2443,28 @@ impl NestingUiState {
             }
 
             if response.clicked() && !ptr_in_drawer {
+                self.ctx_menu_part = None;
                 if let Some(h_idx) = self.hovered_instance_idx {
                     self.selected_part_id = Some(sheet.placed[h_idx].part_id);
                 } else {
                     self.selected_part_id = None;
+                }
+            }
+
+            if response.secondary_clicked() && !ptr_in_drawer {
+                if let (Some(h_idx), Some(pos)) = (self.hovered_instance_idx, pointer_pos) {
+                    let inst = &sheet.placed[h_idx];
+                    self.selected_part_id = Some(inst.part_id);
+                    self.ctx_menu_part = Some((
+                        self.active_sheet_idx,
+                        h_idx,
+                        inst.part_id,
+                        inst.name.clone(),
+                        inst.frozen,
+                        pos,
+                    ));
+                } else {
+                    self.ctx_menu_part = None;
                 }
             }
 
@@ -2216,12 +2485,15 @@ impl NestingUiState {
                 } else {
                     format!("\nTryb: {}", tags.join(" · "))
                 };
+                let (min_x, _min_y, _max_x, max_y) = poly_bbox(&inst.transformed_contour);
+                let x_tl = min_x.max(0.0);
+                let y_tl = (sheet.sheet_width - max_y).max(0.0);
                 let tip = format!(
-                    "{}  (szt. #{})\nPozycja: X={}  Y={} mm\nObrót: {:.1}°  ·  Pow.: {:.3} m²{}",
+                    "{}  (szt. #{})\nPozycja (górny lewy): X={}  Y={} mm\nObrót: {:.1}°  ·  Pow.: {:.3} m²{}",
                     inst.name,
                     inst.copy_index,
-                    format_num(inst.tx),
-                    format_num(inst.ty),
+                    format_num(x_tl),
+                    format_num(y_tl),
                     inst.rotation_deg,
                     inst.area_mm2 * 1e-6,
                     tag_line
@@ -2548,6 +2820,7 @@ fn draw_nest_part_row_inner(
     id_salt: impl std::hash::Hash,
     row_outer_w: f32,
     selected: bool,
+    is_frozen: bool,
     enabled: &mut bool,
     name: &str,
     source_tag: &str,
@@ -2555,22 +2828,26 @@ fn draw_nest_part_row_inner(
     length: f64,
     width: f64,
     thickness: f64,
-    mat_label: &str,
     quantity: &mut usize,
     grain: GrainDirection,
     mirror_override: Option<bool>,
     has_slanted: bool,
     hole_cnt: usize,
-    show_delete: bool,
     clicked_row: &mut bool,
     grain_cycled: &mut bool,
     mirror_cycled: &mut bool,
-) -> bool {
-    let _ = id_salt;
-    let row_bg = if selected { BG_SEL } else { BG_1 };
+) {
+    let row_id = ui.make_persistent_id(id_salt);
+    let row_bg = if is_frozen && selected {
+        Color32::from_rgb(24, 52, 38)
+    } else if is_frozen {
+        Color32::from_rgb(19, 38, 28)
+    } else if selected {
+        BG_SEL
+    } else {
+        BG_1
+    };
     let inner_w = (row_outer_w - 20.0_f32).max(160.0_f32);
-    let mut del_clicked = false;
-    let mut widget_interacted = false;
 
     let resp = Frame::NONE
         .fill(row_bg)
@@ -2580,10 +2857,10 @@ fn draw_nest_part_row_inner(
             ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing.y = 4.0_f32;
 
+            // Wiersz 1: kwadratowy checkbox + nazwa formatki + tag STEP/DXF
             ui.horizontal(|ui| {
-                if ui.checkbox(enabled, "").changed() {
-                    widget_interacted = true;
-                }
+                draw_square_checkbox(ui, row_id.with("chk"), enabled);
+
                 let mut title_rt = RichText::new(name)
                     .monospace()
                     .size(11.2_f32)
@@ -2591,18 +2868,16 @@ fn draw_nest_part_row_inner(
                 if !*enabled {
                     title_rt = title_rt.strikethrough();
                 }
-                let max_lbl_w = (inner_w - 92.0_f32).max(60.0_f32);
-                ui.add_sized(
+                let max_lbl_w = (inner_w - 72.0_f32).max(60.0_f32);
+                let lbl_resp = ui.add_sized(
                     [max_lbl_w, 18.0_f32],
-                    egui::Label::new(title_rt).truncate(),
+                    egui::Label::new(title_rt).truncate().sense(Sense::click()),
                 );
+                if lbl_resp.clicked() {
+                    *clicked_row = true;
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if show_delete && ui.small_button("✕").on_hover_text("Usuń plik DXF").clicked()
-                    {
-                        del_clicked = true;
-                        widget_interacted = true;
-                    }
                     ui.label(
                         RichText::new(source_tag)
                             .monospace()
@@ -2628,43 +2903,60 @@ fn draw_nest_part_row_inner(
                 });
             });
 
+            // Wiersz 2: same wymiary (bez zbędnego napisu Płyta ani ścieżki DXF)
             ui.horizontal(|ui| {
-                ui.add(
+                let dim_resp = ui.add(
                     egui::Label::new(
                         RichText::new(format!(
-                            "{}×{}×{} · {}",
+                            "{}×{}×{}",
                             format_num(length),
                             format_num(width),
                             format_num(thickness),
-                            mat_label
                         ))
                         .monospace()
                         .size(10.0_f32)
                         .color(TX_3),
                     )
-                    .truncate(),
-                )
-                .on_hover_text(mat_label);
+                    .sense(Sense::click()),
+                );
+                if dim_resp.clicked() {
+                    *clicked_row = true;
+                }
             });
 
+            // Wiersz 3: pole ilości z klawiatury (domyślnie x1) + Lustro + Słój
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.5_f32;
-                if ui.small_button("−").clicked() {
-                    *quantity = quantity.saturating_sub(1).max(1);
-                    widget_interacted = true;
+
+                let qty_id = row_id.with("qty_buf");
+                let mut qty_buf: String = ui
+                    .ctx()
+                    .data_mut(|d| d.get_temp::<String>(qty_id))
+                    .unwrap_or_else(|| format!("x{}", (*quantity).clamp(1, 999)));
+
+                let te_resp = ui.add_sized(
+                    [48.0_f32, 20.0_f32],
+                    egui::TextEdit::singleline(&mut qty_buf)
+                        .font(FontId::monospace(10.5_f32))
+                        .horizontal_align(egui::Align::Center),
+                );
+                if te_resp.changed() {
+                    let digits: String = qty_buf.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if let Ok(n) = digits.parse::<usize>() {
+                        if n >= 1 {
+                            *quantity = n.min(999);
+                        }
+                    }
                 }
-                let mut q_u32 = (*quantity).clamp(1, 999) as u32;
-                if ui
-                    .add(egui::DragValue::new(&mut q_u32).range(1..=999).prefix("×"))
-                    .changed()
-                {
-                    *quantity = q_u32 as usize;
-                    widget_interacted = true;
+                if te_resp.lost_focus() {
+                    qty_buf = format!("x{}", (*quantity).clamp(1, 999));
+                } else if !te_resp.has_focus() {
+                    let expected = format!("x{}", (*quantity).clamp(1, 999));
+                    if qty_buf != expected {
+                        qty_buf = expected;
+                    }
                 }
-                if ui.small_button("+").clicked() {
-                    *quantity = (*quantity + 1).min(999);
-                    widget_interacted = true;
-                }
+                ui.ctx().data_mut(|d| d.insert_temp(qty_id, qty_buf));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0_f32;
@@ -2687,7 +2979,6 @@ fn draw_nest_part_row_inner(
                         .clicked()
                     {
                         *grain_cycled = true;
-                        widget_interacted = true;
                     }
 
                     let (m_lbl, m_col) = match mirror_override {
@@ -2710,7 +3001,6 @@ fn draw_nest_part_row_inner(
                         .clicked()
                     {
                         *mirror_cycled = true;
-                        widget_interacted = true;
                     }
                 });
             });
@@ -2718,18 +3008,69 @@ fn draw_nest_part_row_inner(
         .response;
 
     let r = resp.rect;
-    if selected {
+    if is_frozen {
+        ui.painter().rect_stroke(
+            r.shrink(0.5_f32),
+            0.0_f32,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(74, 212, 128, 120)),
+            StrokeKind::Inside,
+        );
+        ui.painter().line_segment(
+            [r.left_top(), r.left_bottom()],
+            Stroke::new(3.0_f32, Color32::from_rgb(74, 212, 128)),
+        );
+    } else if selected {
         ui.painter()
             .line_segment([r.left_top(), r.left_bottom()], Stroke::new(2.0_f32, ACC_2));
     }
     ui.painter()
         .line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0_f32, LINE));
+}
 
-    if resp.interact(Sense::click()).clicked() && !widget_interacted {
-        *clicked_row = true;
+/// Czysty przycisk menu kontekstowego PPM bez błękitnych obramowań.
+fn draw_ctx_menu_item(ui: &mut egui::Ui, label: &str, text_col: Color32) -> bool {
+    let desired = Vec2::new(ui.available_width().max(118.0_f32), 24.0_f32);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 2.0_f32, BG_2);
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 8.0_f32, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0_f32),
+        text_col,
+    );
+    resp.clicked()
+}
+
+/// Niestandardowy kwadratowy checkbox: pusta ramka (odznaczony) / ramka wypełniona niebieskim kwadratem (zaznaczony).
+fn draw_square_checkbox(ui: &mut egui::Ui, id: egui::Id, checked: &mut bool) -> bool {
+    let size = Vec2::splat(14.0_f32);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        *checked = !*checked;
     }
 
-    del_clicked
+    let border_col = if *checked || resp.hovered() {
+        ACC_2
+    } else {
+        LINE_2
+    };
+    ui.painter().rect_filled(rect, 0.0_f32, BG_0);
+    ui.painter()
+        .rect_stroke(rect, 0.0_f32, Stroke::new(1.2_f32, border_col), StrokeKind::Inside);
+    if *checked {
+        let inner = rect.shrink(3.0_f32);
+        ui.painter()
+            .rect_filled(inner, 0.0_f32, Color32::from_rgb(56, 152, 236));
+    }
+
+    resp.clicked()
 }
 
 fn cycle_grain(g: GrainDirection) -> GrainDirection {

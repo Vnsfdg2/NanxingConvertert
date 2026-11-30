@@ -345,6 +345,17 @@ pub struct NestedPartInstance {
     pub area_mm2: f64,
     pub paired_slant: bool,
     pub inside_frame: bool,
+    /// Czy formatka jest zamrożona na płycie (nie jest przestawiana przy kolejnym nestingu).
+    pub frozen: bool,
+}
+
+/// Opis zamrożonej formatki, którą silnik ma pozostawić dokładnie na jej pozycji
+/// i dopakować pozostałe wolne miejsce na tej płycie.
+#[derive(Debug, Clone)]
+pub struct FrozenPlacement {
+    pub sheet_index: usize,
+    pub material_group: String,
+    pub instance: NestedPartInstance,
 }
 
 #[derive(Debug, Clone)]
@@ -522,6 +533,22 @@ pub fn run_nesting_with_progress<F>(
     parts: &[NestInputPart],
     cfg: &NestConfig,
     cancel_flag: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<NestResult>
+where
+    F: FnMut(NestResult),
+{
+    run_nesting_with_frozen(parts, cfg, &[], cancel_flag, on_progress)
+}
+
+/// Wieloarkuszowy nesting 2D z obsługą zamrożonych formatek (`frozen`).
+/// Zamrożone formatki pozostają na swoich dokładnych współrzędnych jako przeszkody,
+/// a silnik dopakowuje pozostałe wolne miejsce niezamrożonymi formatkami.
+pub fn run_nesting_with_frozen<F>(
+    parts: &[NestInputPart],
+    cfg: &NestConfig,
+    frozen: &[FrozenPlacement],
+    cancel_flag: Arc<AtomicBool>,
     mut on_progress: F,
 ) -> Result<NestResult>
 where
@@ -597,6 +624,7 @@ where
             &group_name,
             &group_parts,
             &parts_map,
+            frozen,
             cfg,
             sep,
             container_w,
@@ -635,6 +663,7 @@ fn pack_material_group<F: FnMut(NestResult)>(
     group_name: &str,
     group_parts: &[NestInputPart],
     parts_map: &HashMap<u64, NestInputPart>,
+    frozen_all: &[FrozenPlacement],
     cfg: &NestConfig,
     sep: f32,
     container_w: f32,
@@ -696,6 +725,34 @@ fn pack_material_group<F: FnMut(NestResult)>(
 
     if fit_parts.is_empty() {
         return Ok(());
+    }
+
+    // 1b. Wyodrębnij zamrożone formatki dla tej grupy materiałowej i odejmij je z zapotrzebowania
+    let mut frozen_by_sheet: BTreeMap<usize, Vec<FrozenPlacement>> = BTreeMap::new();
+    for fp in frozen_all {
+        if fp.material_group != group_name {
+            continue;
+        }
+        let Some(rem_q) = part_demands.get_mut(&fp.instance.part_id) else {
+            continue;
+        };
+        if *rem_q == 0 {
+            continue;
+        }
+        // Bezpieczeństwo: upewnij się, że zamrożona formatka mieści się w aktualnym wymiarze płyty
+        let (min_x, min_y, max_x, max_y) = poly_bbox(&fp.instance.transformed_contour);
+        if min_x < -1.0
+            || min_y < -1.0
+            || max_x > cfg.sheet_length + 1.0
+            || max_y > cfg.sheet_width + 1.0
+        {
+            continue;
+        }
+        *rem_q -= 1;
+        frozen_by_sheet
+            .entry(fp.sheet_index)
+            .or_default()
+            .push(fp.clone());
     }
 
     // 2. Zbudowanie jednostek kompozytowych (Blok A: Wypełnianie otworów w ramach + Parowanie skosów)
@@ -765,6 +822,234 @@ fn pack_material_group<F: FnMut(NestResult)>(
 
     let usable_sheet_area = f64::from(container_w - sep) * f64::from(container_h - sep);
     let group_start = Instant::now();
+
+    // 2b. Najpierw obsłuż płyty zawierające zamrożone formatki (zostają dokładnie na swoich miejscach,
+    // a silnik dopakowuje pozostałe wolne miejsce niezamrożonymi jednostkami).
+    const FROZEN_OBSTACLE_ID_BASE: u64 = 9_000_000_000;
+    for (_orig_sheet_idx, frozen_list) in frozen_by_sheet {
+        if cancel_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        let fixed_container =
+            build_fixed_sheet_container(container_w, container_h, item_importer.cde_config)?;
+        let mut base_layout = Layout::new(fixed_container);
+
+        // Umieść zamrożone formatki jako nietykalne przeszkody (z kerfem!) na `base_layout`
+        for (f_idx, fp) in frozen_list.iter().enumerate() {
+            let Some(part) = parts_map.get(&fp.instance.part_id) else {
+                continue;
+            };
+            let obs_id = FROZEN_OBSTACLE_ID_BASE + f_idx as u64;
+            let obs_ext = build_ext_item_for_part(obs_id, part, cfg);
+            let obs_item = match item_importer.import_item(&obs_ext, 900_000 + f_idx) {
+                Ok(it) => it,
+                Err(_) => {
+                    let fb = build_bbox_fallback_ext_item(obs_id, part, cfg);
+                    match item_importer.import_item(&fb, 900_000 + f_idx) {
+                        Ok(it2) => it2,
+                        Err(_) => continue,
+                    }
+                }
+            };
+            let ext_dt = DTransformation::new(
+                fp.instance.rotation_deg.to_radians() as f32,
+                (
+                    (fp.instance.tx - shift_x) as f32,
+                    (fp.instance.ty - shift_y) as f32,
+                ),
+            )
+            .with_reflection(fp.instance.reflected);
+            let int_dt = ext_to_int_transformation(&ext_dt, &obs_item.shape_orig().pre_transform);
+            base_layout.place_item(&obs_item, int_dt);
+        }
+
+        // Przygotuj niezamrożone jednostki do dopakowania wokół przeszkód
+        remaining_units.retain(|(_, q)| *q > 0);
+        let mut cand_items: Vec<(Arc<Item>, usize, f32, f32)> =
+            Vec::with_capacity(remaining_units.len());
+        for (idx, (uid, qty)) in remaining_units.iter().enumerate() {
+            let unit = &units_map[uid];
+            let item = match item_importer.import_item(&unit.ext_item, idx) {
+                Ok(it) => it,
+                Err(_) => {
+                    let fb = ExtItem {
+                        id: *uid,
+                        orientation: unit.ext_item.orientation.clone(),
+                        shape: ExtShape::Rectangle {
+                            x_min: 0.0,
+                            y_min: 0.0,
+                            width: unit.fallback_rect.0,
+                            height: unit.fallback_rect.1,
+                        },
+                        min_quality: None,
+                    };
+                    item_importer.import_item(&fb, idx)?
+                }
+            };
+            let bb = item.shape_cd().bbox();
+            cand_items.push((item, *qty, bb.width(), bb.height()));
+        }
+
+        // Wieloprzebiegowe dopakowanie wokół zamrożonych formatek (różne strategie kolejności)
+        let sample_cfg = base_sparrow.expl_cfg.separator_config.sample_config;
+        let mut best_layout = base_layout.clone();
+        let mut best_counts: HashMap<u64, usize> = HashMap::new();
+        let mut best_added_area = 0.0_f64;
+
+        if !cand_items.is_empty() {
+            let n = cand_items.len();
+            let mut strategies: Vec<Vec<usize>> = Vec::new();
+
+            // 1. Największa powierzchnia najpierw
+            let mut by_area: Vec<usize> = (0..n).collect();
+            by_area.sort_by(|&a, &b| {
+                cand_items[b]
+                    .0
+                    .shape_cd()
+                    .area()
+                    .total_cmp(&cand_items[a].0.shape_cd().area())
+            });
+            strategies.push(by_area.clone());
+
+            // 2. Najdłuższy bok najpierw
+            let mut by_max_dim: Vec<usize> = (0..n).collect();
+            by_max_dim.sort_by(|&a, &b| {
+                cand_items[b]
+                    .2
+                    .max(cand_items[b].3)
+                    .total_cmp(&cand_items[a].2.max(cand_items[a].3))
+            });
+            strategies.push(by_max_dim);
+
+            // 3. Najwyższy wymiar Y najpierw
+            let mut by_h: Vec<usize> = (0..n).collect();
+            by_h.sort_by(|&a, &b| cand_items[b].3.total_cmp(&cand_items[a].3));
+            strategies.push(by_h);
+
+            // 4. Przeplatane duże/małe (zig-zag)
+            let mut zigzag = Vec::with_capacity(n);
+            let mut lo = 0usize;
+            let mut hi = n;
+            while lo < hi {
+                zigzag.push(by_area[lo]);
+                lo += 1;
+                if lo < hi {
+                    hi -= 1;
+                    zigzag.push(by_area[hi]);
+                }
+            }
+            strategies.push(zigzag);
+
+            // 5. Kolejne 2 przebiegi z `by_area` i innym losowaniem próbek `rng`
+            strategies.push(by_area.clone());
+            strategies.push(by_area);
+
+            for order in strategies {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut trial_layout = base_layout.clone();
+                let mut trial_counts: HashMap<u64, usize> = HashMap::new();
+                let mut trial_area = 0.0_f64;
+
+                for &it_idx in &order {
+                    let (ref item, qty, _, _) = cand_items[it_idx];
+                    let uid = item.external_id();
+                    let unit_net_area = units_map
+                        .get(&uid)
+                        .map(|u| u.net_area_mm2)
+                        .unwrap_or(0.0);
+                    for _ in 0..qty {
+                        let evaluator = LBFEvaluator::new(&trial_layout, item);
+                        let (best_sample, _) = search_placement(
+                            &trial_layout,
+                            item,
+                            None,
+                            evaluator,
+                            sample_cfg,
+                            &mut rng,
+                        );
+                        if let Some((d_transf, SampleEval::Clear { .. })) = best_sample {
+                            trial_layout.place_item(item, d_transf);
+                            *trial_counts.entry(uid).or_insert(0) += 1;
+                            trial_area += unit_net_area;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                if trial_area > best_added_area {
+                    best_added_area = trial_area;
+                    best_layout = trial_layout;
+                    best_counts = trial_counts;
+                }
+            }
+        }
+
+        // Wyciągnij nowo dopakowane formatki (przeszkody FROZEN_OBSTACLE_ID_BASE zostaną pominięte,
+        // bo nie ma ich w `units_map`)
+        let snap = best_layout.save();
+        let mut sheet = extract_sheet_from_snapshot_advancing_counters(
+            &snap,
+            container_w,
+            completed_sheets.len(),
+            group_name,
+            cfg,
+            parts_map,
+            &units_map,
+            copy_counters,
+            shift_x,
+            shift_y,
+        );
+
+        // Dołącz zamrożone formatki w ich dokładnych oryginalnych pozycjach
+        for fp in &frozen_list {
+            let mut inst = fp.instance.clone();
+            inst.frozen = true;
+            let entry = copy_counters.entry(inst.part_id).or_insert(0);
+            *entry += 1;
+            inst.copy_index = *entry;
+            sheet.used_area_mm2 += inst.area_mm2;
+            if inst.reflected {
+                sheet.mirrored_instances += 1;
+            }
+            if inst.paired_slant {
+                sheet.paired_instances += 1;
+            }
+            if inst.inside_frame {
+                sheet.frame_nested_instances += 1;
+            }
+            sheet.placed.push(inst);
+        }
+
+        let sheet_area_mm2 = (cfg.sheet_length * cfg.sheet_width).max(1.0);
+        sheet.utilization_pct = (sheet.used_area_mm2 / sheet_area_mm2 * 100.0).min(100.0);
+        sheet.waste_m2 = ((sheet_area_mm2 - sheet.used_area_mm2).max(0.0)) * 1e-6;
+        sheet.placed.sort_by(|a, b| {
+            a.label_center[0]
+                .total_cmp(&b.label_center[0])
+                .then_with(|| a.label_center[1].total_cmp(&b.label_center[1]))
+        });
+
+        for (uid, q) in &mut remaining_units {
+            if let Some(&placed_q) = best_counts.get(uid) {
+                *q = q.saturating_sub(placed_q);
+            }
+        }
+        remaining_units.retain(|(_, q)| *q > 0);
+
+        completed_sheets.push(sheet);
+
+        let progress_res = finalize_nest_result(
+            completed_sheets.clone(),
+            unplaced.clone(),
+            start_instant.elapsed().as_secs_f64(),
+            format!("Dopakowano płytę {} wokół zamrożonych…", completed_sheets.len()),
+            false,
+        );
+        on_progress(progress_res);
+    }
 
     while remaining_units.iter().any(|(_, q)| *q > 0) {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -1833,6 +2118,7 @@ fn extract_sheet_from_snapshot_advancing_counters(
                 area_mm2: part.area_mm2,
                 paired_slant: unit.is_paired_slant,
                 inside_frame: sub.inside_frame,
+                frozen: false,
             });
         }
     }

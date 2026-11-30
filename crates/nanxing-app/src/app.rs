@@ -210,6 +210,17 @@ impl NanxingStudioApp {
     }
 
     fn open_csv_edges_dialog(&mut self) {
+        if self.nesting.mode_active {
+            match self
+                .nesting
+                .open_or_update_csv_dialog(&self.cfg.default_csv_dir)
+            {
+                Ok(msg) => self.set_status(msg),
+                Err(err) if !err.is_empty() => self.set_status(err),
+                _ => {}
+            }
+            return;
+        }
         if self.panels.is_empty() {
             self.set_status("Najpierw wczytaj pliki STEP, aby przypisać obrzeża z CSV");
             return;
@@ -739,7 +750,12 @@ impl NanxingStudioApp {
                     if toolbar_btn(ui, "Otwórz pliki STEP", false).clicked() {
                         self.open_step_files_dialog();
                     }
-                    if toolbar_btn(ui, "Wczytaj CSV obrzeży", false).clicked() {
+                    let csv_btn_lbl = if self.nesting.mode_active {
+                        "CSV pozycje (kol. 35+)"
+                    } else {
+                        "Wczytaj CSV obrzeży"
+                    };
+                    if toolbar_btn(ui, csv_btn_lbl, false).clicked() {
                         self.open_csv_edges_dialog();
                     }
 
@@ -2457,7 +2473,7 @@ impl NanxingStudioApp {
                     let (cfg_changed, msg_opt) = self.nesting.draw_center_nesting_panel(
                         ctx,
                         ui,
-                        &self.panels,
+                        &mut self.panels,
                         &mut self.cfg,
                     );
                     if cfg_changed {
