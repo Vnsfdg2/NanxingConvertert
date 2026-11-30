@@ -16,6 +16,9 @@ use nanxing_core::dxf_writer::{
     transform_dxf_entity_ex,
 };
 use nanxing_core::model::GrainDirection;
+use nanxing_core::nest_report::{
+    NEST_REPORT_FILENAME, NestReportOptions, render_nesting_html_report,
+};
 use nanxing_core::nesting::{
     NestConfig, NestInputPart, NestResult, NestRotationMode, NestedSheet, export_nested_sheet_dxf,
     point_in_polygon, run_nesting_with_progress,
@@ -67,6 +70,7 @@ pub struct NestingUiState {
     pub mode_active: bool,
     pub left_tab: NestLeftTab,
     pub drawer_open: bool,
+    pub export_modal_open: bool,
 
     pub step_overrides: HashMap<String, StepNestOverride>,
     pub dxf_entries: Vec<StandaloneDxfEntry>,
@@ -97,6 +101,7 @@ impl Default for NestingUiState {
             mode_active: false,
             left_tab: NestLeftTab::Parts,
             drawer_open: false,
+            export_modal_open: false,
             step_overrides: HashMap::new(),
             dxf_entries: Vec::new(),
             next_dxf_id: DXF_PART_ID_BASE,
@@ -364,7 +369,11 @@ impl NestingUiState {
         ))
     }
 
-    pub fn export_sheets_dialog(&self, default_dir: &str) -> Result<String, String> {
+    pub fn export_sheets_dialog(
+        &self,
+        default_dir: &str,
+        cfg: &AppConfig,
+    ) -> Result<String, String> {
         let Some(ref res) = self.result else {
             return Err("Najpierw uruchom nesting, aby wygenerować arkusze".to_string());
         };
@@ -373,7 +382,7 @@ impl NestingUiState {
         }
 
         let mut dlg =
-            rfd::FileDialog::new().set_title("Wybierz folder docelowy dla arkuszy DXF nestingu");
+            rfd::FileDialog::new().set_title("Wybierz folder docelowy dla płyt DXF nestingu");
         if let Some(dir) = existing_dir(default_dir) {
             dlg = dlg.set_directory(dir);
         }
@@ -385,27 +394,41 @@ impl NestingUiState {
             return Err(format!("Nie można utworzyć folderu: {e}"));
         }
 
+        let prefix = sanitize_export_prefix(&cfg.nest_export_prefix);
+        let mut sheet_filenames = Vec::with_capacity(res.sheets.len());
+
         for (i, sheet) in res.sheets.iter().enumerate() {
-            let safe_grp: String = sheet
-                .material_group
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            let fname = format!("ARKUSZ_{:02}_{}.dxf", i + 1, safe_grp.trim_matches('_'));
-            let out_path = folder.join(fname);
+            let fname = format!("{prefix}_{:02}.dxf", i + 1);
+            let out_path = folder.join(&fname);
             let dxf_content = export_nested_sheet_dxf(sheet, &self.last_parts_snapshot);
             fs::write(&out_path, dxf_content)
                 .map_err(|e| format!("Błąd zapisu {}: {e}", out_path.display()))?;
+            sheet_filenames.push(fname);
+        }
+
+        let mut report_note = String::new();
+        if cfg.nest_export_html_report {
+            let html = render_nesting_html_report(
+                &res.sheets,
+                &self.last_parts_snapshot,
+                &sheet_filenames,
+                &NestReportOptions {
+                    job_title: prefix.clone(),
+                    show_inner_ops: self.show_inner_layers,
+                    print_bw_default: true,
+                },
+            );
+            let report_path = folder.join(NEST_REPORT_FILENAME);
+            fs::write(&report_path, html.as_bytes())
+                .map_err(|e| format!("Błąd zapisu {}: {e}", report_path.display()))?;
+            if cfg.nest_open_html_report {
+                open_in_default_browser(&report_path);
+            }
+            report_note = format!(" + {NEST_REPORT_FILENAME}");
         }
 
         Ok(format!(
-            "Zapisano {} arkuszy .dxf w {}",
+            "Zapisano {} płyt ({prefix}_01.dxf…){report_note} w {}",
             res.sheets.len(),
             folder.display()
         ))
@@ -1241,21 +1264,14 @@ impl NestingUiState {
                             .as_ref()
                             .is_some_and(|r| !r.sheets.is_empty());
                         if draw_export_sheets_button(ui, has_sheets && !self.is_running)
-                            .on_hover_text("Zapisz ułożone arkusze jako gotowe pliki .dxf")
+                            .on_hover_text(
+                                "Zapisz ułożone płyty jako .dxf (z własnym prefiksem) oraz opcjonalny raport nest_raport.html",
+                            )
                             .clicked()
                             && has_sheets
                             && !self.is_running
                         {
-                            let def_dir = if !cfg.default_save_dir.trim().is_empty() {
-                                &cfg.default_save_dir
-                            } else {
-                                &cfg.default_open_dir
-                            };
-                            match self.export_sheets_dialog(def_dir) {
-                                Ok(msg) => status_msg = Some(msg),
-                                Err(err) if !err.is_empty() => status_msg = Some(err),
-                                _ => {}
-                            }
+                            self.export_modal_open = true;
                         }
                     });
                 });
@@ -1306,6 +1322,13 @@ impl NestingUiState {
         if let Some(d_rect) = drawer_rect_opt {
             if self.draw_slide_up_drawer(ctx, d_rect, cfg) {
                 cfg_changed = true;
+            }
+        }
+
+        // 5. Okno dialogowe eksportu DXF (prefiks nazwy płyt + opcja nest_raport.html)
+        if self.export_modal_open {
+            if let Some(msg) = self.draw_export_modal(ctx, cfg, &mut cfg_changed) {
+                status_msg = Some(msg);
             }
         }
 
@@ -1663,8 +1686,8 @@ impl NestingUiState {
                                 },
                             );
 
-                            // ── SEKCJA 4: GRUPOWANIE I WYŚWIETLANIE ──
-                            draw_drawer_section(&mut cols[3], "4. ORGANIZACJA I WIDOK", |ui| {
+                            // ── SEKCJA 4: GRUPOWANIE, WIDOK I RAPORT ──
+                            draw_drawer_section(&mut cols[3], "4. ORGANIZACJA, WIDOK I RAPORT", |ui| {
                                 if ui
                                     .checkbox(
                                         &mut cfg.nest_group_by_material,
@@ -1682,12 +1705,164 @@ impl NestingUiState {
                                     &mut self.show_part_labels,
                                     "Pokaż etykiety detali i symbol ⇋ lustra",
                                 );
+                                ui.add_space(4.0_f32);
+                                if ui
+                                    .checkbox(
+                                        &mut cfg.nest_export_html_report,
+                                        "Generuj nest_raport.html (A4 poziomo)",
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                if cfg.nest_export_html_report
+                                    && ui
+                                        .checkbox(
+                                            &mut cfg.nest_open_html_report,
+                                            "Otwórz raport po zapisie",
+                                        )
+                                        .changed()
+                                {
+                                    changed = true;
+                                }
                             });
                         });
                     });
             });
 
         changed
+    }
+
+    fn draw_export_modal(
+        &mut self,
+        ctx: &egui::Context,
+        cfg: &mut AppConfig,
+        cfg_changed: &mut bool,
+    ) -> Option<String> {
+        let mut status_out: Option<String> = None;
+        let mut trigger_export = false;
+        let mut close_modal = false;
+
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            close_modal = true;
+        }
+
+        let sheet_count = self.result.as_ref().map(|r| r.sheets.len()).unwrap_or(0);
+        let preview_pfx = sanitize_export_prefix(&cfg.nest_export_prefix);
+
+        egui::Window::new("💾 Eksport płyt DXF i raportu")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .min_width(410.0_f32)
+            .max_width(410.0_f32)
+            .frame(
+                Frame::NONE
+                    .fill(BG_1)
+                    .stroke(Stroke::new(1.5_f32, ACC_2))
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Początkowy człon nazwy płyt (program dopisze numer na końcu):")
+                        .size(12.0_f32)
+                        .color(TX),
+                );
+                ui.add_space(6.0_f32);
+
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut cfg.nest_export_prefix)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("np. KUCHNIA_BIALY lub ARKUSZ"),
+                );
+                if resp.changed() {
+                    *cfg_changed = true;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    trigger_export = true;
+                }
+
+                ui.add_space(6.0_f32);
+                let sample = if sheet_count > 1 {
+                    format!("{preview_pfx}_01.dxf  …  {preview_pfx}_{sheet_count:02}.dxf")
+                } else {
+                    format!("{preview_pfx}_01.dxf")
+                };
+                ui.label(
+                    RichText::new(format!("Podgląd nazw:  {sample}"))
+                        .monospace()
+                        .size(11.0_f32)
+                        .color(ACC_2),
+                );
+
+                ui.add_space(10.0_f32);
+                if ui
+                    .checkbox(
+                        &mut cfg.nest_export_html_report,
+                        "Zapisz raport wydruku nest_raport.html (A4 w poziomie)",
+                    )
+                    .changed()
+                {
+                    *cfg_changed = true;
+                }
+                if cfg.nest_export_html_report
+                    && ui
+                        .checkbox(
+                            &mut cfg.nest_open_html_report,
+                            "Otwórz nest_raport.html w przeglądarce po zapisie",
+                        )
+                        .changed()
+                {
+                    *cfg_changed = true;
+                }
+
+                ui.add_space(14.0_f32);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("💾 Wybierz folder i zapisz…")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACC)
+                            .min_size(Vec2::new(220.0_f32, 30.0_f32)),
+                        )
+                        .clicked()
+                    {
+                        trigger_export = true;
+                    }
+                    ui.add_space(8.0_f32);
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Anuluj").color(TX_2))
+                                .fill(BG_2)
+                                .min_size(Vec2::new(90.0_f32, 30.0_f32)),
+                        )
+                        .clicked()
+                    {
+                        close_modal = true;
+                    }
+                });
+            });
+
+        if trigger_export {
+            self.export_modal_open = false;
+            let def_dir = if !cfg.default_save_dir.trim().is_empty() {
+                &cfg.default_save_dir
+            } else {
+                &cfg.default_open_dir
+            };
+            match self.export_sheets_dialog(def_dir, cfg) {
+                Ok(msg) => status_out = Some(msg),
+                Err(err) if !err.is_empty() => status_out = Some(err),
+                _ => {}
+            }
+        } else if close_modal {
+            self.export_modal_open = false;
+        }
+
+        status_out
     }
 
     fn draw_unplaced_list(&self, ui: &mut egui::Ui) {
@@ -2702,4 +2877,38 @@ fn existing_dir(s: &str) -> Option<PathBuf> {
     }
     let p = PathBuf::from(t);
     p.is_dir().then_some(p)
+}
+
+fn sanitize_export_prefix(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c == ' ' || c == '_' || c == '.');
+    if trimmed.is_empty() {
+        "ARKUSZ".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn open_in_default_browser(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path.to_string_lossy()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
 }

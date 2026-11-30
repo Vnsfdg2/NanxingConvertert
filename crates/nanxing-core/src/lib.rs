@@ -1,4 +1,5 @@
 pub mod clamps;
+pub mod code_pattern;
 pub mod config;
 pub mod csv_edges;
 pub mod detector;
@@ -7,6 +8,7 @@ pub mod dxf_writer;
 pub mod lamello_p14;
 pub mod mill_planner;
 pub mod model;
+pub mod nest_report;
 pub mod nesting;
 pub mod scx_writer;
 pub mod step_parser;

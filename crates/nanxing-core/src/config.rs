@@ -100,6 +100,9 @@ pub struct AppConfig {
     pub nest_simplify_tol: f64,
     pub nest_explore_pct: u64,
     pub nest_rng_seed: u64,
+    pub nest_export_prefix: String,
+    pub nest_export_html_report: bool,
+    pub nest_open_html_report: bool,
 }
 
 impl Default for AppConfig {
@@ -191,6 +194,9 @@ impl Default for AppConfig {
             nest_simplify_tol: 0.001,
             nest_explore_pct: 78,
             nest_rng_seed: 0,
+            nest_export_prefix: "ARKUSZ".to_string(),
+            nest_export_html_report: true,
+            nest_open_html_report: true,
         }
     }
 }
@@ -374,7 +380,10 @@ impl AppConfig {
              nest_workers = {}\r\n\
              nest_simplify_tol = {}\r\n\
              nest_explore_pct = {}\r\n\
-             nest_rng_seed = {}\r\n",
+             nest_rng_seed = {}\r\n\
+             nest_export_prefix = {}\r\n\
+             nest_export_html_report = {}\r\n\
+             nest_open_html_report = {}\r\n",
             self.default_open_dir,
             self.default_save_dir,
             self.default_csv_dir,
@@ -454,6 +463,9 @@ impl AppConfig {
             self.nest_simplify_tol,
             self.nest_explore_pct,
             self.nest_rng_seed,
+            self.nest_export_prefix,
+            self.nest_export_html_report,
+            self.nest_open_html_report,
         )
     }
 
@@ -870,6 +882,21 @@ impl AppConfig {
                 "nest_rng_seed" => {
                     if let Ok(n) = val.parse() {
                         cfg.nest_rng_seed = n;
+                    }
+                }
+                "nest_export_prefix" => {
+                    if !val.trim().is_empty() {
+                        cfg.nest_export_prefix = val.trim().to_string();
+                    }
+                }
+                "nest_export_html_report" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.nest_export_html_report = b;
+                    }
+                }
+                "nest_open_html_report" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.nest_open_html_report = b;
                     }
                 }
                 _ => {}
