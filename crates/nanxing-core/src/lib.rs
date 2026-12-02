@@ -12,6 +12,7 @@ pub mod nest_report;
 pub mod nesting;
 pub mod scx_writer;
 pub mod step_parser;
+pub mod stock_sheets;
 pub mod transforms;
 
 use std::fs;

@@ -397,6 +397,32 @@ pub fn render_nesting_html_report(
   .origin-mark {{
     fill: #dc2626;
   }}
+  .remnant-poly {{
+    fill: url(#remnant-hatch);
+    stroke: #64748b;
+    stroke-width: 3.2;
+    stroke-dasharray: 18 10;
+    stroke-linejoin: round;
+  }}
+  .remnant-badge {{
+    fill: rgba(255, 255, 255, 0.9);
+    stroke: #64748b;
+    stroke-width: 2.0;
+  }}
+  .remnant-code {{
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-weight: 800;
+    fill: #334155;
+    text-anchor: middle;
+    dominant-baseline: central;
+  }}
+  .remnant-dim {{
+    font-family: "Segoe UI", Arial, sans-serif;
+    font-weight: 600;
+    fill: #475569;
+    text-anchor: middle;
+    dominant-baseline: central;
+  }}
 
   /* Tryb drukarki czarno-biały */
   body.bw-mode .sheet-bg {{ fill: #ffffff; stroke: #000000; }}
@@ -540,9 +566,15 @@ fn write_sheet_page(
         "part-list"
     };
 
+    let mat_display = if let Some(ref st_name) = sheet.stock_sheet_name {
+        format!("{} (baza: {st_name})", sheet.material_group)
+    } else {
+        sheet.material_group.clone()
+    };
+
     let _ = write!(
         html,
-        r#"  <section class="sheet-page">
+        r##"  <section class="sheet-page">
     <header class="sheet-header">
       <div class="sheet-header-left">
         <span class="sheet-num">PŁYTA {num} / {total}</span>
@@ -555,12 +587,17 @@ fn write_sheet_page(
     <div class="sheet-body">
       <div class="sheet-svg-wrap">
         <svg viewBox="{vb_x:.1} {vb_y:.1} {vb_w:.1} {vb_h:.1}" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
-          <rect class="sheet-bg" x="0" y="0" width="{w:.1}" height="{h:.1}" />
-"#,
+          <defs>
+            <pattern id="remnant-hatch" width="46" height="46" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
+              <rect width="46" height="46" fill="#f1f5f9" fill-opacity="0.55" />
+              <line x1="0" y1="0" x2="0" y2="46" stroke="#94a3b8" stroke-width="5.5" />
+            </pattern>
+          </defs>
+"##,
         num = idx + 1,
         total = total_sheets,
         file = escape_html(dxf_name),
-        mat = escape_html(&sheet.material_group),
+        mat = escape_html(&mat_display),
         len = w,
         wid = h,
         pcs = sheet.placed.len(),
@@ -570,12 +607,32 @@ fn write_sheet_page(
         vb_y = vb_y,
         vb_w = vb_w,
         vb_h = vb_h,
-        w = w,
-        h = h,
     );
 
-    // Linia trimowania (obszar roboczy)
-    if sheet.trim_mm > 0.0 && w > 2.0 * sheet.trim_mm && h > 2.0 * sheet.trim_mm {
+    if let Some(ref poly) = sheet.sheet_contour {
+        let mut pts = String::new();
+        for (i, p) in poly.iter().enumerate() {
+            if i > 0 {
+                pts.push(' ');
+            }
+            let _ = write!(pts, "{:.1},{:.1}", p[0], h - p[1]);
+        }
+        let _ = writeln!(html, r#"          <polygon class="sheet-bg" points="{pts}" />"#);
+    } else {
+        let _ = writeln!(
+            html,
+            r#"          <rect class="sheet-bg" x="0" y="0" width="{w:.1}" height="{h:.1}" />"#,
+            w = w,
+            h = h
+        );
+    }
+
+    // Linia marginesu (obszar roboczy) dla arkuszy prostokątnych
+    if sheet.sheet_contour.is_none()
+        && sheet.trim_mm > 0.0
+        && w > 2.0 * sheet.trim_mm
+        && h > 2.0 * sheet.trim_mm
+    {
         let t = sheet.trim_mm;
         let _ = writeln!(
             html,
@@ -583,6 +640,47 @@ fn write_sheet_page(
             t = t,
             tw = w - 2.0 * t,
             th = h - 2.0 * t,
+        );
+    }
+
+    // Szare zakreskowane obszary resztek z krótką nazwą i wymiarem (do opisania krawędzi na maszynie)
+    for rem in sheet.remnants.iter().filter(|r| !r.hidden && r.contour.len() >= 3) {
+        let mut pts = String::new();
+        for (i, p) in rem.contour.iter().enumerate() {
+            if i > 0 {
+                pts.push(' ');
+            }
+            let _ = write!(pts, "{:.1},{:.1}", p[0], h - p[1]);
+        }
+        let rcx = rem.label_center[0];
+        let rcy = h - rem.label_center[1];
+        let min_side = rem.bbox_w.min(rem.bbox_h).max(120.0);
+        let code_fs = (min_side * 0.14).clamp(32.0, 82.0);
+        let dim_fs = (code_fs * 0.62).clamp(22.0, 48.0);
+        let dim_txt = format!("{:.0}×{:.0}", rem.bbox_w, rem.bbox_h);
+        let bw = (dim_txt.len().max(rem.code.len()) as f64 * dim_fs * 0.68).max(code_fs * 3.0);
+        let bh = code_fs + dim_fs + 32.0;
+
+        let _ = writeln!(
+            html,
+            r#"          <g class="remnant-group">
+            <polygon class="remnant-poly" points="{pts}" />
+            <rect class="remnant-badge" x="{bx:.1}" y="{by:.1}" width="{bw:.1}" height="{bh:.1}" rx="8" />
+            <text class="remnant-code" x="{rcx:.1}" y="{cy1:.1}" font-size="{cfs:.1}">{code}</text>
+            <text class="remnant-dim" x="{rcx:.1}" y="{cy2:.1}" font-size="{dfs:.1}">{dim}</text>
+          </g>"#,
+            pts = pts,
+            bx = rcx - bw * 0.5,
+            by = rcy - bh * 0.5,
+            bw = bw,
+            bh = bh,
+            rcx = rcx,
+            cy1 = rcy - dim_fs * 0.48,
+            cfs = code_fs,
+            code = escape_html(&rem.code),
+            cy2 = rcy + code_fs * 0.52,
+            dfs = dim_fs,
+            dim = escape_html(&dim_txt),
         );
     }
 
@@ -861,6 +959,10 @@ mod tests {
             mirrored_instances: 0,
             paired_instances: 0,
             frame_nested_instances: 0,
+            stock_sheet_id: None,
+            stock_sheet_name: None,
+            sheet_contour: None,
+            remnants: vec![],
         };
 
         let html = render_nesting_html_report(

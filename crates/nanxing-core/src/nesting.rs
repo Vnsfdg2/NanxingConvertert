@@ -9,7 +9,7 @@ use jagua_rs::Instant as JaguaInstant;
 use jagua_rs::collision_detection::hazards::filter::NoFilter;
 use jagua_rs::entities::{Container, Item, Layout};
 use jagua_rs::geometry::geo_traits::{Transformable, TransformableFrom};
-use jagua_rs::geometry::primitives::{Rect, SPolygon};
+use jagua_rs::geometry::primitives::{Point, Rect, SPolygon};
 use jagua_rs::geometry::shape_modification::{ShapeModifyConfig, ShapeModifyMode};
 use jagua_rs::geometry::{DTransformation, OriginalShape, Transformation};
 use jagua_rs::io::export::export_layout_snapshot;
@@ -39,6 +39,7 @@ use crate::dxf_writer::{
     serialize_dxf_scene, tessellate_dxf_polyline, transform_dxf_entity_ex,
 };
 use crate::model::{GrainDirection, Operation};
+use crate::stock_sheets::StockSheetEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NestRotationMode {
@@ -104,6 +105,11 @@ pub struct NestConfig {
     pub simplify_tolerance: f64,
     pub explore_pct: u64,
     pub rng_seed: u64,
+
+    // v0.6.0: Wykrywanie użytecznych resztek (warstwa Resztka + baza Arkusze)
+    pub detect_remnants: bool,
+    pub min_remnant_dim_mm: f64,
+    pub base_remnant_seq: u32,
 }
 
 impl Default for NestConfig {
@@ -126,6 +132,9 @@ impl Default for NestConfig {
             simplify_tolerance: 0.001,
             explore_pct: 78,
             rng_seed: 0,
+            detect_remnants: true,
+            min_remnant_dim_mm: 350.0,
+            base_remnant_seq: 1,
         }
     }
 }
@@ -358,6 +367,24 @@ pub struct FrozenPlacement {
     pub instance: NestedPartInstance,
 }
 
+/// Wykryty spory obszar wolnego materiału na ułożonej płycie (pojedynczy prostokąt lub
+/// wspólny wielokąt z połączenia dwóch stykających się bokami prostokątów >= `min_remnant_dim_mm`).
+#[derive(Debug, Clone)]
+pub struct DetectedRemnant {
+    /// Krótka nazwa łatwa do napisania markerem na krawędzi płyty (np. `R01`, `R02`).
+    pub code: String,
+    /// Zamknięty wielokąt zewnętrzny resztki aż do granicy płyty (4, 6 lub 8 wierzchołków).
+    pub contour: Vec<[f64; 2]>,
+    /// Składowe prostokąty `[x0, y0, x1, y1]` (1 lub 2) — używane do rysowania szarego kreskowania.
+    pub rects: Vec<[f64; 4]>,
+    pub bbox_w: f64,
+    pub bbox_h: f64,
+    pub area_mm2: f64,
+    pub label_center: [f64; 2],
+    pub hidden: bool,
+    pub saved_to_stock: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct NestedSheet {
     pub sheet_index: usize,
@@ -372,6 +399,10 @@ pub struct NestedSheet {
     pub paired_instances: usize,
     pub frame_nested_instances: usize,
     pub mirrored_instances: usize,
+    pub stock_sheet_id: Option<u64>,
+    pub stock_sheet_name: Option<String>,
+    pub sheet_contour: Option<Vec<[f64; 2]>>,
+    pub remnants: Vec<DetectedRemnant>,
 }
 
 #[derive(Debug, Clone)]
@@ -542,11 +573,26 @@ where
 }
 
 /// Wieloarkuszowy nesting 2D z obsługą zamrożonych formatek (`frozen`).
-/// Zamrożone formatki pozostają na swoich dokładnych współrzędnych jako przeszkody,
-/// a silnik dopakowuje pozostałe wolne miejsce niezamrożonymi formatkami.
 pub fn run_nesting_with_frozen<F>(
     parts: &[NestInputPart],
     cfg: &NestConfig,
+    frozen: &[FrozenPlacement],
+    cancel_flag: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<NestResult>
+where
+    F: FnMut(NestResult),
+{
+    run_nesting_with_stock_and_frozen(parts, cfg, &[], frozen, cancel_flag, on_progress)
+}
+
+/// Wieloarkuszowy nesting 2D v0.6.0 z priorytetowym wykorzystaniem zaznaczonych arkuszy/resztek
+/// z zakładki `Arkusze` (`stock_sheets`), obsługą zamrożonych formatek (`frozen`) oraz
+/// automatyczną detekcją dużych resztek na wszystkich płytach na końcu (także po zatrzymaniu!).
+pub fn run_nesting_with_stock_and_frozen<F>(
+    parts: &[NestInputPart],
+    cfg: &NestConfig,
+    stock_sheets: &[StockSheetEntry],
     frozen: &[FrozenPlacement],
     cancel_flag: Arc<AtomicBool>,
     mut on_progress: F,
@@ -559,7 +605,7 @@ where
     let usable_len = cfg.sheet_length - 2.0 * cfg.trim_mm.max(0.0);
     let usable_wid = cfg.sheet_width - 2.0 * cfg.trim_mm.max(0.0);
     if usable_len <= 5.0 || usable_wid <= 5.0 {
-        bail!("Wymiar użytkowy płyty po odjęciu obrzynu jest zbyt mały");
+        bail!("Wymiar użytkowy płyty po odjęciu marginesu jest zbyt mały");
     }
 
     let active_parts: Vec<NestInputPart> = parts
@@ -596,6 +642,11 @@ where
     let mut completed_sheets: Vec<NestedSheet> = Vec::new();
     let mut unplaced: Vec<UnplacedPart> = Vec::new();
     let mut copy_counters: HashMap<u64, usize> = HashMap::new();
+    let mut avail_stock: Vec<StockSheetEntry> = stock_sheets
+        .iter()
+        .filter(|s| s.selected && !s.used)
+        .cloned()
+        .collect();
 
     let total_groups = groups.len().max(1);
     let total_budget_secs = cfg.time_limit_secs.clamp(2, 600) as f64;
@@ -624,6 +675,7 @@ where
             &group_name,
             &group_parts,
             &parts_map,
+            &mut avail_stock,
             frozen,
             cfg,
             sep,
@@ -639,6 +691,15 @@ where
             &mut copy_counters,
             &mut on_progress,
         )?;
+    }
+
+    if cfg.detect_remnants {
+        recompute_all_sheet_remnants(
+            &mut completed_sheets,
+            cfg.kerf_mm,
+            cfg.min_remnant_dim_mm,
+            cfg.base_remnant_seq,
+        );
     }
 
     let final_msg = if cancel_flag.load(Ordering::Relaxed) {
@@ -658,11 +719,736 @@ where
     Ok(final_res)
 }
 
+/// Przelicza i dopakowuje **wyłącznie jedną płytę** (`sheet_index`), respektując zamrożone formatki
+/// (`frozen_instances`) oraz próbując wcisnąć podaną listę kandydatów (`candidate_part_ids` — np.
+/// niezamrożone formatki tej płyty + wybrane formatki ze Schowka).
+///
+/// Zwraca `(nowy_układ_płyty, lista_part_id_które_się_nie_zmieściły)` — to, co się nie zmieściło,
+/// wraca z powrotem do Schowka, a pozostałe płyty projektu pozostają nienaruszone.
+pub fn repack_single_sheet(
+    sheet_index: usize,
+    material_group: &str,
+    frozen_instances: &[NestedPartInstance],
+    candidate_part_ids: &[u64],
+    parts_map: &HashMap<u64, NestInputPart>,
+    cfg: &NestConfig,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<(NestedSheet, Vec<u64>)> {
+    let usable_len = cfg.sheet_length - 2.0 * cfg.trim_mm.max(0.0);
+    let usable_wid = cfg.sheet_width - 2.0 * cfg.trim_mm.max(0.0);
+    if usable_len <= 5.0 || usable_wid <= 5.0 {
+        bail!("Wymiar użytkowy płyty po odjęciu marginesu jest zbyt mały");
+    }
+
+    // Zlicz ilości kandydatów per part_id
+    let mut cand_counts: BTreeMap<u64, usize> = BTreeMap::new();
+    for &pid in candidate_part_ids {
+        if parts_map.contains_key(&pid) {
+            *cand_counts.entry(pid).or_insert(0) += 1;
+        }
+    }
+
+    // Przypadek 1: brak zamrożonych formatek -> użyj pełnego silnika sparrow + Blok A i weź 1. płytę
+    if frozen_instances.is_empty() {
+        if cand_counts.is_empty() {
+            let sheet_area_mm2 = (cfg.sheet_length * cfg.sheet_width).max(1.0);
+            return Ok((
+                NestedSheet {
+                    sheet_index,
+                    material_group: material_group.to_string(),
+                    sheet_length: cfg.sheet_length,
+                    sheet_width: cfg.sheet_width,
+                    trim_mm: cfg.trim_mm.max(0.0),
+                    placed: Vec::new(),
+                    used_area_mm2: 0.0,
+                    utilization_pct: 0.0,
+                    waste_m2: sheet_area_mm2 * 1e-6,
+                    mirrored_instances: 0,
+                    paired_instances: 0,
+                    frame_nested_instances: 0,
+                    stock_sheet_id: None,
+                    stock_sheet_name: None,
+                    sheet_contour: None,
+                    remnants: Vec::new(),
+                },
+                Vec::new(),
+            ));
+        }
+
+        let mut single_parts: Vec<NestInputPart> = Vec::with_capacity(cand_counts.len());
+        for (&pid, &qty) in &cand_counts {
+            if let Some(p) = parts_map.get(&pid) {
+                let mut pc = p.clone();
+                pc.quantity = qty;
+                single_parts.push(pc);
+            }
+        }
+        let mut single_cfg = cfg.clone();
+        single_cfg.group_by_material = false;
+        single_cfg.time_limit_secs = cfg.time_limit_secs.clamp(2, 20);
+
+        let res = run_nesting_with_frozen(&single_parts, &single_cfg, &[], cancel_flag, |_| {})?;
+        let mut sheet = res.sheets.into_iter().next().unwrap_or_else(|| {
+            let sheet_area_mm2 = (cfg.sheet_length * cfg.sheet_width).max(1.0);
+            NestedSheet {
+                sheet_index,
+                material_group: material_group.to_string(),
+                sheet_length: cfg.sheet_length,
+                sheet_width: cfg.sheet_width,
+                trim_mm: cfg.trim_mm.max(0.0),
+                placed: Vec::new(),
+                used_area_mm2: 0.0,
+                utilization_pct: 0.0,
+                waste_m2: sheet_area_mm2 * 1e-6,
+                mirrored_instances: 0,
+                paired_instances: 0,
+                frame_nested_instances: 0,
+                stock_sheet_id: None,
+                stock_sheet_name: None,
+                sheet_contour: None,
+                remnants: Vec::new(),
+            }
+        });
+        sheet.sheet_index = sheet_index;
+        sheet.material_group = material_group.to_string();
+        if cfg.detect_remnants {
+            detect_sheet_remnants_single(
+                &mut sheet,
+                cfg.kerf_mm,
+                cfg.min_remnant_dim_mm,
+                format!("R{:02}", cfg.base_remnant_seq + sheet_index as u32),
+            );
+        }
+
+        // Wyznacz dokładnie, które sztuki z candidate_part_ids nie trafiły na tę 1. płytę
+        let mut placed_counts: HashMap<u64, usize> = HashMap::new();
+        for inst in &sheet.placed {
+            *placed_counts.entry(inst.part_id).or_insert(0) += 1;
+        }
+        let mut leftover = Vec::new();
+        for &pid in candidate_part_ids {
+            if let Some(cnt) = placed_counts.get_mut(&pid) {
+                if *cnt > 0 {
+                    *cnt -= 1;
+                    continue;
+                }
+            }
+            leftover.push(pid);
+        }
+        return Ok((sheet, leftover));
+    }
+
+    // Przypadek 2: płyta ma zamrożone formatki -> osadź je jako przeszkody i dopakuj wolne miejsce
+    let sep = (cfg.kerf_mm.max(0.0)) as f32;
+    let half_sep = f64::from(sep) * 0.5;
+    let container_w = (usable_len as f32) + sep;
+    let container_h = (usable_wid as f32) + sep;
+    let shift_x = cfg.trim_mm.max(0.0) - half_sep;
+    let shift_y = cfg.trim_mm.max(0.0) - half_sep;
+
+    let base_sparrow = DEFAULT_SPARROW_CONFIG;
+    let simpl_tol = if cfg.simplify_tolerance <= 0.0 {
+        None
+    } else {
+        Some((cfg.simplify_tolerance as f32).clamp(0.0001, 0.05))
+    };
+    let item_importer = Importer::new(base_sparrow.cde_config, simpl_tol, None)
+        .with_min_item_separation(sep)?;
+
+    let seed = if cfg.rng_seed != 0 {
+        cfg.rng_seed
+    } else {
+        0x4E41_4E58_494E_4705 ^ (sheet_index as u64 + 1)
+    };
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+
+    let fixed_container =
+        build_fixed_sheet_container(container_w, container_h, item_importer.cde_config)?;
+    let mut base_layout = Layout::new(fixed_container);
+
+    const FROZEN_OBS_BASE: u64 = 9_100_000_000;
+    for (f_idx, inst) in frozen_instances.iter().enumerate() {
+        let Some(part) = parts_map.get(&inst.part_id) else {
+            continue;
+        };
+        let obs_id = FROZEN_OBS_BASE + f_idx as u64;
+        let obs_ext = build_ext_item_for_part(obs_id, part, cfg);
+        let obs_item = match item_importer.import_item(&obs_ext, 910_000 + f_idx) {
+            Ok(it) => it,
+            Err(_) => {
+                let fb = build_bbox_fallback_ext_item(obs_id, part, cfg);
+                match item_importer.import_item(&fb, 910_000 + f_idx) {
+                    Ok(it2) => it2,
+                    Err(_) => continue,
+                }
+            }
+        };
+        let ext_dt = DTransformation::new(
+            inst.rotation_deg.to_radians() as f32,
+            ((inst.tx - shift_x) as f32, (inst.ty - shift_y) as f32),
+        )
+        .with_reflection(inst.reflected);
+        let int_dt = ext_to_int_transformation(&ext_dt, &obs_item.shape_orig().pre_transform);
+        base_layout.place_item(&obs_item, int_dt);
+    }
+
+    // Zbuduj jednostki 1-elementowe dla kandydatów
+    let mut units_map: HashMap<u64, CompositeUnit> = HashMap::new();
+    let mut cand_items: Vec<(Arc<Item>, usize, f32, f32)> = Vec::new();
+    let mut next_uid: u64 = 2_000_000;
+
+    for (&pid, &qty) in &cand_counts {
+        let Some(p) = parts_map.get(&pid) else {
+            continue;
+        };
+        let uid = next_uid;
+        next_uid += 1;
+        let ext_item = build_ext_item_for_part(uid, p, cfg);
+        let unit = CompositeUnit {
+            unit_id: uid,
+            name: p.name.clone(),
+            ext_item: ext_item.clone(),
+            fallback_rect: (p.length.max(1.0) as f32, p.width.max(1.0) as f32),
+            members: vec![SubMember {
+                part_id: p.part_id,
+                local_transf: DTransformation::empty(),
+                inside_frame: false,
+            }],
+            quantity: qty,
+            net_area_mm2: p.area_mm2,
+            is_paired_slant: false,
+        };
+        let item = match item_importer.import_item(&unit.ext_item, cand_items.len()) {
+            Ok(it) => it,
+            Err(_) => {
+                let fb = build_bbox_fallback_ext_item(uid, p, cfg);
+                match item_importer.import_item(&fb, cand_items.len()) {
+                    Ok(it2) => it2,
+                    Err(_) => continue,
+                }
+            }
+        };
+        let bb = item.shape_cd().bbox();
+        units_map.insert(uid, unit);
+        cand_items.push((item, qty, bb.width(), bb.height()));
+    }
+
+    let sample_cfg = base_sparrow.expl_cfg.separator_config.sample_config;
+    let mut best_layout = base_layout.clone();
+    let mut best_added_area = 0.0_f64;
+
+    if !cand_items.is_empty() {
+        let n = cand_items.len();
+        let mut by_area: Vec<usize> = (0..n).collect();
+        by_area.sort_by(|&a, &b| {
+            cand_items[b]
+                .0
+                .shape_cd()
+                .area()
+                .total_cmp(&cand_items[a].0.shape_cd().area())
+        });
+        let mut by_max_dim: Vec<usize> = (0..n).collect();
+        by_max_dim.sort_by(|&a, &b| {
+            cand_items[b]
+                .2
+                .max(cand_items[b].3)
+                .total_cmp(&cand_items[a].2.max(cand_items[a].3))
+        });
+        let mut by_h: Vec<usize> = (0..n).collect();
+        by_h.sort_by(|&a, &b| cand_items[b].3.total_cmp(&cand_items[a].3));
+        let mut zigzag = Vec::with_capacity(n);
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            zigzag.push(by_area[lo]);
+            lo += 1;
+            if lo < hi {
+                hi -= 1;
+                zigzag.push(by_area[hi]);
+            }
+        }
+
+        let strategies = [
+            by_area.clone(),
+            by_max_dim,
+            by_h,
+            zigzag,
+            by_area.clone(),
+            by_area,
+        ];
+
+        for order in strategies {
+            if cancel_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut trial_layout = base_layout.clone();
+            let mut trial_area = 0.0_f64;
+
+            for &it_idx in &order {
+                let (ref item, qty, _, _) = cand_items[it_idx];
+                let uid = item.external_id();
+                let unit_net_area = units_map.get(&uid).map(|u| u.net_area_mm2).unwrap_or(0.0);
+                for _ in 0..qty {
+                    let evaluator = LBFEvaluator::new(&trial_layout, item);
+                    let (best_sample, _) = search_placement(
+                        &trial_layout,
+                        item,
+                        None,
+                        evaluator,
+                        sample_cfg,
+                        &mut rng,
+                    );
+                    if let Some((d_transf, SampleEval::Clear { .. })) = best_sample {
+                        trial_layout.place_item(item, d_transf);
+                        trial_area += unit_net_area;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            if trial_area > best_added_area {
+                best_added_area = trial_area;
+                best_layout = trial_layout;
+            }
+        }
+    }
+
+    let mut copy_counters: HashMap<u64, usize> = HashMap::new();
+    let snap = best_layout.save();
+    let mut sheet = extract_sheet_from_snapshot_advancing_counters(
+        &snap,
+        container_w,
+        sheet_index,
+        material_group,
+        cfg,
+        parts_map,
+        &units_map,
+        &mut copy_counters,
+        shift_x,
+        shift_y,
+    );
+
+    // Wyznacz, które kandydaty się zmieściły (zanim dołączymy zamrożone)
+    let mut placed_cand_counts: HashMap<u64, usize> = HashMap::new();
+    for inst in &sheet.placed {
+        *placed_cand_counts.entry(inst.part_id).or_insert(0) += 1;
+    }
+    let mut leftover = Vec::new();
+    for &pid in candidate_part_ids {
+        if let Some(cnt) = placed_cand_counts.get_mut(&pid) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                continue;
+            }
+        }
+        leftover.push(pid);
+    }
+
+    // Dołącz zamrożone formatki w ich dokładnych pozycjach
+    for orig in frozen_instances {
+        let mut inst = orig.clone();
+        inst.frozen = true;
+        let entry = copy_counters.entry(inst.part_id).or_insert(0);
+        *entry += 1;
+        inst.copy_index = *entry;
+        sheet.used_area_mm2 += inst.area_mm2;
+        if inst.reflected {
+            sheet.mirrored_instances += 1;
+        }
+        if inst.paired_slant {
+            sheet.paired_instances += 1;
+        }
+        if inst.inside_frame {
+            sheet.frame_nested_instances += 1;
+        }
+        sheet.placed.push(inst);
+    }
+
+    let sheet_area_mm2 = (cfg.sheet_length * cfg.sheet_width).max(1.0);
+    sheet.utilization_pct = (sheet.used_area_mm2 / sheet_area_mm2 * 100.0).min(100.0);
+    sheet.waste_m2 = ((sheet_area_mm2 - sheet.used_area_mm2).max(0.0)) * 1e-6;
+    sheet.placed.sort_by(|a, b| {
+        a.label_center[0]
+            .total_cmp(&b.label_center[0])
+            .then_with(|| a.label_center[1].total_cmp(&b.label_center[1]))
+    });
+    if cfg.detect_remnants {
+        detect_sheet_remnants_single(
+            &mut sheet,
+            cfg.kerf_mm,
+            cfg.min_remnant_dim_mm,
+            format!("R{:02}", cfg.base_remnant_seq + sheet_index as u32),
+        );
+    }
+
+    Ok((sheet, leftover))
+}
+
+/// Sesja kolizji `jagua-rs` dla interaktywnego ręcznego przesuwania i obracania
+/// pojedynczej formatki na płycie w czasie rzeczywistym (60 FPS).
+///
+/// Gwarantuje, że przesuwana formatka **nigdy nie najedzie na inną formatkę** (z zachowaniem
+/// pełnego luzu frezu `kerf_mm` na prawdziwym kształcie, także dla liter `L`/`S` i skosów)
+/// ani nie wyjdzie poza obszar roboczy płyty (`trim_mm`), oraz płynnie ślizga się wzdłuż krawędzi!
+pub struct ManualDragCollider {
+    layout: Layout,
+    drag_item: Arc<Item>,
+    local_contour: Vec<[f64; 2]>,
+    shift_x: f64,
+    shift_y: f64,
+}
+
+impl ManualDragCollider {
+    pub fn new(
+        sheet: &NestedSheet,
+        drag_inst_idx: usize,
+        parts_map: &HashMap<u64, NestInputPart>,
+        kerf_mm: f64,
+    ) -> Result<Self> {
+        let Some(drag_inst) = sheet.placed.get(drag_inst_idx) else {
+            bail!("Nieprawidłowy indeks przesuwanej formatki");
+        };
+        let usable_len = (sheet.sheet_length - 2.0 * sheet.trim_mm.max(0.0)).max(10.0);
+        let usable_wid = (sheet.sheet_width - 2.0 * sheet.trim_mm.max(0.0)).max(10.0);
+
+        // Odejmujemy mikroskopijny luz 0.05 mm na zaokrąglenia f32, aby formatki ułożone przez sparrow
+        // "na styk" do trimu (np. X=10.0, Y=10.0) lub sąsiada (kerf=12.0) były od razu w 100% swobodne!
+        let sep = ((kerf_mm - 0.05).max(0.0)) as f32;
+        let half_sep = f64::from(sep) * 0.5;
+        let eps = 0.05_f32;
+        let container_w = (usable_len as f32) + sep;
+        let container_h = (usable_wid as f32) + sep;
+        let shift_x = sheet.trim_mm.max(0.0) - half_sep;
+        let shift_y = sheet.trim_mm.max(0.0) - half_sep;
+
+        let base_sparrow = DEFAULT_SPARROW_CONFIG;
+        let item_importer =
+            Importer::new(base_sparrow.cde_config, None, None).with_min_item_separation(sep)?;
+        let (fixed_container, shift_x, shift_y) = if let Some(ref poly) = sheet.sheet_contour {
+            let clean_pts: Vec<Point> = sanitize_polygon_for_jagua(poly)
+                .into_iter()
+                .map(|(x, y)| Point(x, y))
+                .collect();
+            let deflate_off = ((sheet.trim_mm as f32) - half_sep as f32 - eps).max(0.0);
+            let cont = Container::new(
+                OriginalShape {
+                    shape: SPolygon::new(clean_pts)?,
+                    pre_transform: DTransformation::empty(),
+                    modify_mode: ShapeModifyMode::Deflate,
+                    modify_config: ShapeModifyConfig {
+                        offset: Some(deflate_off),
+                        ..ShapeModifyConfig::default()
+                    },
+                },
+                vec![],
+                item_importer.cde_config,
+            )?;
+            (cont, 0.0, 0.0)
+        } else {
+            let cont = Container::new(
+                OriginalShape {
+                    shape: SPolygon::try_from(Rect::try_new(
+                        -eps,
+                        -eps,
+                        container_w + 2.0 * eps,
+                        container_h + 2.0 * eps,
+                    )?)?,
+                    pre_transform: DTransformation::empty(),
+                    modify_mode: ShapeModifyMode::Deflate,
+                    modify_config: ShapeModifyConfig::default(),
+                },
+                vec![],
+                item_importer.cde_config,
+            )?;
+            (cont, shift_x, shift_y)
+        };
+        let mut layout = Layout::new(fixed_container);
+
+        let dummy_cfg = NestConfig {
+            sheet_length: sheet.sheet_length,
+            sheet_width: sheet.sheet_width,
+            trim_mm: sheet.trim_mm,
+            kerf_mm,
+            rotation_mode: NestRotationMode::Continuous,
+            allow_mirror: true,
+            mirror_skip_asymmetric: false,
+            ..NestConfig::default()
+        };
+
+        // Wstaw wszystkie pozostałe formatki na tej płycie jako twarde przeszkody w `jagua-rs`
+        const OBS_BASE: u64 = 9_200_000_000;
+        for (idx, other) in sheet.placed.iter().enumerate() {
+            if idx == drag_inst_idx {
+                continue;
+            }
+            let obs_id = OBS_BASE + idx as u64;
+            if let Some(part) = parts_map.get(&other.part_id) {
+                let ext = build_ext_item_for_part(obs_id, part, &dummy_cfg);
+                let obs_item = match item_importer.import_item(&ext, idx) {
+                    Ok(it) => it,
+                    Err(_) => {
+                        let fb = build_bbox_fallback_ext_item(obs_id, part, &dummy_cfg);
+                        match item_importer.import_item(&fb, idx) {
+                            Ok(it2) => it2,
+                            Err(_) => continue,
+                        }
+                    }
+                };
+                let ext_dt = DTransformation::new(
+                    other.rotation_deg.to_radians() as f32,
+                    ((other.tx - shift_x) as f32, (other.ty - shift_y) as f32),
+                )
+                .with_reflection(other.reflected);
+                let int_dt =
+                    ext_to_int_transformation(&ext_dt, &obs_item.shape_orig().pre_transform);
+                layout.place_item(&obs_item, int_dt);
+            } else {
+                // Fallback z przetransformowanego konturu (gdy brak wpisu w parts_map)
+                let clean_pts = sanitize_polygon_for_jagua(&other.transformed_contour);
+                if clean_pts.len() >= 3 {
+                    let ext = ExtItem {
+                        id: obs_id,
+                        orientation: ExtOrientation {
+                            rotation: ExtRotation::Continuous {},
+                            reflection_axes: vec![0.0],
+                        },
+                        shape: ExtShape::SimplePolygon(ExtSPolygon(clean_pts)),
+                        min_quality: None,
+                    };
+                    if let Ok(obs_item) = item_importer.import_item(&ext, idx) {
+                        let ext_dt =
+                            DTransformation::new(0.0, (-shift_x as f32, -shift_y as f32));
+                        let int_dt = ext_to_int_transformation(
+                            &ext_dt,
+                            &obs_item.shape_orig().pre_transform,
+                        );
+                        layout.place_item(&obs_item, int_dt);
+                    }
+                }
+            }
+        }
+
+        // Zaimportuj przesuwaną formatkę
+        let (drag_item, local_contour) = if let Some(part) = parts_map.get(&drag_inst.part_id) {
+            let ext = build_ext_item_for_part(drag_inst.part_id, part, &dummy_cfg);
+            let it = match item_importer.import_item(&ext, 800_000) {
+                Ok(it) => it,
+                Err(_) => {
+                    let fb = build_bbox_fallback_ext_item(drag_inst.part_id, part, &dummy_cfg);
+                    item_importer.import_item(&fb, 800_000)?
+                }
+            };
+            (it, part.outer_contour.clone())
+        } else {
+            // Odzyskaj lokalny kontur przez odwrócenie transformacji instancji
+            let inv_local = recover_local_contour(drag_inst);
+            let clean_pts = sanitize_polygon_for_jagua(&inv_local);
+            let shape = if clean_pts.len() >= 3 {
+                ExtShape::SimplePolygon(ExtSPolygon(clean_pts))
+            } else {
+                ExtShape::Rectangle {
+                    x_min: 0.0,
+                    y_min: 0.0,
+                    width: drag_inst.bbox_w.max(1.0) as f32,
+                    height: drag_inst.bbox_h.max(1.0) as f32,
+                }
+            };
+            let ext = ExtItem {
+                id: drag_inst.part_id,
+                orientation: ExtOrientation {
+                    rotation: ExtRotation::Continuous {},
+                    reflection_axes: vec![0.0],
+                },
+                shape,
+                min_quality: None,
+            };
+            (item_importer.import_item(&ext, 800_000)?, inv_local)
+        };
+
+        Ok(Self {
+            layout,
+            drag_item,
+            local_contour,
+            shift_x,
+            shift_y,
+        })
+    }
+
+    /// Sprawdza w ułamku milisekundy w `jagua-rs` (`CDEngine`), czy podana pozycja koliduje
+    /// z jakąkolwiek inną formatką (z luzem `kerf_mm`) lub krawędzią arkusza (`trim_mm`).
+    pub fn collides(&self, tx: f64, ty: f64, rotation_deg: f64, reflected: bool) -> bool {
+        let ext_dt = DTransformation::new(
+            rotation_deg.to_radians() as f32,
+            (
+                (tx - self.shift_x) as f32,
+                (ty - self.shift_y) as f32,
+            ),
+        )
+        .with_reflection(reflected);
+        let int_dt =
+            ext_to_int_transformation(&ext_dt, &self.drag_item.shape_orig().pre_transform);
+        let cand_poly = self.drag_item.shape_cd().transform_clone(&int_dt.compose());
+        self.layout.cde().detect_poly_collision(&cand_poly, &NoFilter)
+    }
+
+    /// Wyznacza bezkolizyjny ruch z `(cur_tx, cur_ty)` w kierunku `(target_tx, target_ty)`
+    /// z dokładnym zatrzymaniem na styku (`kerf_mm`) oraz płynnym ślizganiem wzdłuż krawędzi!
+    /// Zwraca `(nowy_tx, nowy_ty, czy_ruch_został_przyblokowany)`.
+    pub fn resolve_move(
+        &self,
+        cur_tx: f64,
+        cur_ty: f64,
+        target_tx: f64,
+        target_ty: f64,
+        rotation_deg: f64,
+        reflected: bool,
+    ) -> (f64, f64, bool) {
+        if !self.collides(target_tx, target_ty, rotation_deg, reflected) {
+            return (target_tx, target_ty, false);
+        }
+
+        // Jeśli punkt startowy sam był w kolizji (np. po zwiększeniu kerfu), nie wpychaj głębiej
+        if self.collides(cur_tx, cur_ty, rotation_deg, reflected) {
+            return (cur_tx, cur_ty, true);
+        }
+
+        let bsearch = |ax: f64, ay: f64, bx: f64, by: f64, iters: usize| -> (f64, f64) {
+            let mut lo = 0.0_f64;
+            let mut hi = 1.0_f64;
+            for _ in 0..iters {
+                let mid = (lo + hi) * 0.5;
+                let mx = ax + (bx - ax) * mid;
+                let my = ay + (by - ay) * mid;
+                if self.collides(mx, my, rotation_deg, reflected) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            (ax + (bx - ax) * lo, ay + (by - ay) * lo)
+        };
+
+        // 1. Punkt dokładnego styku na prostej do kursora
+        let (cx, cy) = bsearch(cur_tx, cur_ty, target_tx, target_ty, 14);
+
+        // 2. Ślizganie najpierw po X, potem po Y
+        let (sx1, sy1_a) = bsearch(cx, cy, target_tx, cy, 12);
+        let cand1 = bsearch(sx1, sy1_a, sx1, target_ty, 10);
+
+        // 3. Ślizganie najpierw po Y, potem po X
+        let (sx2_a, sy2) = bsearch(cx, cy, cx, target_ty, 12);
+        let cand2 = bsearch(sx2_a, sy2, target_tx, sy2, 10);
+
+        let dist2 = |(x, y): (f64, f64)| (x - target_tx).powi(2) + (y - target_ty).powi(2);
+        let mut best = (cx, cy);
+        if dist2(cand1) + 1e-6 < dist2(best) {
+            best = cand1;
+        }
+        if dist2(cand2) + 1e-6 < dist2(best) {
+            best = cand2;
+        }
+
+        (best.0, best.1, true)
+    }
+
+    /// Próbuje obrócić formatkę o `+90°` CCW wokół jej aktualnego środka wizualnego (`label_center`).
+    /// Jeśli po obrocie lekko zahacza o sąsiada lub krawędź, szuka minimalnego odsunięcia (do 45 mm).
+    pub fn try_rotate_90_ccw(&self, inst: &NestedPartInstance) -> Option<(f64, f64, f64)> {
+        let new_rot = (inst.rotation_deg + 90.0).rem_euclid(360.0);
+        let cx = inst.label_center[0];
+        let cy = inst.label_center[1];
+
+        // Gdzie ląduje lokalny środek wizualny przy tx=0, ty=0 i nowym kącie?
+        let old_rad = inst.rotation_deg.to_radians();
+        let local_center_unrot = inv_transform_pt(
+            inst.label_center,
+            inst.reflected,
+            old_rad,
+            inst.tx,
+            inst.ty,
+        );
+        let new_rad = new_rot.to_radians();
+        let rotated_local = transform_pt(local_center_unrot, inst.reflected, new_rad, 0.0, 0.0);
+        let base_tx = cx - rotated_local[0];
+        let base_ty = cy - rotated_local[1];
+
+        if !self.collides(base_tx, base_ty, new_rot, inst.reflected) {
+            return Some((base_tx, base_ty, new_rot));
+        }
+
+        for step in [4.0, 10.0, 20.0, 32.0, 45.0] {
+            for (dx, dy) in [
+                (step, 0.0),
+                (-step, 0.0),
+                (0.0, step),
+                (0.0, -step),
+                (step, step),
+                (-step, step),
+                (step, -step),
+                (-step, -step),
+            ] {
+                let tx = base_tx + dx;
+                let ty = base_ty + dy;
+                if !self.collides(tx, ty, new_rot, inst.reflected) {
+                    return Some((tx, ty, new_rot));
+                }
+            }
+        }
+        None
+    }
+
+    /// Aktualizuje geometrię `NestedPartInstance` po zmianie `(tx, ty, rotation_deg)`.
+    pub fn apply_pose_to_instance(
+        &self,
+        inst: &mut NestedPartInstance,
+        new_tx: f64,
+        new_ty: f64,
+        new_rot_deg: f64,
+    ) {
+        let rot_deg = new_rot_deg.rem_euclid(360.0);
+        let rot_rad = rot_deg.to_radians();
+        inst.tx = new_tx;
+        inst.ty = new_ty;
+        inst.rotation_deg = rot_deg;
+        inst.transformed_contour = self
+            .local_contour
+            .iter()
+            .map(|&p| transform_pt(p, inst.reflected, rot_rad, new_tx, new_ty))
+            .collect();
+        let (min_x, min_y, max_x, max_y) = poly_bbox(&inst.transformed_contour);
+        inst.bbox_w = (max_x - min_x).max(0.0);
+        inst.bbox_h = (max_y - min_y).max(0.0);
+        inst.label_center =
+            polygon_visual_center(&inst.transformed_contour, min_x, min_y, max_x, max_y);
+    }
+}
+
+fn inv_transform_pt(p: [f64; 2], reflected: bool, rot_rad: f64, tx: f64, ty: f64) -> [f64; 2] {
+    let dx = p[0] - tx;
+    let dy = p[1] - ty;
+    let (s, c) = rot_rad.sin_cos();
+    let mut lx = dx * c + dy * s;
+    let ly = -dx * s + dy * c;
+    if reflected {
+        lx = -lx;
+    }
+    [lx, ly]
+}
+
+fn recover_local_contour(inst: &NestedPartInstance) -> Vec<[f64; 2]> {
+    let rot_rad = inst.rotation_deg.to_radians();
+    inst.transformed_contour
+        .iter()
+        .map(|&p| inv_transform_pt(p, inst.reflected, rot_rad, inst.tx, inst.ty))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack_material_group<F: FnMut(NestResult)>(
     group_name: &str,
     group_parts: &[NestInputPart],
     parts_map: &HashMap<u64, NestInputPart>,
+    avail_stock: &mut Vec<StockSheetEntry>,
     frozen_all: &[FrozenPlacement],
     cfg: &NestConfig,
     sep: f32,
@@ -1049,6 +1835,221 @@ fn pack_material_group<F: FnMut(NestResult)>(
             false,
         );
         on_progress(progress_res);
+    }
+
+    // 2c. Priorytetowe układanie na zaznaczonych arkuszach/resztkach z zakładki `Arkusze`
+    if !avail_stock.is_empty() && remaining_units.iter().any(|(_, q)| *q > 0) {
+        let mut unused_stock: Vec<StockSheetEntry> = Vec::with_capacity(avail_stock.len());
+        for st in avail_stock.drain(..) {
+            if cancel_flag.load(Ordering::Relaxed) || !remaining_units.iter().any(|(_, q)| *q > 0) {
+                unused_stock.push(st);
+                continue;
+            }
+
+            remaining_units.retain(|(_, q)| *q > 0);
+            let half_sep = f64::from(sep) * 0.5;
+            let trim = cfg.trim_mm.max(0.0);
+
+            // Zbuduj kontener arkusza z uwzględnieniem Marginesu (`trim_mm`)
+            let cont_opt: Option<(Container, f64, f64, f32)> = if st.is_rectangular {
+                let u_l = st.length - 2.0 * trim;
+                let u_w = st.width - 2.0 * trim;
+                if u_l > 5.0 && u_w > 5.0 {
+                    let cw = (u_l as f32) + sep;
+                    let ch = (u_w as f32) + sep;
+                    build_fixed_sheet_container(cw, ch, item_importer.cde_config)
+                        .ok()
+                        .map(|c| (c, trim - half_sep, trim - half_sep, cw))
+                } else {
+                    None
+                }
+            } else {
+                let clean_pts: Vec<Point> = sanitize_polygon_for_jagua(&st.contour)
+                    .into_iter()
+                    .map(|(x, y)| Point(x, y))
+                    .collect();
+                if clean_pts.len() >= 3 {
+                    let deflate_off = ((trim as f32) - (half_sep as f32)).max(0.0);
+                    SPolygon::new(clean_pts)
+                        .ok()
+                        .and_then(|sp| {
+                            Container::new(
+                                OriginalShape {
+                                    shape: sp,
+                                    pre_transform: DTransformation::empty(),
+                                    modify_mode: ShapeModifyMode::Deflate,
+                                    modify_config: ShapeModifyConfig {
+                                        offset: Some(deflate_off),
+                                        ..ShapeModifyConfig::default()
+                                    },
+                                },
+                                vec![],
+                                item_importer.cde_config,
+                            )
+                            .ok()
+                        })
+                        .map(|c| (c, 0.0, 0.0, st.length as f32 + sep))
+                } else {
+                    None
+                }
+            };
+
+            let Some((stock_cont, st_shift_x, st_shift_y, max_cx)) = cont_opt else {
+                unused_stock.push(st);
+                continue;
+            };
+
+            let mut cand_items: Vec<(Arc<Item>, usize, f32, f32)> =
+                Vec::with_capacity(remaining_units.len());
+            for (idx, (uid, qty)) in remaining_units.iter().enumerate() {
+                let unit = &units_map[uid];
+                let item = match item_importer.import_item(&unit.ext_item, idx) {
+                    Ok(it) => it,
+                    Err(_) => {
+                        let fb = ExtItem {
+                            id: *uid,
+                            orientation: unit.ext_item.orientation.clone(),
+                            shape: ExtShape::Rectangle {
+                                x_min: 0.0,
+                                y_min: 0.0,
+                                width: unit.fallback_rect.0,
+                                height: unit.fallback_rect.1,
+                            },
+                            min_quality: None,
+                        };
+                        match item_importer.import_item(&fb, idx) {
+                            Ok(it2) => it2,
+                            Err(_) => continue,
+                        }
+                    }
+                };
+                let bb = item.shape_cd().bbox();
+                cand_items.push((item, *qty, bb.width(), bb.height()));
+            }
+
+            let sample_cfg = base_sparrow.expl_cfg.separator_config.sample_config;
+            let base_stock_layout = Layout::new(stock_cont);
+            let mut best_layout = base_stock_layout.clone();
+            let mut best_counts: HashMap<u64, usize> = HashMap::new();
+            let mut best_area = 0.0_f64;
+
+            if !cand_items.is_empty() {
+                let n = cand_items.len();
+                let mut by_area: Vec<usize> = (0..n).collect();
+                by_area.sort_by(|&a, &b| {
+                    cand_items[b]
+                        .0
+                        .shape_cd()
+                        .area()
+                        .total_cmp(&cand_items[a].0.shape_cd().area())
+                });
+                let mut by_max: Vec<usize> = (0..n).collect();
+                by_max.sort_by(|&a, &b| {
+                    cand_items[b]
+                        .2
+                        .max(cand_items[b].3)
+                        .total_cmp(&cand_items[a].2.max(cand_items[a].3))
+                });
+                let mut by_h: Vec<usize> = (0..n).collect();
+                by_h.sort_by(|&a, &b| cand_items[b].3.total_cmp(&cand_items[a].3));
+                let mut zigzag = Vec::with_capacity(n);
+                let (mut lo, mut hi) = (0usize, n);
+                while lo < hi {
+                    zigzag.push(by_area[lo]);
+                    lo += 1;
+                    if lo < hi {
+                        hi -= 1;
+                        zigzag.push(by_area[hi]);
+                    }
+                }
+
+                for order in [by_area.clone(), by_max, by_h, zigzag, by_area.clone(), by_area] {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut trial_layout = base_stock_layout.clone();
+                    let mut trial_counts: HashMap<u64, usize> = HashMap::new();
+                    let mut trial_area = 0.0_f64;
+
+                    for &it_idx in &order {
+                        let (ref item, qty, _, _) = cand_items[it_idx];
+                        let uid = item.external_id();
+                        let u_area = units_map.get(&uid).map(|u| u.net_area_mm2).unwrap_or(0.0);
+                        for _ in 0..qty {
+                            let evaluator = LBFEvaluator::new(&trial_layout, item);
+                            let (best_s, _) = search_placement(
+                                &trial_layout,
+                                item,
+                                None,
+                                evaluator,
+                                sample_cfg,
+                                &mut rng,
+                            );
+                            if let Some((dt, SampleEval::Clear { .. })) = best_s {
+                                trial_layout.place_item(item, dt);
+                                *trial_counts.entry(uid).or_insert(0) += 1;
+                                trial_area += u_area;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+
+                    if trial_area > best_area {
+                        best_area = trial_area;
+                        best_layout = trial_layout;
+                        best_counts = trial_counts;
+                    }
+                }
+            }
+
+            if best_counts.is_empty() {
+                // Nic się nie zmieściło na tej resztce — zostaw ją nieużytą
+                unused_stock.push(st);
+                continue;
+            }
+
+            let snap = best_layout.save();
+            let mut st_cfg = cfg.clone();
+            st_cfg.sheet_length = st.length;
+            st_cfg.sheet_width = st.width;
+            let mut sheet = extract_sheet_from_snapshot_advancing_counters(
+                &snap,
+                max_cx + 1.0,
+                completed_sheets.len(),
+                group_name,
+                &st_cfg,
+                parts_map,
+                &units_map,
+                copy_counters,
+                st_shift_x,
+                st_shift_y,
+            );
+            let gross_area = st.area_mm2.max(1.0);
+            sheet.utilization_pct = ((sheet.used_area_mm2 / gross_area) * 100.0).clamp(0.0, 100.0);
+            sheet.waste_m2 = ((gross_area - sheet.used_area_mm2).max(0.0)) * 1e-6;
+            sheet.stock_sheet_id = Some(st.id);
+            sheet.stock_sheet_name = Some(st.name.clone());
+            sheet.sheet_contour = (!st.is_rectangular).then(|| st.contour.clone());
+
+            for (uid, q) in &mut remaining_units {
+                if let Some(&used_q) = best_counts.get(uid) {
+                    *q = q.saturating_sub(used_q);
+                }
+            }
+            remaining_units.retain(|(_, q)| *q > 0);
+            completed_sheets.push(sheet);
+
+            let prog = finalize_nest_result(
+                completed_sheets.clone(),
+                unplaced.clone(),
+                start_instant.elapsed().as_secs_f64(),
+                format!("Ułożono na arkuszu z bazy: {}", st.name),
+                false,
+            );
+            on_progress(prog);
+        }
+        *avail_stock = unused_stock;
     }
 
     while remaining_units.iter().any(|(_, q)| *q > 0) {
@@ -2146,6 +3147,10 @@ fn extract_sheet_from_snapshot_advancing_counters(
         paired_instances,
         frame_nested_instances,
         mirrored_instances,
+        stock_sheet_id: None,
+        stock_sheet_name: None,
+        sheet_contour: None,
+        remnants: Vec::new(),
     }
 }
 
@@ -2262,26 +3267,35 @@ pub fn build_nested_sheet_dxf_scene(
     let sl = sheet.sheet_length;
     let sw = sheet.sheet_width;
 
-    entities.push(DxfEntity::ClosedPolyline {
-        layer: "ARKUSZ".to_string(),
-        color_aci: Some(ACI_GABARYT),
-        linetype: None,
-        vertices: vec![
+    let arkusz_verts = if let Some(ref poly) = sheet.sheet_contour {
+        poly.iter().map(|p| DxfVertex::plain(p[0], p[1])).collect()
+    } else {
+        vec![
             DxfVertex::plain(0.0, 0.0),
             DxfVertex::plain(sl, 0.0),
             DxfVertex::plain(sl, sw),
             DxfVertex::plain(0.0, sw),
-        ],
+        ]
+    };
+    entities.push(DxfEntity::ClosedPolyline {
+        layer: "ARKUSZ".to_string(),
+        color_aci: Some(ACI_GABARYT),
+        linetype: None,
+        vertices: arkusz_verts,
     });
 
-    if sheet.trim_mm > 0.05 && sl > 2.0 * sheet.trim_mm && sw > 2.0 * sheet.trim_mm {
+    if sheet.sheet_contour.is_none()
+        && sheet.trim_mm > 0.05
+        && sl > 2.0 * sheet.trim_mm
+        && sw > 2.0 * sheet.trim_mm
+    {
         let tr = sheet.trim_mm;
         layers.push(DxfLayerDef {
-            name: "OBRZYN".to_string(),
+            name: "MARGINES".to_string(),
             color_aci: 9,
         });
         entities.push(DxfEntity::ClosedPolyline {
-            layer: "OBRZYN".to_string(),
+            layer: "MARGINES".to_string(),
             color_aci: Some(9),
             linetype: Some("DASHED"),
             vertices: vec![
@@ -2291,6 +3305,28 @@ pub fn build_nested_sheet_dxf_scene(
                 DxfVertex::plain(tr, sw - tr),
             ],
         });
+    }
+
+    // v0.6.0: Zapisz widoczne resztki jako zamknięty wielokąt na szarej warstwie `Resztka` (ACI 8)
+    let visible_remnants: Vec<&DetectedRemnant> =
+        sheet.remnants.iter().filter(|r| !r.hidden && r.contour.len() >= 3).collect();
+    if !visible_remnants.is_empty() {
+        layers.push(DxfLayerDef {
+            name: "Resztka".to_string(),
+            color_aci: 8,
+        });
+        for rem in visible_remnants {
+            entities.push(DxfEntity::ClosedPolyline {
+                layer: "Resztka".to_string(),
+                color_aci: Some(8),
+                linetype: None,
+                vertices: rem
+                    .contour
+                    .iter()
+                    .map(|p| DxfVertex::plain(p[0], p[1]))
+                    .collect(),
+            });
+        }
     }
 
     for inst in &sheet.placed {
@@ -2332,6 +3368,326 @@ pub fn export_nested_sheet_dxf(
 ) -> String {
     let scene = build_nested_sheet_dxf_scene(sheet, parts_map);
     serialize_dxf_scene(&scene)
+}
+
+/// Przelicza resztki użytkowe na wszystkich płytach (nadając kolejne kody `R01`, `R02`, …).
+pub fn recompute_all_sheet_remnants(
+    sheets: &mut [NestedSheet],
+    kerf_mm: f64,
+    min_dim_mm: f64,
+    start_seq: u32,
+) {
+    let mut seq = start_seq.max(1);
+    for sheet in sheets {
+        let code = format!("R{seq:02}");
+        detect_sheet_remnants_single(sheet, kerf_mm, min_dim_mm, code);
+        if !sheet.remnants.is_empty() {
+            seq += 1;
+        }
+    }
+}
+
+/// Dwukrokowa detekcja resztki na pojedynczej płycie aż do samej granicy płyty:
+/// 1. Szuka największego wolnego prostokąta `R1` o obu bokach >= `min_dim_mm` (domyślnie 350 mm).
+/// 2. W drugim przejściu szuka kolejnego prostokąta `R2` (>= `min_dim_mm`) stykającego się bokiem
+///    z `R1` na odcinku >= `min_dim_mm` — jeśli taki istnieje, łączy `R1 ∪ R2` we wspólny obszar!
+pub fn detect_sheet_remnants_single(
+    sheet: &mut NestedSheet,
+    kerf_mm: f64,
+    min_dim_mm: f64,
+    code: String,
+) {
+    let min_dim = min_dim_mm.max(80.0);
+    let sl = sheet.sheet_length;
+    let sw = sheet.sheet_width;
+    if sl < min_dim || sw < min_dim {
+        sheet.remnants.clear();
+        return;
+    }
+
+    let step = 10.0_f64;
+    let nx = ((sl / step).ceil() as usize).max(1);
+    let ny = ((sw / step).ceil() as usize).max(1);
+    let mut occ = vec![false; nx * ny];
+
+    // Jeśli arkusz sam jest wielokątem (np. resztka L z bazy), oznacz obszar poza nim jako zajęty
+    if let Some(ref sheet_poly) = sheet.sheet_contour {
+        if sheet_poly.len() >= 3 {
+            for iy in 0..ny {
+                let cy = ((iy as f64 + 0.5) * step).min(sw - 0.5);
+                for ix in 0..nx {
+                    let cx = ((ix as f64 + 0.5) * step).min(sl - 0.5);
+                    if !point_in_polygon([cx, cy], sheet_poly) {
+                        occ[iy * nx + ix] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let pad = kerf_mm.max(0.0);
+    for inst in &sheet.placed {
+        if inst.transformed_contour.len() < 3 {
+            continue;
+        }
+        let (bx0, by0, bx1, by1) = poly_bbox(&inst.transformed_contour);
+        let ix0 = (((bx0 - pad) / step).floor().max(0.0) as usize).min(nx);
+        let ix1 = (((bx1 + pad) / step).ceil().max(0.0) as usize).min(nx);
+        let iy0 = (((by0 - pad) / step).floor().max(0.0) as usize).min(ny);
+        let iy1 = (((by1 + pad) / step).ceil().max(0.0) as usize).min(ny);
+
+        let is_simple_rect = inst.transformed_contour.len() == 4 && {
+            let area = polygon_unsigned_area(&inst.transformed_contour);
+            let bb_a = (bx1 - bx0) * (by1 - by0);
+            (area - bb_a).abs() <= bb_a.max(1.0) * 0.02
+        };
+
+        for iy in iy0..iy1 {
+            let cy = (iy as f64 + 0.5) * step;
+            for ix in ix0..ix1 {
+                if occ[iy * nx + ix] {
+                    continue;
+                }
+                let cx = (ix as f64 + 0.5) * step;
+                if is_simple_rect {
+                    occ[iy * nx + ix] = true;
+                } else if point_in_polygon([cx, cy], &inst.transformed_contour)
+                    || dist_point_to_poly_edges([cx, cy], &inst.transformed_contour) <= pad
+                {
+                    occ[iy * nx + ix] = true;
+                }
+            }
+        }
+    }
+
+    let min_cells = ((min_dim / step).ceil() as usize).max(1);
+
+    // Przejście 1: największy wolny prostokąt R1
+    let Some(r1_cells) = find_best_empty_grid_rect(&occ, nx, ny, min_cells, |_| true) else {
+        sheet.remnants.clear();
+        return;
+    };
+    let r1 = grid_cells_to_mm_rect(r1_cells, nx, ny, step, sl, sw);
+    if (r1[2] - r1[0]) < min_dim - 1.0 || (r1[3] - r1[1]) < min_dim - 1.0 {
+        sheet.remnants.clear();
+        return;
+    }
+
+    // Oznacz komórki R1 jako zajęte przed 2. przejściem
+    for iy in r1_cells[1]..r1_cells[3] {
+        for ix in r1_cells[0]..r1_cells[2] {
+            occ[iy * nx + ix] = true;
+        }
+    }
+
+    // Przejście 2: szukaj drugiego prostokąta R2 >= min_dim stykającego się bokiem z R1
+    let r2_cells_opt = find_best_empty_grid_rect(&occ, nx, ny, min_cells, |cand| {
+        grid_rects_share_side(r1_cells, cand, min_cells)
+    });
+
+    let (contour, rects) = if let Some(r2_cells) = r2_cells_opt {
+        let r2 = grid_cells_to_mm_rect(r2_cells, nx, ny, step, sl, sw);
+        if (r2[2] - r2[0]) >= min_dim - 1.0 && (r2[3] - r2[1]) >= min_dim - 1.0 {
+            if let Some(unioned) = union_touching_rects(r1, r2) {
+                (unioned, vec![r1, r2])
+            } else {
+                (rect_to_poly(r1), vec![r1])
+            }
+        } else {
+            (rect_to_poly(r1), vec![r1])
+        }
+    } else {
+        (rect_to_poly(r1), vec![r1])
+    };
+
+    let (min_x, min_y, max_x, max_y) = poly_bbox(&contour);
+    let area_mm2 = polygon_unsigned_area(&contour);
+    let label_center = polygon_visual_center(&contour, min_x, min_y, max_x, max_y);
+
+    sheet.remnants = vec![DetectedRemnant {
+        code,
+        contour,
+        rects,
+        bbox_w: (max_x - min_x).max(0.0),
+        bbox_h: (max_y - min_y).max(0.0),
+        area_mm2,
+        label_center,
+        hidden: false,
+        saved_to_stock: false,
+    }];
+}
+
+fn find_best_empty_grid_rect<F>(
+    occ: &[bool],
+    nx: usize,
+    ny: usize,
+    min_cells: usize,
+    accept: F,
+) -> Option<[usize; 4]>
+where
+    F: Fn([usize; 4]) -> bool,
+{
+    let mut heights = vec![0usize; nx];
+    let mut best_area = 0usize;
+    let mut best_rect: Option<[usize; 4]> = None;
+
+    for iy in 0..ny {
+        for ix in 0..nx {
+            if occ[iy * nx + ix] {
+                heights[ix] = 0;
+            } else {
+                heights[ix] += 1;
+            }
+        }
+        // Dla każdego przedziału z historią wysokości sprawdź maksymalne prostokąty (stos monotoniczny)
+        let mut stack: Vec<(usize, usize)> = Vec::with_capacity(nx + 1);
+        for ix in 0..=nx {
+            let cur_h = if ix < nx { heights[ix] } else { 0 };
+            let mut start_x = ix;
+            while let Some(&(sx, sh)) = stack.last() {
+                if sh > cur_h {
+                    stack.pop();
+                    let w = ix - sx;
+                    let h = sh;
+                    if w >= min_cells && h >= min_cells {
+                        let cand = [sx, iy + 1 - h, ix, iy + 1];
+                        let area = w * h;
+                        if area > best_area && accept(cand) {
+                            best_area = area;
+                            best_rect = Some(cand);
+                        }
+                    }
+                    start_x = sx;
+                } else {
+                    break;
+                }
+            }
+            if cur_h > 0 {
+                stack.push((start_x, cur_h));
+            }
+        }
+    }
+    best_rect
+}
+
+fn grid_rects_share_side(a: [usize; 4], b: [usize; 4], min_overlap: usize) -> bool {
+    let ov_y = a[3].min(b[3]).saturating_sub(a[1].max(b[1]));
+    if (a[2] == b[0] || b[2] == a[0]) && ov_y >= min_overlap {
+        return true;
+    }
+    let ov_x = a[2].min(b[2]).saturating_sub(a[0].max(b[0]));
+    if (a[3] == b[1] || b[3] == a[1]) && ov_x >= min_overlap {
+        return true;
+    }
+    false
+}
+
+fn grid_cells_to_mm_rect(
+    c: [usize; 4],
+    nx: usize,
+    ny: usize,
+    step: f64,
+    sl: f64,
+    sw: f64,
+) -> [f64; 4] {
+    let x0 = if c[0] == 0 { 0.0 } else { c[0] as f64 * step };
+    let y0 = if c[1] == 0 { 0.0 } else { c[1] as f64 * step };
+    let x1 = if c[2] >= nx { sl } else { (c[2] as f64 * step).min(sl) };
+    let y1 = if c[3] >= ny { sw } else { (c[3] as f64 * step).min(sw) };
+    [x0, y0, x1, y1]
+}
+
+fn rect_to_poly(r: [f64; 4]) -> Vec<[f64; 2]> {
+    vec![[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]]
+}
+
+fn union_touching_rects(r1: [f64; 4], r2: [f64; 4]) -> Option<Vec<[f64; 2]>> {
+    let eps = 0.5_f64;
+    let raw: Vec<[f64; 2]> = if (r2[0] - r1[2]).abs() <= eps {
+        // R2 po prawej stronie R1
+        vec![
+            [r1[0], r1[1]],
+            [r1[2], r1[1]],
+            [r1[2], r2[1]],
+            [r2[2], r2[1]],
+            [r2[2], r2[3]],
+            [r1[2], r2[3]],
+            [r1[2], r1[3]],
+            [r1[0], r1[3]],
+        ]
+    } else if (r2[2] - r1[0]).abs() <= eps {
+        // R2 po lewej stronie R1 -> symetrycznie R1 po prawej stronie R2
+        return union_touching_rects(r2, r1);
+    } else if (r2[1] - r1[3]).abs() <= eps {
+        // R2 nad górnym bokiem R1
+        vec![
+            [r1[0], r1[1]],
+            [r1[2], r1[1]],
+            [r1[2], r1[3]],
+            [r2[2], r1[3]],
+            [r2[2], r2[3]],
+            [r2[0], r2[3]],
+            [r2[0], r1[3]],
+            [r1[0], r1[3]],
+        ]
+    } else if (r2[3] - r1[1]).abs() <= eps {
+        // R2 pod dolnym bokiem R1 -> symetrycznie R1 nad R2
+        return union_touching_rects(r2, r1);
+    } else {
+        return None;
+    };
+
+    // Usuń zduplikowane oraz współliniowe sąsiednie wierzchołki
+    let mut dedup: Vec<[f64; 2]> = Vec::with_capacity(8);
+    for p in raw {
+        if dedup
+            .last()
+            .is_none_or(|q| (p[0] - q[0]).hypot(p[1] - q[1]) > 0.2)
+        {
+            dedup.push(p);
+        }
+    }
+    if dedup.len() >= 2 {
+        let first = dedup[0];
+        let last = *dedup.last().unwrap();
+        if (first[0] - last[0]).hypot(first[1] - last[1]) <= 0.2 {
+            dedup.pop();
+        }
+    }
+    let mut clean: Vec<[f64; 2]> = Vec::with_capacity(dedup.len());
+    let n = dedup.len();
+    for i in 0..n {
+        let prev = dedup[(i + n - 1) % n];
+        let cur = dedup[i];
+        let next = dedup[(i + 1) % n];
+        let cross = (cur[0] - prev[0]) * (next[1] - cur[1]) - (cur[1] - prev[1]) * (next[0] - cur[0]);
+        if cross.abs() > 0.5 {
+            clean.push(cur);
+        }
+    }
+    (clean.len() >= 4).then_some(clean)
+}
+
+fn dist_point_to_poly_edges(pt: [f64; 2], poly: &[[f64; 2]]) -> f64 {
+    let mut min_d = f64::INFINITY;
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let vx = b[0] - a[0];
+        let vy = b[1] - a[1];
+        let l2 = vx * vx + vy * vy;
+        let d = if l2 <= 1e-9 {
+            (pt[0] - a[0]).hypot(pt[1] - a[1])
+        } else {
+            let t = (((pt[0] - a[0]) * vx + (pt[1] - a[1]) * vy) / l2).clamp(0.0, 1.0);
+            (pt[0] - (a[0] + t * vx)).hypot(pt[1] - (a[1] + t * vy))
+        };
+        if d < min_d {
+            min_d = d;
+        }
+    }
+    min_d
 }
 
 #[cfg(test)]
@@ -2669,5 +4025,154 @@ mod tests {
         let placed_pcs: usize = res.sheets.iter().map(|s| s.placed.len()).sum();
         assert_eq!(placed_pcs, expected_pcs);
         assert!(res.unplaced.is_empty());
+    }
+
+    #[test]
+    fn manual_drag_collider_blocks_overlap_and_slides_along_neighbor() {
+        let p1 = make_rect_part(1, "A", 400.0, 300.0, 1, GrainDirection::None);
+        let p2 = make_rect_part(2, "B", 400.0, 300.0, 1, GrainDirection::None);
+        let mut parts_map = HashMap::new();
+        parts_map.insert(1, p1);
+        parts_map.insert(2, p2);
+
+        // Płyta 2800 × 2070, trim = 10, kerf = 12:
+        // Formatka A stoi w lewym dolnym rogu: [10..410] × [10..310]
+        // Formatka B stoi po prawej: [600..1000] × [10..310]
+        let sheet = NestedSheet {
+            sheet_index: 0,
+            material_group: "18mm".to_string(),
+            sheet_length: 2800.0,
+            sheet_width: 2070.0,
+            trim_mm: 10.0,
+            placed: vec![
+                NestedPartInstance {
+                    part_id: 1,
+                    copy_index: 1,
+                    name: "A".to_string(),
+                    reflected: false,
+                    rotation_deg: 0.0,
+                    tx: 10.0,
+                    ty: 10.0,
+                    transformed_contour: vec![
+                        [10.0, 10.0],
+                        [410.0, 10.0],
+                        [410.0, 310.0],
+                        [10.0, 310.0],
+                    ],
+                    label_center: [210.0, 160.0],
+                    bbox_w: 400.0,
+                    bbox_h: 300.0,
+                    area_mm2: 120_000.0,
+                    paired_slant: false,
+                    inside_frame: false,
+                    frozen: true,
+                },
+                NestedPartInstance {
+                    part_id: 2,
+                    copy_index: 1,
+                    name: "B".to_string(),
+                    reflected: false,
+                    rotation_deg: 0.0,
+                    tx: 600.0,
+                    ty: 10.0,
+                    transformed_contour: vec![
+                        [600.0, 10.0],
+                        [1000.0, 10.0],
+                        [1000.0, 310.0],
+                        [600.0, 310.0],
+                    ],
+                    label_center: [800.0, 160.0],
+                    bbox_w: 400.0,
+                    bbox_h: 300.0,
+                    area_mm2: 120_000.0,
+                    paired_slant: false,
+                    inside_frame: false,
+                    frozen: false,
+                },
+            ],
+            used_area_mm2: 240_000.0,
+            utilization_pct: 4.1,
+            waste_m2: 5.5,
+            mirrored_instances: 0,
+            paired_instances: 0,
+            frame_nested_instances: 0,
+            stock_sheet_id: None,
+            stock_sheet_name: None,
+            sheet_contour: None,
+            remnants: vec![],
+        };
+
+        let collider = ManualDragCollider::new(&sheet, 1, &parts_map, 12.0).unwrap();
+        assert!(!collider.collides(600.0, 10.0, 0.0, false));
+        // Próba nasunięcia B na A (X=200) + przesunięcie w górę na Y=200:
+        // Powinna zatrzymać X dokładnie przy A + kerf = 410 + 12 = 422 mm i wyślizgnąć się w górę na Y=200!
+        let (nx, ny, blocked) = collider.resolve_move(600.0, 10.0, 200.0, 200.0, 0.0, false);
+        assert!(blocked);
+        assert!((nx - 422.0).abs() < 1.0, "expected nx ~ 422.0, got {nx}");
+        assert!((ny - 200.0).abs() < 1.0, "expected ny ~ 200.0, got {ny}");
+        assert!(!collider.collides(nx, ny, 0.0, false));
+
+        // Próba wyjechania poniżej dolnego trimu (Y = -50) -> zatrzymuje na Y ~ 10 mm
+        let (_bx, by, b_trim) = collider.resolve_move(nx, ny, nx, -50.0, 0.0, false);
+        assert!(b_trim);
+        assert!((by - 10.0).abs() < 1.0, "expected by ~ 10.0, got {by}");
+    }
+
+    #[test]
+    fn detects_two_pass_l_shaped_remnant_and_exports_resztka_layer() {
+        // Płyta 2800 × 2070 z jedną formatką 1400 × 1100 w lewym dolnym rogu:
+        // Pozostaje wolny kształt L (prawa strona 1380 × 2070 + górna lewa część 1420 × 950)
+        // -> 2 przejścia muszą połączyć dwa stykające się prostokąty w 6-wierzchołkowy obszar L!
+        let mut sheet = NestedSheet {
+            sheet_index: 0,
+            material_group: "18mm".to_string(),
+            sheet_length: 2800.0,
+            sheet_width: 2070.0,
+            trim_mm: 10.0,
+            placed: vec![NestedPartInstance {
+                part_id: 1,
+                copy_index: 1,
+                name: "Front".to_string(),
+                reflected: false,
+                rotation_deg: 0.0,
+                tx: 10.0,
+                ty: 10.0,
+                transformed_contour: vec![
+                    [10.0, 10.0],
+                    [1410.0, 10.0],
+                    [1410.0, 1110.0],
+                    [10.0, 1110.0],
+                ],
+                label_center: [710.0, 560.0],
+                bbox_w: 1400.0,
+                bbox_h: 1100.0,
+                area_mm2: 1400.0 * 1100.0,
+                paired_slant: false,
+                inside_frame: false,
+                frozen: false,
+            }],
+            used_area_mm2: 1_540_000.0,
+            utilization_pct: 26.6,
+            waste_m2: 4.25,
+            mirrored_instances: 0,
+            paired_instances: 0,
+            frame_nested_instances: 0,
+            stock_sheet_id: None,
+            stock_sheet_name: None,
+            sheet_contour: None,
+            remnants: vec![],
+        };
+
+        detect_sheet_remnants_single(&mut sheet, 12.0, 350.0, "R01".to_string());
+        assert_eq!(sheet.remnants.len(), 1);
+        let rem = &sheet.remnants[0];
+        assert_eq!(rem.code, "R01");
+        assert_eq!(rem.rects.len(), 2, "should join 2 touching rectangles into L-remnant");
+        assert_eq!(rem.contour.len(), 6, "L-shape union should have 6 vertices");
+        assert!(rem.area_mm2 > 3_500_000.0);
+
+        let dxf = export_nested_sheet_dxf(&sheet, &HashMap::new());
+        assert!(dxf.contains("\r\nResztka\r\n") || dxf.contains("\nResztka\n"));
+        assert!(dxf.contains("\r\n8\r\n") || dxf.contains("\n8\n"));
     }
 }

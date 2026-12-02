@@ -6,7 +6,6 @@
 //! - Face 4: Prawo (X = Length)
 
 use crate::code_pattern::{detect_batch_code_pattern, normalize_equivalent_code};
-use crate::dxf_reader::poly_bbox;
 use crate::model::{EdgeBanding, PanelProgram};
 use crate::nesting::NestedSheet;
 use std::collections::HashMap;
@@ -111,23 +110,26 @@ pub struct CsvNestUpdateStats {
 }
 
 #[derive(Debug, Clone)]
-struct PlacedCsvEntry {
+struct PlacedInstanceCsv {
     sheet_no: usize,
-    x_tl: f64,
-    y_tl: f64,
-    rot_deg: f64,
-}
-
-#[derive(Debug, Clone)]
-struct PlacedPartGroup {
+    /// Współrzędna X lokalnego punktu (0, 0) formatki na płycie (Biesse .MNO: lewy dolny róg płyty, Y w górę)
+    x_mno: f64,
+    /// Współrzędna Y lokalnego punktu (0, 0) formatki na płycie (Biesse .MNO: lewy dolny róg płyty, Y w górę)
+    y_mno: f64,
+    /// Kąt obrotu CCW (przeciwnie do ruchu wskazówek zegara) względem rzeczywistej orientacji LPX × LPY w DXF
+    deg_ccw: f64,
+    /// Krótszy i dłuższy wymiar obwiedni formatki (do weryfikacji rozmiaru LPX × LPY z CSV)
+    dim_min: f64,
+    dim_max: f64,
+    /// Czy formatka jest obrócona o wielokrotność 90° (dla kątów skośnych bbox jest szerszy niż LPX×LPY)
+    is_axis_aligned: bool,
     stem_lower: String,
     code_norm: String,
-    placements: Vec<PlacedCsvEntry>,
 }
 
-/// Wczytuje plik `.csv`, paruje wiersze po nazwach formatek (także równoważne kody typu `S1_02` ⇔ `SZ-01-02`),
-/// dopisuje od **kolumny 35** (`Nest_Plyta`, `Nest_X`, `Nest_Y`, `Nest_Obrot` — współrzędne względem
-/// **górnego lewego rogu** płyty) i zapisuje zaktualizowany plik na dysk.
+/// Wczytuje plik `.csv`, paruje wiersze po symbolu/nazwie + wymiarach (`LPX × LPY`) + limicie ilości,
+/// dopisuje od **kolumny 35** (`Nest_Plyta`, `Nest_X`, `Nest_Y`, `Nest_Obrot` — w bezpośrednim układzie
+/// Biesse `.MNO`: lewy dolny róg `(0,0)`, Y w górę, `DEG` CCW) i zapisuje zaktualizowany plik na dysk.
 pub fn update_csv_with_nesting_file(
     path: &Path,
     sheets: &[NestedSheet],
@@ -140,6 +142,36 @@ pub fn update_csv_with_nesting_file(
     fs::write(path, out_bytes)
         .map_err(|e| format!("Nie można zapisać pliku CSV '{}': {e}", path.display()))?;
     Ok(stats)
+}
+
+/// Dzieli źródłowy plik `.csv` na osobne pliki CSV per płyta (o tych samych nazwach co wyeksportowane `.dxf`),
+/// zawierające wyłącznie formatki ułożone na danej płycie wraz z ich pozycjami w kolumnach `35..38`.
+/// Formatki z pierwotnego CSV nieużyte na żadnej płycie są pomijane.
+/// Zwraca listę `(nazwa_pliku.csv, liczba_wierszy)` dla każdej wygenerowanej płyty.
+pub fn export_split_csv_per_sheet_files(
+    source_csv: &Path,
+    out_dir: &Path,
+    sheet_stems: &[String],
+    sheets: &[NestedSheet],
+) -> Result<Vec<(String, usize)>, String> {
+    let bytes = fs::read(source_csv)
+        .map_err(|e| format!("Nie można odczytać pliku CSV '{}': {e}", source_csv.display()))?;
+    let (raw, enc) = decode_csv_bytes(&bytes);
+    let per_sheet = split_csv_per_sheet_str(&raw, sheets)?;
+    let mut written = Vec::with_capacity(per_sheet.len());
+    for (idx, (csv_str, row_cnt)) in per_sheet.into_iter().enumerate() {
+        let stem = sheet_stems
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| format!("ARKUSZ_{:02}", idx + 1));
+        let fname = format!("{stem}.csv");
+        let out_path = out_dir.join(&fname);
+        let out_bytes = encode_csv_bytes(&csv_str, enc);
+        fs::write(&out_path, out_bytes)
+            .map_err(|e| format!("Nie można zapisać pliku CSV '{}': {e}", out_path.display()))?;
+        written.push((fname, row_cnt));
+    }
+    Ok(written)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,11 +285,18 @@ fn encode_csv_bytes(text: &str, enc: CsvEncoding) -> Vec<u8> {
     }
 }
 
-/// Wersja operująca w pamięci na treści CSV (ułatwia testy jednostkowe).
-pub fn update_csv_with_nesting_str(
-    csv_text: &str,
-    sheets: &[NestedSheet],
-) -> Result<(String, CsvNestUpdateStats), String> {
+struct ParsedCsvJob {
+    has_bom: bool,
+    use_crlf: bool,
+    delimiter: u8,
+    header: Vec<String>,
+    /// Dla każdego wiersza danych: `(wiersz_bazowy, dopasowane_indeksy_w_all_placed)`
+    matched_rows: Vec<(Vec<String>, Vec<usize>)>,
+    all_placed: Vec<PlacedInstanceCsv>,
+    stats: CsvNestUpdateStats,
+}
+
+fn match_csv_rows_to_sheets(csv_text: &str, sheets: &[NestedSheet]) -> Result<ParsedCsvJob, String> {
     let has_bom = csv_text.starts_with('\u{feff}');
     let body = csv_text.strip_prefix('\u{feff}').unwrap_or(csv_text);
     let use_crlf = body.contains("\r\n");
@@ -281,54 +320,46 @@ pub fn update_csv_with_nesting_str(
         return Err("Plik CSV jest pusty".to_string());
     }
 
-    // 1. Znajdź kolumnę z nazwą pliku (np. `Nazwa_Pliku` w kol. 28)
+    // 1. Wykryj kolumny: nazwa pliku, wymiary (LPX, LPY) oraz ilość (Kolumna5)
     let name_col = detect_csv_name_column(&rows[0]);
+    let (lpx_col, lpy_col, qty_col) = detect_csv_dim_and_qty_columns(&rows[0]);
 
-    // 2. Zbuduj zgrupowaną listę ułożonych formatek (współrzędne od górnego lewego rogu płyty!)
-    let mut part_names_pool: Vec<String> = Vec::new();
-    let mut grouped_by_id: HashMap<u64, (String, Vec<PlacedCsvEntry>)> = HashMap::new();
+    // 2. Zbuduj płaską listę WSZYSTKICH ułożonych sztuk w docelowym układzie Biesse .MNO
+    let part_names_pool: Vec<String> = sheets
+        .iter()
+        .flat_map(|s| s.placed.iter().map(|i| i.name.clone()))
+        .collect();
+    let nest_pattern = detect_batch_code_pattern(&part_names_pool);
+
+    let mut all_placed: Vec<PlacedInstanceCsv> = Vec::with_capacity(part_names_pool.len());
     for (s_idx, sheet) in sheets.iter().enumerate() {
         for inst in &sheet.placed {
-            let (min_x, _min_y, _max_x, max_y) = poly_bbox(&inst.transformed_contour);
-            let x_tl = min_x.max(0.0);
-            let y_tl = (sheet.sheet_width - max_y).max(0.0);
-            let rot_deg = inst.rotation_deg.rem_euclid(360.0);
-
-            let entry = grouped_by_id.entry(inst.part_id).or_insert_with(|| {
-                part_names_pool.push(inst.name.clone());
-                (inst.name.clone(), Vec::new())
-            });
-            entry.1.push(PlacedCsvEntry {
+            let stem = strip_known_ext(inst.name.trim());
+            let code_raw = nest_pattern.extract(stem);
+            let deg_ccw = inst.rotation_deg.rem_euclid(360.0);
+            let rem90 = deg_ccw % 90.0;
+            let is_axis_aligned = rem90 < 0.5 || (90.0 - rem90) < 0.5;
+            all_placed.push(PlacedInstanceCsv {
                 sheet_no: s_idx + 1,
-                x_tl,
-                y_tl,
-                rot_deg,
+                x_mno: inst.tx,
+                y_mno: inst.ty,
+                deg_ccw,
+                dim_min: inst.bbox_w.min(inst.bbox_h),
+                dim_max: inst.bbox_w.max(inst.bbox_h),
+                is_axis_aligned,
+                stem_lower: stem.to_ascii_lowercase(),
+                code_norm: normalize_equivalent_code(&code_raw),
             });
         }
     }
+    all_placed.sort_by(|a, b| {
+        a.sheet_no
+            .cmp(&b.sheet_no)
+            .then_with(|| a.x_mno.total_cmp(&b.x_mno))
+            .then_with(|| a.y_mno.total_cmp(&b.y_mno))
+    });
+    let mut used = vec![false; all_placed.len()];
 
-    let nest_pattern = detect_batch_code_pattern(&part_names_pool);
-    let mut placed_groups: Vec<PlacedPartGroup> = grouped_by_id
-        .into_values()
-        .map(|(name, mut placements)| {
-            placements.sort_by(|a, b| {
-                a.sheet_no
-                    .cmp(&b.sheet_no)
-                    .then_with(|| a.x_tl.total_cmp(&b.x_tl))
-                    .then_with(|| a.y_tl.total_cmp(&b.y_tl))
-            });
-            let stem = strip_known_ext(name.trim());
-            let code_raw = nest_pattern.extract(stem);
-            PlacedPartGroup {
-                stem_lower: stem.to_ascii_lowercase(),
-                code_norm: normalize_equivalent_code(&code_raw),
-                placements,
-            }
-        })
-        .collect();
-    placed_groups.sort_by(|a, b| a.stem_lower.cmp(&b.stem_lower));
-
-    // Wykryj też wzorzec kodów w kolumnie nazw CSV
     let csv_names: Vec<String> = rows
         .iter()
         .skip(1)
@@ -337,19 +368,20 @@ pub fn update_csv_with_nesting_str(
         .collect();
     let csv_pattern = detect_batch_code_pattern(&csv_names);
 
-    // 3. Nagłówek: dopisz nazwy kolumn od 35. kolumny (indeksy 34..=37)
     let min_cols = CSV_NEST_START_COL_IDX + 4;
-    if rows[0].len() < min_cols {
-        rows[0].resize(min_cols, String::new());
+    let mut header = rows[0].clone();
+    if header.len() < min_cols {
+        header.resize(min_cols, String::new());
     }
-    rows[0][CSV_NEST_START_COL_IDX] = "Nest_Plyta".to_string();
-    rows[0][CSV_NEST_START_COL_IDX + 1] = "Nest_X".to_string();
-    rows[0][CSV_NEST_START_COL_IDX + 2] = "Nest_Y".to_string();
-    rows[0][CSV_NEST_START_COL_IDX + 3] = "Nest_Obrot".to_string();
+    header[CSV_NEST_START_COL_IDX] = "Nest_Plyta".to_string();
+    header[CSV_NEST_START_COL_IDX + 1] = "Nest_X".to_string();
+    header[CSV_NEST_START_COL_IDX + 2] = "Nest_Y".to_string();
+    header[CSV_NEST_START_COL_IDX + 3] = "Nest_Obrot".to_string();
 
-    // 4. Wiersze danych: parowanie po nazwach i wpisanie kolumn 35..38
+    let mut matched_rows: Vec<(Vec<String>, Vec<usize>)> = Vec::with_capacity(rows.len());
     let mut stats = CsvNestUpdateStats::default();
-    for row in rows.iter_mut().skip(1) {
+
+    for mut row in rows.into_iter().skip(1) {
         if row.iter().all(|c| c.trim().is_empty()) {
             continue;
         }
@@ -367,48 +399,50 @@ pub fn update_csv_with_nesting_str(
             normalize_equivalent_code(&csv_pattern.extract(csv_stem))
         };
 
-        let matched_group = find_matching_placed_group(&placed_groups, &csv_lower, &csv_code_norm);
-        if let Some(grp) = matched_group {
-            stats.matched_rows += 1;
-            let sheets_str = grp
-                .placements
-                .iter()
-                .map(|p| p.sheet_no.to_string())
-                .collect::<Vec<_>>()
-                .join(" | ");
-            let xs_str = grp
-                .placements
-                .iter()
-                .map(|p| format_csv_coord(p.x_tl))
-                .collect::<Vec<_>>()
-                .join(" | ");
-            let ys_str = grp
-                .placements
-                .iter()
-                .map(|p| format_csv_coord(p.y_tl))
-                .collect::<Vec<_>>()
-                .join(" | ");
-            let rots_str = grp
-                .placements
-                .iter()
-                .map(|p| format_csv_angle(p.rot_deg))
-                .collect::<Vec<_>>()
-                .join(" | ");
+        let csv_lpx = parse_pos_f64(row.get(lpx_col).map(String::as_str));
+        let csv_lpy = parse_pos_f64(row.get(lpy_col).map(String::as_str));
+        let csv_dims = match (csv_lpx, csv_lpy) {
+            (Some(a), Some(b)) if a > 1.0 && b > 1.0 => Some((a.min(b), a.max(b))),
+            _ => None,
+        };
+        let max_qty = parse_pos_usize(row.get(qty_col).map(String::as_str));
 
-            row[CSV_NEST_START_COL_IDX] = sheets_str;
-            row[CSV_NEST_START_COL_IDX + 1] = xs_str;
-            row[CSV_NEST_START_COL_IDX + 2] = ys_str;
-            row[CSV_NEST_START_COL_IDX + 3] = rots_str;
+        let indices = collect_matching_placed_indices(
+            &all_placed,
+            &used,
+            &csv_lower,
+            &csv_code_norm,
+            csv_dims,
+            max_qty,
+        );
+        if !indices.is_empty() {
+            stats.matched_rows += 1;
+            for &idx in &indices {
+                used[idx] = true;
+            }
         } else {
             stats.unmatched_rows += 1;
-            row[CSV_NEST_START_COL_IDX].clear();
-            row[CSV_NEST_START_COL_IDX + 1].clear();
-            row[CSV_NEST_START_COL_IDX + 2].clear();
-            row[CSV_NEST_START_COL_IDX + 3].clear();
         }
+        matched_rows.push((row, indices));
     }
 
-    // 5. Serializacja z zachowaniem separatora `;` / `,`, cudzysłowów i końców linii
+    Ok(ParsedCsvJob {
+        has_bom,
+        use_crlf,
+        delimiter,
+        header,
+        matched_rows,
+        all_placed,
+        stats,
+    })
+}
+
+fn serialize_csv_rows(
+    rows: &[Vec<String>],
+    delimiter: u8,
+    use_crlf: bool,
+    has_bom: bool,
+) -> Result<String, String> {
     let mut wtr = csv::WriterBuilder::new()
         .delimiter(delimiter)
         .terminator(if use_crlf {
@@ -418,7 +452,7 @@ pub fn update_csv_with_nesting_str(
         })
         .from_writer(Vec::new());
 
-    for row in &rows {
+    for row in rows {
         wtr.write_record(row)
             .map_err(|e| format!("Błąd zapisu rekordu CSV: {e}"))?;
     }
@@ -430,8 +464,90 @@ pub fn update_csv_with_nesting_str(
     if has_bom {
         out.insert(0, '\u{feff}');
     }
+    Ok(out)
+}
 
-    Ok((out, stats))
+fn fill_nest_columns(row: &mut [String], all_placed: &[PlacedInstanceCsv], indices: &[usize]) {
+    if indices.is_empty() {
+        row[CSV_NEST_START_COL_IDX].clear();
+        row[CSV_NEST_START_COL_IDX + 1].clear();
+        row[CSV_NEST_START_COL_IDX + 2].clear();
+        row[CSV_NEST_START_COL_IDX + 3].clear();
+    } else {
+        row[CSV_NEST_START_COL_IDX] = indices
+            .iter()
+            .map(|&i| all_placed[i].sheet_no.to_string())
+            .collect::<Vec<_>>()
+            .join("|");
+        row[CSV_NEST_START_COL_IDX + 1] = indices
+            .iter()
+            .map(|&i| format_csv_coord(all_placed[i].x_mno))
+            .collect::<Vec<_>>()
+            .join("|");
+        row[CSV_NEST_START_COL_IDX + 2] = indices
+            .iter()
+            .map(|&i| format_csv_coord(all_placed[i].y_mno))
+            .collect::<Vec<_>>()
+            .join("|");
+        row[CSV_NEST_START_COL_IDX + 3] = indices
+            .iter()
+            .map(|&i| format_csv_angle(all_placed[i].deg_ccw))
+            .collect::<Vec<_>>()
+            .join("|");
+    }
+}
+
+/// Wersja operująca w pamięci na treści CSV (aktualizacja 1 wspólnego pliku CSV).
+pub fn update_csv_with_nesting_str(
+    csv_text: &str,
+    sheets: &[NestedSheet],
+) -> Result<(String, CsvNestUpdateStats), String> {
+    let job = match_csv_rows_to_sheets(csv_text, sheets)?;
+    let mut out_rows = Vec::with_capacity(job.matched_rows.len() + 1);
+    out_rows.push(job.header);
+    for (mut row, indices) in job.matched_rows {
+        fill_nest_columns(&mut row, &job.all_placed, &indices);
+        out_rows.push(row);
+    }
+    let out = serialize_csv_rows(&out_rows, job.delimiter, job.use_crlf, job.has_bom)?;
+    Ok((out, job.stats))
+}
+
+/// Wersja operująca w pamięci: tnie CSV na osobne treści per płyta (1 plik = 1 płyta).
+/// Zwraca wektor `(treść_csv, liczba_wierszy_formatek)` odpowiadający 1:1 tablicy `sheets`.
+pub fn split_csv_per_sheet_str(
+    csv_text: &str,
+    sheets: &[NestedSheet],
+) -> Result<Vec<(String, usize)>, String> {
+    let job = match_csv_rows_to_sheets(csv_text, sheets)?;
+    let mut result = Vec::with_capacity(sheets.len());
+
+    for s_idx in 0..sheets.len() {
+        let sheet_no = s_idx + 1;
+        let mut sheet_rows: Vec<Vec<String>> = Vec::new();
+        sheet_rows.push(job.header.clone());
+
+        for (base_row, indices) in &job.matched_rows {
+            let on_this_sheet: Vec<usize> = indices
+                .iter()
+                .copied()
+                .filter(|&i| job.all_placed[i].sheet_no == sheet_no)
+                .collect();
+            if on_this_sheet.is_empty() {
+                continue;
+            }
+            let mut r = base_row.clone();
+            fill_nest_columns(&mut r, &job.all_placed, &on_this_sheet);
+            sheet_rows.push(r);
+        }
+
+        let row_cnt = sheet_rows.len().saturating_sub(1);
+        let csv_str =
+            serialize_csv_rows(&sheet_rows, job.delimiter, job.use_crlf, job.has_bom)?;
+        result.push((csv_str, row_cnt));
+    }
+
+    Ok(result)
 }
 
 fn detect_csv_name_column(header: &[String]) -> usize {
@@ -454,28 +570,110 @@ fn detect_csv_name_column(header: &[String]) -> usize {
     0
 }
 
-fn find_matching_placed_group<'a>(
-    groups: &'a [PlacedPartGroup],
-    csv_lower: &str,
-    csv_code_norm: &str,
-) -> Option<&'a PlacedPartGroup> {
-    if csv_lower.is_empty() {
+fn detect_csv_dim_and_qty_columns(header: &[String]) -> (usize, usize, usize) {
+    let find = |names: &[&str], fallback: usize| -> usize {
+        for &n in names {
+            if let Some((idx, _)) = header
+                .iter()
+                .enumerate()
+                .find(|(_, h)| h.trim().eq_ignore_ascii_case(n))
+            {
+                return idx;
+            }
+        }
+        fallback
+    };
+    let lpx = find(&["lpx", "dlugosc", "długość", "kolumna2"], 1);
+    let lpy = find(&["lpy", "szerokosc", "szerokość", "kolumna3"], 2);
+    let qty = find(&["ilosc", "ilość", "qty", "szt", "kolumna5"], 4);
+    (lpx, lpy, qty)
+}
+
+fn parse_pos_f64(cell: Option<&str>) -> Option<f64> {
+    let s = cell?.trim().replace(',', ".");
+    if s.is_empty() {
         return None;
     }
-    // 1. Dokładne dopasowanie nazwy (bez rozszerzenia)
-    if let Some(g) = groups.iter().find(|g| g.stem_lower == csv_lower) {
-        return Some(g);
+    s.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn parse_pos_usize(cell: Option<&str>) -> Option<usize> {
+    let v = parse_pos_f64(cell)?;
+    let n = v.round() as usize;
+    if n >= 1 { Some(n) } else { None }
+}
+
+fn dims_match(p: &PlacedInstanceCsv, csv_dims: Option<(f64, f64)>) -> bool {
+    let Some((c_min, c_max)) = csv_dims else {
+        return true;
+    };
+    if !p.is_axis_aligned || p.dim_min <= 1.0 || p.dim_max <= 1.0 {
+        // Dla kątów skośnych (np. 30°) bbox po obrocie jest większy niż LPX×LPY — nie odrzucamy fałszywie
+        return true;
     }
-    // 2. Dopasowanie po znormalizowanym kodzie (np. `S1_02` ⇔ `SZ-01-02`)
+    const TOL_MM: f64 = 1.5;
+    (p.dim_min - c_min).abs() <= TOL_MM && (p.dim_max - c_max).abs() <= TOL_MM
+}
+
+fn collect_matching_placed_indices(
+    all_placed: &[PlacedInstanceCsv],
+    used: &[bool],
+    csv_lower: &str,
+    csv_code_norm: &str,
+    csv_dims: Option<(f64, f64)>,
+    max_qty: Option<usize>,
+) -> Vec<usize> {
+    if csv_lower.is_empty() {
+        return Vec::new();
+    }
+
+    let cap = |mut v: Vec<usize>| -> Vec<usize> {
+        if let Some(limit) = max_qty {
+            v.truncate(limit);
+        }
+        v
+    };
+
+    // 1. Dokładna nazwa + weryfikacja wymiarów LPX × LPY (±1.5 mm)
+    let exact: Vec<usize> = all_placed
+        .iter()
+        .enumerate()
+        .filter(|&(i, p)| !used[i] && p.stem_lower == csv_lower && dims_match(p, csv_dims))
+        .map(|(i, _)| i)
+        .collect();
+    if !exact.is_empty() {
+        return cap(exact);
+    }
+
+    // 2. Znormalizowany kod (np. `S1_17` ⇔ `SZ-01-17`) + weryfikacja wymiarów LPX × LPY
     if !csv_code_norm.is_empty() {
-        if let Some(g) = groups.iter().find(|g| g.code_norm == csv_code_norm) {
-            return Some(g);
+        let by_code: Vec<usize> = all_placed
+            .iter()
+            .enumerate()
+            .filter(|&(i, p)| !used[i] && p.code_norm == csv_code_norm && dims_match(p, csv_dims))
+            .map(|(i, _)| i)
+            .collect();
+        if !by_code.is_empty() {
+            return cap(by_code);
         }
     }
-    // 3. Dopasowanie podciągiem (np. nazwa DXF ma dopisane wymiary `_1900x482`)
-    groups
+
+    // 3. Podciąg nazwy + weryfikacja wymiarów LPX × LPY
+    let by_sub: Vec<usize> = all_placed
         .iter()
-        .find(|g| g.stem_lower.contains(csv_lower) || csv_lower.contains(g.stem_lower.as_str()))
+        .enumerate()
+        .filter(|&(i, p)| {
+            !used[i]
+                && (p.stem_lower.contains(csv_lower) || csv_lower.contains(p.stem_lower.as_str()))
+                && dims_match(p, csv_dims)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if !by_sub.is_empty() {
+        return cap(by_sub);
+    }
+
+    Vec::new()
 }
 
 fn strip_known_ext(s: &str) -> &str {
@@ -517,53 +715,89 @@ mod tests {
     use crate::nesting::NestedPartInstance;
 
     #[test]
-    fn updates_csv_columns_35_to_38_with_top_left_coords_and_equivalent_codes() {
+    fn updates_csv_columns_35_to_38_with_biesse_mno_pose_and_multi_piece_rows() {
         let sample_csv = "\
 Kolumna1;Kolumna2;Kolumna3;Kolumna4;Kolumna5;Kolumna6;Kolumna7;Kolumna8;Kolumna9;Kolumna10;Kolumna11;Kolumna12;Kolumna13;Kolumna14;Kolumna15;Kolumna16;Kolumna17;Kolumna18;Kolumna19;Kolumna20;Kolumna21;Kolumna22;Zakladka;Faktyczny_Material;Nr_Szafki;Wiercenia;Obrot_Nesting;Nazwa_Pliku\r\n\
 FORMATKA_WIOR;1900;482;18;1;Bok lewy;;;;;;;\"PCV; obie\";6950;;;WIOROWA;LUMENA;;;;0;2K1D;BIALA 18;S1;NIE;0;S1_02_Bok_lewy\r\n\
+FORMATKA_WIOR;382;477;18;2;Półka regulowana;;;;;;;;6950;;;WIOROWA;LUMENA;;;;0;1D0K;BIALA 18;S1;NIE;0;S1_17_Polka_regulowana\r\n\
 FORMATKA_WIOR;784;482;18;1;Wieniec dolny;;;;;;;;6950;;;WIOROWA;LUMENA;;;;0;1D0K;BIALA 18;S1;NIE;0;S1_05_Wieniec_dolny\r\n";
 
-        // Płyta 2800 × 2070: formatka SZ-01-02_Bok_lewy_1900x482 leży w górnym lewym rogu (min_x=10, max_y=2060)
-        // -> od górnego lewego rogu: X=10, Y=2070-2060=10, Obrot=0, Plyta=1
-        let sheet = NestedSheet {
+        let make_inst = |part_id, copy_index, name: &str, rot, tx, ty, bw, bh| NestedPartInstance {
+            part_id,
+            copy_index,
+            name: name.to_string(),
+            reflected: false,
+            rotation_deg: rot,
+            tx,
+            ty,
+            transformed_contour: vec![[tx, ty], [tx + bw, ty], [tx + bw, ty + bh]],
+            label_center: [tx + bw * 0.5, ty + bh * 0.5],
+            bbox_w: bw,
+            bbox_h: bh,
+            area_mm2: bw * bh,
+            paired_slant: false,
+            inside_frame: false,
+            frozen: false,
+        };
+
+        // Płyta 1 (2800 × 2070) i Płyta 2 (2800 × 2070) — układ Biesse .MNO
+        // Symulujemy 2 osobne pliki STEP (part_id 102 i 103) dla 1 wiersza CSV `S1_17` (382×477, ilość=2)
+        // rozłożone na dwóch różnych płytach, plus 1 sztukę z błędnym rozmiarem (999×999) do odrzucenia!
+        let sheet1 = NestedSheet {
             sheet_index: 0,
             material_group: "BIALA 18".to_string(),
             sheet_length: 2800.0,
             sheet_width: 2070.0,
             trim_mm: 10.0,
-            placed: vec![NestedPartInstance {
-                part_id: 101,
-                copy_index: 1,
-                name: "SZ-01-02_Bok_lewy_1900x482".to_string(),
-                reflected: false,
-                rotation_deg: 90.0,
-                tx: 10.0,
-                ty: 1578.0,
-                transformed_contour: vec![
-                    [10.0, 1578.0],
-                    [1910.0, 1578.0],
-                    [1910.0, 2060.0],
-                    [10.0, 2060.0],
-                ],
-                label_center: [960.0, 1819.0],
-                bbox_w: 1900.0,
-                bbox_h: 482.0,
-                area_mm2: 1900.0 * 482.0,
-                paired_slant: false,
-                inside_frame: false,
-                frozen: false,
-            }],
-            used_area_mm2: 1900.0 * 482.0,
+            placed: vec![
+                make_inst(101, 1, "SZ-01-02_Bok_lewy_1900x482", 90.0, 492.0, 10.0, 482.0, 1900.0),
+                make_inst(102, 1, "SZ-01-17_Polka_regulowana_1", 0.0, 510.0, 10.0, 382.0, 477.0),
+                // Fałszywy rozmiar dla tego samego symbolu — weryfikacja LPX×LPY musi go odrzucić!
+                make_inst(199, 1, "SZ-01-17_Polka_zly_rozmiar", 0.0, 1200.0, 10.0, 999.0, 999.0),
+            ],
+            used_area_mm2: 30_000.0,
             utilization_pct: 15.8,
             waste_m2: 4.88,
             mirrored_instances: 0,
             paired_instances: 0,
             frame_nested_instances: 0,
+            stock_sheet_id: None,
+            stock_sheet_name: None,
+            sheet_contour: None,
+            remnants: vec![],
+        };
+        let sheet2 = NestedSheet {
+            sheet_index: 1,
+            material_group: "BIALA 18".to_string(),
+            sheet_length: 2800.0,
+            sheet_width: 2070.0,
+            trim_mm: 10.0,
+            placed: vec![make_inst(
+                103,
+                1,
+                "SZ-01-17_Polka_regulowana_2",
+                270.0,
+                510.0,
+                900.0,
+                477.0,
+                382.0,
+            )],
+            used_area_mm2: 18_000.0,
+            utilization_pct: 8.0,
+            waste_m2: 5.3,
+            mirrored_instances: 0,
+            paired_instances: 0,
+            frame_nested_instances: 0,
+            stock_sheet_id: None,
+            stock_sheet_name: None,
+            sheet_contour: None,
+            remnants: vec![],
         };
 
-        let (out, stats) = update_csv_with_nesting_str(sample_csv, &[sheet]).unwrap();
-        assert_eq!(stats.total_rows, 2);
-        assert_eq!(stats.matched_rows, 1);
+        let sheets = [sheet1, sheet2];
+        let (out, stats) = update_csv_with_nesting_str(sample_csv, &sheets).unwrap();
+        assert_eq!(stats.total_rows, 3);
+        assert_eq!(stats.matched_rows, 2);
         assert_eq!(stats.unmatched_rows, 1);
 
         let mut rdr = csv::ReaderBuilder::new()
@@ -572,19 +806,70 @@ FORMATKA_WIOR;784;482;18;1;Wieniec dolny;;;;;;;;6950;;;WIOROWA;LUMENA;;;;0;1D0K;
             .has_headers(false)
             .from_reader(out.as_bytes());
         let recs: Vec<_> = rdr.records().map(|r| r.unwrap()).collect();
+        assert_eq!(recs.len(), 4);
         assert_eq!(recs[0].get(34), Some("Nest_Plyta"));
         assert_eq!(recs[0].get(35), Some("Nest_X"));
         assert_eq!(recs[0].get(36), Some("Nest_Y"));
         assert_eq!(recs[0].get(37), Some("Nest_Obrot"));
 
-        // Wiersz 1 sparowany przez równoważny kod S1_02 ⇔ SZ-01-02
+        // S1_02 (1 sztuka -> czyste liczby)
         assert_eq!(recs[1].get(12), Some("PCV; obie"));
         assert_eq!(recs[1].get(34), Some("1"));
-        assert_eq!(recs[1].get(35), Some("10"));
+        assert_eq!(recs[1].get(35), Some("492"));
         assert_eq!(recs[1].get(36), Some("10"));
         assert_eq!(recs[1].get(37), Some("90"));
 
-        // Wiersz 2 niesparowany -> puste kolumny 35..38
-        assert_eq!(recs[2].get(34), Some(""));
+        // S1_17 (2 poprawne sztuki z Płyty 1 i Płyty 2; 3. sztuka 999×999 została odrzucona!)
+        assert_eq!(recs[2].get(34), Some("1|2"));
+        assert_eq!(recs[2].get(35), Some("510|510"));
+        assert_eq!(recs[2].get(36), Some("10|900"));
+        assert_eq!(recs[2].get(37), Some("0|270"));
+
+        // S1_05 niesparowany -> puste kolumny 35..38
+        assert_eq!(recs[3].get(34), Some(""));
+
+        // Test cięcia CSV na osobne pliki per płyta (2 płyty -> 2 pliki CSV, bez nieużytego S1_05!)
+        let split = split_csv_per_sheet_str(sample_csv, &sheets).unwrap();
+        assert_eq!(split.len(), 2);
+        // Płyta 1: ma S1_02 oraz 1. sztukę S1_17 (razem 2 wiersze danych, bez S1_05)
+        assert_eq!(split[0].1, 2);
+        let r1: Vec<_> = csv::ReaderBuilder::new()
+            .delimiter(b';')
+            .flexible(true)
+            .has_headers(false)
+            .from_reader(split[0].0.as_bytes())
+            .records()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(r1.len(), 3); // nagłówek + 2 wiersze
+        assert_eq!(r1[2].get(27), Some("S1_17_Polka_regulowana"));
+        assert_eq!(r1[2].get(34), Some("1"));
+        assert_eq!(r1[2].get(35), Some("510"));
+        assert_eq!(r1[2].get(36), Some("10"));
+        assert_eq!(r1[2].get(37), Some("0"));
+
+        // Płyta 2: ma WYŁĄCZNIE 2. sztukę S1_17 (1 wiersz danych!)
+        assert_eq!(split[1].1, 1);
+        let r2: Vec<_> = csv::ReaderBuilder::new()
+            .delimiter(b';')
+            .flexible(true)
+            .has_headers(false)
+            .from_reader(split[1].0.as_bytes())
+            .records()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(r2.len(), 2); // nagłówek + 1 wiersz
+        assert_eq!(r2[1].get(27), Some("S1_17_Polka_regulowana"));
+        assert_eq!(r2[1].get(34), Some("2"));
+        assert_eq!(r2[1].get(35), Some("510"));
+        assert_eq!(r2[1].get(36), Some("900"));
+        assert_eq!(r2[1].get(37), Some("270"));
+
+        // UTF-16 LE BOM round-trip (polskie znaki + średniki)
+        let encoded_u16 = encode_csv_bytes(&out, CsvEncoding::Utf16LeBom);
+        assert_eq!(&encoded_u16[..2], &[0xFF, 0xFE]);
+        let (decoded_u16, enc) = decode_csv_bytes(&encoded_u16);
+        assert_eq!(enc, CsvEncoding::Utf16LeBom);
+        assert_eq!(decoded_u16, out);
     }
 }

@@ -103,6 +103,9 @@ pub struct AppConfig {
     pub nest_export_prefix: String,
     pub nest_export_html_report: bool,
     pub nest_open_html_report: bool,
+    pub nest_split_csv_per_sheet: bool,
+    pub nest_detect_remnants: bool,
+    pub nest_min_remnant_dim_mm: f64,
 }
 
 impl Default for AppConfig {
@@ -197,6 +200,9 @@ impl Default for AppConfig {
             nest_export_prefix: "ARKUSZ".to_string(),
             nest_export_html_report: true,
             nest_open_html_report: true,
+            nest_split_csv_per_sheet: true,
+            nest_detect_remnants: true,
+            nest_min_remnant_dim_mm: 350.0,
         }
     }
 }
@@ -383,7 +389,10 @@ impl AppConfig {
              nest_rng_seed = {}\r\n\
              nest_export_prefix = {}\r\n\
              nest_export_html_report = {}\r\n\
-             nest_open_html_report = {}\r\n",
+             nest_open_html_report = {}\r\n\
+             nest_split_csv_per_sheet = {}\r\n\
+             nest_detect_remnants = {}\r\n\
+             nest_min_remnant_dim_mm = {}\r\n",
             self.default_open_dir,
             self.default_save_dir,
             self.default_csv_dir,
@@ -466,6 +475,9 @@ impl AppConfig {
             self.nest_export_prefix,
             self.nest_export_html_report,
             self.nest_open_html_report,
+            self.nest_split_csv_per_sheet,
+            self.nest_detect_remnants,
+            self.nest_min_remnant_dim_mm,
         )
     }
 
@@ -897,6 +909,21 @@ impl AppConfig {
                 "nest_open_html_report" => {
                     if let Ok(b) = val.parse() {
                         cfg.nest_open_html_report = b;
+                    }
+                }
+                "nest_split_csv_per_sheet" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.nest_split_csv_per_sheet = b;
+                    }
+                }
+                "nest_detect_remnants" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.nest_detect_remnants = b;
+                    }
+                }
+                "nest_min_remnant_dim_mm" => {
+                    if let Ok(n) = val.parse() {
+                        cfg.nest_min_remnant_dim_mm = n;
                     }
                 }
                 _ => {}
