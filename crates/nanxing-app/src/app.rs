@@ -1,7 +1,13 @@
+#![allow(dead_code)]
+
 use crate::mill_dialog::{MillEditorAction, MillEditorState};
-use crate::nesting_ui::{NestingUiState, draw_toolbar_nesting_toggle};
+use crate::nesting_ui::{NestUndoPayload, NestingUiState, draw_toolbar_nesting_toggle};
 use crate::settings::{SettingsAction, SettingsCategory, SettingsDialogState};
 use crate::theme::*;
+use crate::ui_kit::{
+    self, BtnSpec, Icon, ToastKind, btn, draw_icon, icon_btn, icon_widget,
+    show_context_menu, show_modal_dlg,
+};
 use crate::viewport::{
     Selection, ViewMode, ViewportAction, ViewportState, draw_cad_viewport, draw_dxf_viewport,
 };
@@ -39,8 +45,24 @@ pub enum BottomTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportModalKind {
+    Both,
+    ScxOnly,
+    DxfOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveModal {
     About,
+    Shortcuts,
+    Export(ExportModalKind),
+}
+
+#[derive(Clone)]
+struct UndoSnapshot {
+    label: String,
+    panels: Vec<LoadedStepPanel>,
+    nest: NestUndoPayload,
 }
 
 pub struct NanxingStudioApp {
@@ -62,6 +84,13 @@ pub struct NanxingStudioApp {
     pub status_msg: String,
     pub status_highlight: bool,
     active_modal: Option<ActiveModal>,
+    pub left_panel_open: bool,
+    pub right_panel_open: bool,
+    left_panel_ppm: Option<(usize, egui::Pos2)>,
+    focus_search_next: bool,
+    undo_stack: Vec<UndoSnapshot>,
+    redo_stack: Vec<UndoSnapshot>,
+    mill_pre_edit_snap: Option<UndoSnapshot>,
 }
 
 impl NanxingStudioApp {
@@ -95,12 +124,88 @@ impl NanxingStudioApp {
             status_msg: "Gotowy — otwórz plik lub folder STEP, aby wygenerować SCX i DXF".to_string(),
             status_highlight: false,
             active_modal: None,
+            left_panel_open: true,
+            right_panel_open: true,
+            left_panel_ppm: None,
+            focus_search_next: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            mill_pre_edit_snap: None,
         }
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
         self.status_msg = msg.into();
         self.status_highlight = true;
+    }
+
+    fn make_undo_snapshot(&self, label: impl Into<String>) -> UndoSnapshot {
+        UndoSnapshot {
+            label: label.into(),
+            panels: self.panels.clone(),
+            nest: self.nesting.snapshot_for_undo(),
+        }
+    }
+
+    fn push_undo(&mut self, label: impl Into<String>) {
+        let snap = self.make_undo_snapshot(label);
+        self.undo_stack.push(snap);
+        if self.undo_stack.len() > 30 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn drain_nesting_undo(&mut self) {
+        if self.nesting.pending_undo_records.is_empty() {
+            return;
+        }
+        let recs: Vec<_> = self.nesting.pending_undo_records.drain(..).collect();
+        for (lbl, nest_payload) in recs {
+            self.undo_stack.push(UndoSnapshot {
+                label: lbl,
+                panels: self.panels.clone(),
+                nest: nest_payload,
+            });
+            if self.undo_stack.len() > 30 {
+                self.undo_stack.remove(0);
+            }
+        }
+        self.redo_stack.clear();
+    }
+
+    fn perform_undo(&mut self, ctx: &egui::Context) {
+        let Some(prev) = self.undo_stack.pop() else {
+            self.set_status("Brak operacji do cofnięcia");
+            return;
+        };
+        let cur = self.make_undo_snapshot(prev.label.clone());
+        self.redo_stack.push(cur);
+        self.panels = prev.panels;
+        self.nesting.apply_undo_payload(prev.nest);
+        if self.selected_idx >= self.panels.len() && !self.panels.is_empty() {
+            self.selected_idx = self.panels.len() - 1;
+        }
+        let msg = format!("Cofnięto: {}", prev.label);
+        ui_kit::push_toast(ctx, ToastKind::Info, msg.clone());
+        self.set_status(msg);
+    }
+
+    fn perform_redo(&mut self, ctx: &egui::Context) {
+        let Some(next) = self.redo_stack.pop() else {
+            self.set_status("Brak operacji do ponowienia");
+            return;
+        };
+        let cur = self.make_undo_snapshot(next.label.clone());
+        self.undo_stack.push(cur);
+        self.panels = next.panels;
+        self.nesting.apply_undo_payload(next.nest);
+        if self.selected_idx >= self.panels.len() && !self.panels.is_empty() {
+            self.selected_idx = self.panels.len() - 1;
+        }
+        let msg = format!("Ponowiono: {}", next.label);
+        ui_kit::push_toast(ctx, ToastKind::Info, msg.clone());
+        self.set_status(msg);
     }
 
     fn save_config(&mut self) {
@@ -442,9 +547,115 @@ impl NanxingStudioApp {
             }
         }
         self.set_status(format!(
-            "Zapisano {saved} plików DXF → {} (pominięte ręcznie: {skipped})",
+            "Zapisano {saved} plików DXF -> {} (pominięte ręcznie: {skipped})",
             last_dir.display()
         ));
+    }
+
+    fn open_export_modal(&mut self, kind: ExportModalKind) {
+        if self.panels.is_empty() {
+            self.set_status("Najpierw wczytaj pliki STEP");
+            return;
+        }
+        self.active_modal = Some(ActiveModal::Export(kind));
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+
+        let mut step_paths: Vec<PathBuf> = Vec::new();
+        let mut dxf_paths: Vec<PathBuf> = Vec::new();
+        let mut csv_paths: Vec<PathBuf> = Vec::new();
+        let mut first_dir: Option<PathBuf> = None;
+
+        for df in dropped {
+            let Some(path) = df.path else {
+                continue;
+            };
+            if path.is_dir() {
+                if first_dir.is_none() {
+                    first_dir = Some(path.clone());
+                }
+                if let Ok(entries) = fs::read_dir(&path) {
+                    let mut folder_steps = Vec::new();
+                    let mut folder_dxfs = Vec::new();
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if is_step_file(&p) {
+                            folder_steps.push(p);
+                        } else if p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("dxf"))
+                        {
+                            folder_dxfs.push(p);
+                        }
+                    }
+                    folder_steps.sort();
+                    folder_dxfs.sort();
+                    step_paths.extend(folder_steps);
+                    dxf_paths.extend(folder_dxfs);
+                }
+            } else if is_step_file(&path) {
+                step_paths.push(path);
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dxf"))
+            {
+                dxf_paths.push(path);
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
+            {
+                csv_paths.push(path);
+            }
+        }
+
+        if !step_paths.is_empty() {
+            let parent = first_dir
+                .clone()
+                .or_else(|| step_paths.first().and_then(|p| p.parent().map(Path::to_path_buf)));
+            self.load_step_paths(&step_paths, parent);
+            ui_kit::push_toast(ctx, ToastKind::Success, self.status_msg.clone());
+        }
+
+        if !dxf_paths.is_empty() && (self.nesting.mode_active || step_paths.is_empty()) {
+            self.nesting.mode_active = true;
+            let msg = self.nesting.import_dropped_dxf_paths(&dxf_paths);
+            self.set_status(msg.clone());
+            ui_kit::push_toast(ctx, ToastKind::Success, msg);
+        }
+
+        if let Some(csv_file) = csv_paths.first() {
+            if !self.panels.is_empty() && !self.nesting.mode_active {
+                let mut programs: Vec<PanelProgram> =
+                    self.panels.iter().map(|p| p.program.clone()).collect();
+                match apply_csv_edges_from_file(csv_file, &mut programs) {
+                    Ok(matched) => {
+                        for (dst, prog) in self.panels.iter_mut().zip(programs.into_iter()) {
+                            dst.program.edges = prog.edges;
+                            dst.edge_manual = [false; 4];
+                        }
+                        let msg = format!(
+                            "Obrzeża zaktualizowane z CSV (dopasowano {matched} z {})",
+                            self.panels.len()
+                        );
+                        self.set_status(msg.clone());
+                        ui_kit::push_toast(ctx, ToastKind::Success, msg);
+                    }
+                    Err(err) => {
+                        let msg = format!("Błąd CSV: {err}");
+                        self.set_status(msg.clone());
+                        ui_kit::push_toast(ctx, ToastKind::Error, msg);
+                    }
+                }
+            }
+        }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -456,13 +667,30 @@ impl NanxingStudioApp {
                 self.active_modal = None;
                 return;
             }
+            if i.key_pressed(Key::F1) {
+                self.active_modal = Some(ActiveModal::Shortcuts);
+                return;
+            }
             if i.modifiers.ctrl {
-                if i.key_pressed(Key::O) {
+                if i.key_pressed(Key::Z) {
+                    if i.modifiers.shift {
+                        self.perform_redo(ctx);
+                    } else {
+                        self.perform_undo(ctx);
+                    }
+                } else if i.key_pressed(Key::Y) {
+                    self.perform_redo(ctx);
+                } else if i.key_pressed(Key::B) {
+                    self.left_panel_open = !self.left_panel_open;
+                } else if i.key_pressed(Key::F) {
+                    self.left_panel_open = true;
+                    self.focus_search_next = true;
+                } else if i.key_pressed(Key::O) {
                     self.open_step_folder_dialog();
                 } else if i.key_pressed(Key::L) {
                     self.open_csv_edges_dialog();
                 } else if i.key_pressed(Key::S) {
-                    self.export_all_both();
+                    self.open_export_modal(ExportModalKind::Both);
                 } else if i.key_pressed(Key::Comma) {
                     self.settings_dlg
                         .open_with(&self.cfg, SettingsCategory::Paths);
@@ -474,7 +702,7 @@ impl NanxingStudioApp {
                 } else if i.key_pressed(Key::F8) {
                     self.nesting.mode_active = !self.nesting.mode_active;
                     if self.nesting.mode_active {
-                        self.set_status("Tryb Nesting 2D (sparrow + jagua-rs) — ustaw płytę na dole i uruchom rozkrój");
+                        self.set_status("Tryb Nesting 2D — ustaw płytę na dole i uruchom rozkrój");
                     } else {
                         self.set_status("Powrót do widoku pojedynczej formatki");
                     }
@@ -519,6 +747,13 @@ impl NanxingStudioApp {
 
 impl eframe::App for NanxingStudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ui_kit::begin_frame(ctx);
+        self.drain_nesting_undo();
+        if ui_kit::take_toast_undo_clicked(ctx) {
+            self.perform_undo(ctx);
+        }
+        self.handle_dropped_files(ctx);
+
         if let Some(nest_msg) = self.nesting.poll_worker() {
             self.set_status(nest_msg);
         }
@@ -542,9 +777,14 @@ impl eframe::App for NanxingStudioApp {
             }
             match mill_act {
                 MillEditorAction::Saved => {
+                    if let Some(snap) = self.mill_pre_edit_snap.take() {
+                        self.undo_stack.push(snap);
+                        self.redo_stack.clear();
+                    }
                     self.set_status("Zastosowano ustawienia ścieżki frezowania");
                 }
                 MillEditorAction::Cancelled => {
+                    self.mill_pre_edit_snap = None;
                     self.set_status("Anulowano edycję ścieżki frezowania");
                 }
                 MillEditorAction::ChangedLive | MillEditorAction::None => {}
@@ -604,20 +844,36 @@ impl NanxingStudioApp {
                             }
                         }
                         ui.separator();
+                        let has_panels = !self.panels.is_empty();
                         if ui
-                            .button("Eksportuj wszystko (SCX + DXF)   Ctrl+S")
+                            .add_enabled(
+                                has_panels,
+                                egui::Button::new("Eksportuj wszystko (SCX + DXF)…   Ctrl+S"),
+                            )
                             .clicked()
                         {
                             ui.close_menu();
-                            self.export_all_both();
+                            self.open_export_modal(ExportModalKind::Both);
                         }
-                        if ui.button("Eksportuj tylko SCX (do SCX\\)").clicked() {
+                        if ui
+                            .add_enabled(
+                                has_panels,
+                                egui::Button::new("Eksportuj tylko SCX…"),
+                            )
+                            .clicked()
+                        {
                             ui.close_menu();
-                            self.export_all_scx();
+                            self.open_export_modal(ExportModalKind::ScxOnly);
                         }
-                        if ui.button("Eksportuj tylko DXF (do DXF\\)").clicked() {
+                        if ui
+                            .add_enabled(
+                                has_panels,
+                                egui::Button::new("Eksportuj tylko DXF…"),
+                            )
+                            .clicked()
+                        {
                             ui.close_menu();
-                            self.export_all_dxf();
+                            self.open_export_modal(ExportModalKind::DxfOnly);
                         }
                         ui.separator();
                         if ui.button("Zamknij   Alt+F4").clicked() {
@@ -626,49 +882,55 @@ impl NanxingStudioApp {
                         }
                     });
 
-                    ui.menu_button("Widok", |ui| {
-                        let m = self.viewport.view_mode;
+                    ui.menu_button("Edycja", |ui| {
+                        let undo_lbl = match self.undo_stack.last() {
+                            Some(s) => format!("Cofnij ({})   Ctrl+Z", s.label),
+                            None => "Cofnij   Ctrl+Z".to_string(),
+                        };
                         if ui
-                            .button(format!(
-                                "{}X-Ray   1",
-                                if m == ViewMode::XRay { "● " } else { "   " }
-                            ))
+                            .add_enabled(!self.undo_stack.is_empty(), egui::Button::new(undo_lbl))
                             .clicked()
                         {
+                            ui.close_menu();
+                            self.perform_undo(ctx);
+                        }
+                        let redo_lbl = match self.redo_stack.last() {
+                            Some(s) => format!("Ponów ({})   Ctrl+Y", s.label),
+                            None => "Ponów   Ctrl+Y".to_string(),
+                        };
+                        if ui
+                            .add_enabled(!self.redo_stack.is_empty(), egui::Button::new(redo_lbl))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.perform_redo(ctx);
+                        }
+                        ui.separator();
+                        if ui.button("Szukaj na liście   Ctrl+F").clicked() {
+                            self.left_panel_open = true;
+                            self.focus_search_next = true;
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.menu_button("Widok", |ui| {
+                        let m = self.viewport.view_mode;
+                        if menu_state_row(ui, !self.nesting.mode_active && m == ViewMode::XRay, true, "X-Ray", "1") {
+                            self.nesting.mode_active = false;
                             self.viewport.view_mode = ViewMode::XRay;
                             ui.close_menu();
                         }
-                        if ui
-                            .button(format!(
-                                "{}Góra    2",
-                                if m == ViewMode::TopF5 { "● " } else { "   " }
-                            ))
-                            .clicked()
-                        {
+                        if menu_state_row(ui, !self.nesting.mode_active && m == ViewMode::TopF5, true, "Góra", "2") {
+                            self.nesting.mode_active = false;
                             self.viewport.view_mode = ViewMode::TopF5;
                             ui.close_menu();
                         }
-                        if ui
-                            .button(format!(
-                                "{}Dół     3",
-                                if m == ViewMode::BottomF6 { "● " } else { "   " }
-                            ))
-                            .clicked()
-                        {
+                        if menu_state_row(ui, !self.nesting.mode_active && m == ViewMode::BottomF6, true, "Dół", "3") {
+                            self.nesting.mode_active = false;
                             self.viewport.view_mode = ViewMode::BottomF6;
                             ui.close_menu();
                         }
-                        if ui
-                            .button(format!(
-                                "{}Podgląd 2D DXF   4",
-                                if !self.nesting.mode_active && m == ViewMode::Dxf2D {
-                                    "● "
-                                } else {
-                                    "   "
-                                }
-                            ))
-                            .clicked()
-                        {
+                        if menu_state_row(ui, !self.nesting.mode_active && m == ViewMode::Dxf2D, true, "Podgląd 2D DXF", "4") {
                             self.nesting.mode_active = false;
                             self.viewport.view_mode = ViewMode::Dxf2D;
                             if self.bottom_tab == BottomTab::Operations {
@@ -676,35 +938,39 @@ impl NanxingStudioApp {
                             }
                             ui.close_menu();
                         }
-                        if ui
-                            .button(format!(
-                                "{}Rozkrój / Nesting 2D   F8",
-                                if self.nesting.mode_active { "● " } else { "   " }
-                            ))
-                            .clicked()
-                        {
+                        if menu_state_row(ui, self.nesting.mode_active, true, "Rozkrój / Nesting 2D", "F8") {
                             self.nesting.mode_active = !self.nesting.mode_active;
                             ui.close_menu();
                         }
                         ui.separator();
                         if ui.button("Dopasuj widok   F").clicked() {
-                            self.viewport.reset_camera();
+                            if self.nesting.mode_active {
+                                self.nesting.reset_camera();
+                            } else {
+                                self.viewport.reset_camera();
+                            }
                             ui.close_menu();
                         }
                         if m != ViewMode::Dxf2D
-                            && ui
-                                .button(format!(
-                                    "{}Siatka CAD   G",
-                                    if self.viewport.show_grid { "✓ " } else { "   " }
-                                ))
-                                .clicked()
+                            && menu_state_row(ui, self.viewport.show_grid, false, "Siatka CAD", "G")
                         {
                             self.viewport.show_grid = !self.viewport.show_grid;
                             ui.close_menu();
                         }
+                        ui.separator();
+                        if menu_state_row(ui, self.left_panel_open, false, "Lewy panel boczny", "Ctrl+B") {
+                            self.left_panel_open = !self.left_panel_open;
+                            ui.close_menu();
+                        }
+                        if !self.nesting.mode_active
+                            && menu_state_row(ui, self.right_panel_open, false, "Prawy inspektor", "")
+                        {
+                            self.right_panel_open = !self.right_panel_open;
+                            ui.close_menu();
+                        }
                     });
 
-                    // Bezpośredni przycisk Ustawienia (zastępuje kaskadowe menu Maszyna)
+                    // Bezpośredni przycisk Ustawienia
                     if ui
                         .button("Ustawienia")
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -716,7 +982,13 @@ impl NanxingStudioApp {
                     }
 
                     ui.menu_button("Narzędzia", |ui| {
-                        if ui.button("Przelicz B-Rep   F5").clicked() {
+                        if ui
+                            .add_enabled(
+                                !self.panels.is_empty(),
+                                egui::Button::new("Przelicz B-Rep   F5"),
+                            )
+                            .clicked()
+                        {
                             ui.close_menu();
                             self.redetect_all();
                             self.set_status("Przeliczono wszystkie wczytane formatki STEP");
@@ -724,6 +996,11 @@ impl NanxingStudioApp {
                     });
 
                     ui.menu_button("Pomoc", |ui| {
+                        if ui.button("Skróty klawiszowe   F1").clicked() {
+                            self.active_modal = Some(ActiveModal::Shortcuts);
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         if ui.button("O programie").clicked() {
                             self.active_modal = Some(ActiveModal::About);
                             ui.close_menu();
@@ -734,6 +1011,7 @@ impl NanxingStudioApp {
     }
 
     fn draw_toolbar(&mut self, ctx: &egui::Context) {
+        let has_panels = !self.panels.is_empty();
         egui::TopBottomPanel::top("toolbar")
             .exact_height(42.0_f32)
             .frame(
@@ -744,10 +1022,24 @@ impl NanxingStudioApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    if toolbar_btn(ui, "Otwórz folder STEP", false).clicked() {
+                    if btn(
+                        ui,
+                        BtnSpec::new("tb_open_dir", "Otwórz folder STEP")
+                            .icon(Icon::Folder)
+                            .hint("Ctrl+O · wczytuje wszystkie pliki .step/.stp z folderu"),
+                    )
+                    .clicked()
+                    {
                         self.open_step_folder_dialog();
                     }
-                    if toolbar_btn(ui, "Otwórz pliki STEP", false).clicked() {
+                    if btn(
+                        ui,
+                        BtnSpec::new("tb_open_files", "Otwórz pliki STEP")
+                            .icon(Icon::File)
+                            .hint("Wybierz pojedyncze pliki .step/.stp · działa też Drag & Drop"),
+                    )
+                    .clicked()
+                    {
                         self.open_step_files_dialog();
                     }
                     let csv_btn_lbl = if self.nesting.mode_active {
@@ -755,13 +1047,32 @@ impl NanxingStudioApp {
                     } else {
                         "Wczytaj CSV obrzeży"
                     };
-                    if toolbar_btn(ui, csv_btn_lbl, false).clicked() {
+                    let csv_enabled = self.nesting.mode_active || has_panels;
+                    if btn(
+                        ui,
+                        BtnSpec::new("tb_csv", csv_btn_lbl)
+                            .icon(Icon::Csv)
+                            .enabled(csv_enabled)
+                            .disabled_reason("Najpierw wczytaj pliki STEP, aby przypisać obrzeża z CSV")
+                            .hint("Ctrl+L · dopasowuje obrzeża lub pozycje z pliku CSV"),
+                    )
+                    .clicked()
+                    {
                         self.open_csv_edges_dialog();
                     }
 
                     ui.separator();
 
-                    if toolbar_btn(ui, "Przelicz", false).clicked() {
+                    if btn(
+                        ui,
+                        BtnSpec::new("tb_recalc", "Przelicz")
+                            .icon(Icon::Refresh)
+                            .enabled(has_panels)
+                            .disabled_reason("Brak wczytanych formatek STEP do przeliczenia")
+                            .hint("F5 · ponownie przelicza geometrię B-Rep dla wszystkich formatek"),
+                    )
+                    .clicked()
+                    {
                         self.redetect_all();
                         let n = self.panels.len();
                         let ops: usize = self
@@ -774,38 +1085,53 @@ impl NanxingStudioApp {
 
                     ui.separator();
 
-                    // Główny przycisk pełnego automatu (SCX -> SCX\, DXF -> DXF\)
-                    if toolbar_btn(ui, "Eksportuj SCX + DXF", true)
-                        .on_hover_text(
-                            "Pełny automat: zapisuje programy .scx do folderu SCX oraz rysunki 2D .dxf do folderu DXF (Ctrl+S)",
-                        )
-                        .clicked()
+                    if btn(
+                        ui,
+                        BtnSpec::primary("tb_exp_both", "Eksportuj SCX + DXF")
+                            .icon(Icon::Export)
+                            .enabled(has_panels)
+                            .disabled_reason("Najpierw wczytaj pliki STEP")
+                            .hint("Ctrl+S · podgląd i zapis programów .scx oraz rysunków .dxf"),
+                    )
+                    .clicked()
                     {
-                        self.export_all_both();
+                        self.open_export_modal(ExportModalKind::Both);
                     }
 
-                    // Dwa przyciski poboczne do pojedynczego formatu
-                    if toolbar_btn(ui, "Tylko SCX", false)
-                        .on_hover_text("Eksportuje wyłącznie programy .scx do folderu SCX")
-                        .clicked()
+                    if btn(
+                        ui,
+                        BtnSpec::new("tb_exp_scx", "Tylko SCX")
+                            .enabled(has_panels)
+                            .disabled_reason("Najpierw wczytaj pliki STEP")
+                            .hint("Podgląd i eksport wyłącznie programów .scx do folderu SCX"),
+                    )
+                    .clicked()
                     {
-                        self.export_all_scx();
+                        self.open_export_modal(ExportModalKind::ScxOnly);
                     }
-                    if toolbar_btn(ui, "Tylko DXF", false)
-                        .on_hover_text("Eksportuje wyłącznie rysunki 2D .dxf (bSolid / naklejki) do folderu DXF")
-                        .clicked()
+                    if btn(
+                        ui,
+                        BtnSpec::new("tb_exp_dxf", "Tylko DXF")
+                            .enabled(has_panels)
+                            .disabled_reason("Najpierw wczytaj pliki STEP")
+                            .hint("Podgląd i eksport wyłącznie rysunków 2D .dxf do folderu DXF"),
+                    )
+                    .clicked()
                     {
-                        self.export_all_dxf();
+                        self.open_export_modal(ExportModalKind::DxfOnly);
                     }
 
                     ui.separator();
 
-                    // Szybki przełącznik trybu podglądu: Maszyna SCX <-> Bezpośredni Podgląd DXF (z warstwami i kolorami ACI)
                     let in_dxf = self.viewport.view_mode == ViewMode::Dxf2D;
                     let in_nest = self.nesting.mode_active;
-                    if toolbar_btn(ui, "Widok Maszyny", !in_dxf && !in_nest)
-                        .on_hover_text("Podgląd technologiczny 6-stronnej wiertarki Nanxing (klawisze 1 / 2 / 3)")
-                        .clicked()
+                    if btn(
+                        ui,
+                        BtnSpec::new("tb_view_scx", "Widok Maszyny")
+                            .active(!in_dxf && !in_nest)
+                            .hint("Klawisze 1 / 2 / 3 · podgląd technologiczny 6-stronnej wiertarki"),
+                    )
+                    .clicked()
                         && (in_dxf || in_nest)
                     {
                         self.nesting.mode_active = false;
@@ -814,9 +1140,13 @@ impl NanxingStudioApp {
                             self.bottom_tab = BottomTab::Operations;
                         }
                     }
-                    if toolbar_btn(ui, "Podgląd DXF", in_dxf && !in_nest)
-                        .on_hover_text("Bezpośredni podgląd rysunku 2D DXF z warstwami i kolorami ACI (klawisz 4)")
-                        .clicked()
+                    if btn(
+                        ui,
+                        BtnSpec::new("tb_view_dxf", "Podgląd DXF")
+                            .active(in_dxf && !in_nest)
+                            .hint("Klawisz 4 · bezpośredni podgląd rysunku 2D DXF z warstwami"),
+                    )
+                    .clicked()
                         && (!in_dxf || in_nest)
                     {
                         self.nesting.mode_active = false;
@@ -837,7 +1167,7 @@ impl NanxingStudioApp {
                             self.nesting.mode_active = !self.nesting.mode_active;
                             if self.nesting.mode_active {
                                 self.set_status(
-                                    "Tryb Nesting 2D (sparrow + jagua-rs) — wybierz formatki po lewej i kliknij ▶ URUCHOM NESTING",
+                                    "Tryb Nesting 2D — wybierz formatki po lewej i uruchom rozkrój na dole",
                                 );
                             } else {
                                 self.set_status("Powrót do trybu edycji pojedynczej formatki");
@@ -871,36 +1201,24 @@ impl NanxingStudioApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(
-                        RichText::new(&self.status_msg)
-                            .monospace()
-                            .size(10.5_f32)
-                            .color(if self.status_highlight { ACC_2 } else { TX }),
+                    let status_max_w = (ui.available_width() * 0.44).max(160.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(status_max_w, 18.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.status_msg)
+                                        .monospace()
+                                        .size(FS_SM)
+                                        .color(if self.status_highlight { ACC_2 } else { TX }),
+                                )
+                                .truncate(),
+                            );
+                        },
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let total_ops: usize = self
-                            .panels
-                            .iter()
-                            .map(|p| p.program.operations.len())
-                            .sum();
-
-                        ui.label(
-                            RichText::new(format!(
-                                "Lamello: {}/{} · góra {}, kraw. {} · operacji: {}",
-                                format_num(self.cfg.lamello_surface_width),
-                                format_num(self.cfg.lamello_edge_width),
-                                format_num(self.cfg.lamello_surface_depth),
-                                format_num(self.cfg.lamello_edge_depth),
-                                total_ops
-                            ))
-                            .monospace()
-                            .size(10.5_f32)
-                            .color(TX_2),
-                        );
-
-                        ui.add_space(16.0_f32);
-
                         let active_cursor = if self.nesting.mode_active {
                             self.nesting.cursor_mm
                         } else {
@@ -913,30 +1231,74 @@ impl NanxingStudioApp {
                         ui.label(
                             RichText::new(xy_text)
                                 .monospace()
-                                .size(10.5_f32)
+                                .size(FS_SM)
                                 .color(TX_2),
                         );
+
+                        if let Some((hint_txt, alpha)) = ui_kit::current_hint_animated(ctx) {
+                            ui.add_space(14.0_f32);
+                            let hint_col = ui_kit::with_alpha(ACC_2, alpha * 0.95);
+                            let max_hint_w = (ui.available_width() - 8.0).max(60.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(max_hint_w, 18.0),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(hint_txt)
+                                                .monospace()
+                                                .size(FS_SM)
+                                                .color(hint_col),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        }
                     });
                 });
             });
     }
 
     fn draw_left_panel(&mut self, ctx: &egui::Context) {
-        const LEFT_W: f32 = 288.0;
+        if !self.left_panel_open {
+            // Dyskretny pasek rozwinięcia lewego panelu przy lewej krawędzi
+            egui::SidePanel::left("left_panel_collapsed")
+                .exact_width(22.0)
+                .resizable(false)
+                .frame(Frame::NONE.fill(BG_2).stroke(Stroke::new(1.0_f32, LINE)))
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    if icon_btn(
+                        ui,
+                        "expand_left_sidebar",
+                        Icon::ChevronRight,
+                        20.0,
+                        false,
+                        true,
+                        Some("Rozwiń lewy panel (Ctrl+B)"),
+                    )
+                    .clicked()
+                    {
+                        self.left_panel_open = true;
+                    }
+                });
+            return;
+        }
+
         egui::SidePanel::left("left_panel")
-            .exact_width(LEFT_W)
-            .min_width(LEFT_W)
-            .max_width(LEFT_W)
-            .resizable(false)
+            .default_width(288.0)
+            .width_range(256.0..=440.0)
+            .resizable(true)
             .frame(Frame::NONE.fill(BG_1).stroke(Stroke::new(1.0_f32, LINE)))
             .show(ctx, |ui| {
-                ui.set_width(LEFT_W);
-                ui.set_max_width(LEFT_W);
+                let left_w = ui.available_width();
+                ui.set_max_width(left_w);
 
                 if self.nesting.mode_active {
                     if let Some(msg) = self.nesting.draw_left_panel_contents(
                         ui,
-                        LEFT_W,
+                        left_w,
                         &mut self.panels,
                         &mut self.selected_idx,
                         &mut self.search_query,
@@ -981,19 +1343,23 @@ impl NanxingStudioApp {
                     .stroke(Stroke::new(1.0_f32, LINE))
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
-                        ui.set_max_width(LEFT_W - 20.0_f32);
+                        ui.set_max_width(left_w - 20.0_f32);
                         ui.horizontal(|ui| {
                             let search_w = if self.search_query.is_empty() {
                                 ui.available_width()
                             } else {
                                 (ui.available_width() - 24.0_f32).max(80.0_f32)
                             };
-                            ui.add(
+                            let s_resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.search_query)
-                                    .hint_text("Szukaj formatki, ID…")
+                                    .hint_text("Szukaj formatki, ID… (Ctrl+F)")
                                     .desired_width(search_w),
                             );
-                            if !self.search_query.is_empty() && ui.small_button("✕").clicked() {
+                            if self.focus_search_next {
+                                s_resp.request_focus();
+                                self.focus_search_next = false;
+                            }
+                            if !self.search_query.is_empty() && icon_btn(ui, "step_search_clr", Icon::Close, 20.0, false, true, Some("Wyczyść filtr")).clicked() {
                                 self.search_query.clear();
                             }
                         });
@@ -1006,7 +1372,7 @@ impl NanxingStudioApp {
                     .max_height(list_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let row_outer_w = ui.available_width().min(LEFT_W);
+                        let row_outer_w = ui.available_width().min(left_w);
                         ui.set_max_width(row_outer_w);
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
 
@@ -1138,11 +1504,7 @@ impl NanxingStudioApp {
                                     );
 
                                     ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("■")
-                                                .size(7.0_f32)
-                                                .color(if man_skip { WARN } else { OK }),
-                                        );
+                                        icon_widget(ui, Icon::Square, 8.0, if man_skip { WARN } else { OK });
                                         let orient = if man_skip {
                                             "Formatka pomijana"
                                         } else if prog.flipped_top_bottom {
@@ -1156,7 +1518,7 @@ impl NanxingStudioApp {
                                     for w in &prog.warnings {
                                         ui.horizontal_top(|ui| {
                                             ui.spacing_mut().item_spacing.x = 5.0_f32;
-                                            ui.label(RichText::new("■").size(7.0_f32).color(WARN));
+                                            icon_widget(ui, Icon::Warning, 10.0, WARN);
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(w).size(10.0_f32).color(WARN),
@@ -1314,7 +1676,13 @@ impl NanxingStudioApp {
                                     "Kliknij, aby pominąć tę formatkę"
                                 });
 
-                            if skip_click.clicked() {
+                            if row_click.hovered() {
+                                ui_kit::set_hint(ctx, "Klik: wybierz formatkę · PPM: szybkie akcje formatki");
+                            }
+                            if row_click.secondary_clicked() {
+                                self.selected_idx = idx;
+                                self.left_panel_ppm = row_click.interact_pointer_pos().map(|pos| (idx, pos));
+                            } else if skip_click.clicked() {
                                 toggle_skip_idx = Some(idx);
                             } else if row_click.clicked() {
                                 let ptr_on_skip = row_click
@@ -1330,6 +1698,7 @@ impl NanxingStudioApp {
                         }
 
                         if let Some(s_idx) = toggle_skip_idx {
+                            self.push_undo("pominięcie formatki");
                             if let Some(p) = self.panels.get_mut(s_idx) {
                                 p.manual_skip = !p.manual_skip;
                             }
@@ -1353,6 +1722,69 @@ impl NanxingStudioApp {
                         );
                     });
             });
+
+        if let Some((p_idx, pos)) = self.left_panel_ppm {
+            let mut open_pos = Some(pos);
+            let mut do_toggle_skip = false;
+            let mut do_rot_cw = false;
+            let mut do_flip = false;
+            let mut do_exp_scx = false;
+            let mut do_exp_dxf = false;
+            let is_skipped = self.panels.get(p_idx).is_some_and(|p| p.manual_skip);
+
+            show_context_menu(ctx, "step_left_row_ppm", &mut open_pos, |m| {
+                let skip_lbl = if is_skipped {
+                    "Przywróć do eksportu"
+                } else {
+                    "Pomiń w eksporcie"
+                };
+                if m.item(Some(if is_skipped { Icon::Check } else { Icon::EyeOff }), skip_lbl, "", true) {
+                    do_toggle_skip = true;
+                }
+                m.separator();
+                if m.item(Some(Icon::RotateCw), "Obróć +90°", "", true) {
+                    do_rot_cw = true;
+                }
+                if m.item(Some(Icon::FlipV), "Odwróć stronę (F5/F6)", "", true) {
+                    do_flip = true;
+                }
+                m.separator();
+                if m.item(Some(Icon::Export), "Zapisz tylko ten .scx", "", !is_skipped) {
+                    do_exp_scx = true;
+                }
+                if m.item(Some(Icon::File), "Zapisz tylko ten .dxf", "", !is_skipped) {
+                    do_exp_dxf = true;
+                }
+            });
+
+            if do_toggle_skip {
+                self.push_undo("pominięcie formatki");
+                if let Some(p) = self.panels.get_mut(p_idx) {
+                    p.manual_skip = !p.manual_skip;
+                }
+            } else if do_rot_cw {
+                self.push_undo("obrót formatki +90°");
+                let opts = self.cfg.to_convert_options();
+                if let Some(p) = self.panels.get_mut(p_idx) {
+                    p.apply_transform(PanelTransform::Rotate90Plus, &opts);
+                }
+            } else if do_flip {
+                self.push_undo("odwrócenie strony F5/F6");
+                let opts = self.cfg.to_convert_options();
+                if let Some(p) = self.panels.get_mut(p_idx) {
+                    p.apply_transform(PanelTransform::FlipUpsideDown, &opts);
+                }
+            } else if do_exp_scx {
+                self.selected_idx = p_idx;
+                self.export_current_scx();
+            } else if do_exp_dxf {
+                self.selected_idx = p_idx;
+                self.export_current_dxf();
+            }
+            if open_pos.is_none() {
+                self.left_panel_ppm = None;
+            }
+        }
     }
 
     fn draw_right_panel(&mut self, ctx: &egui::Context) {
@@ -1362,17 +1794,38 @@ impl NanxingStudioApp {
         if self.nesting.mode_active {
             return;
         }
+        if !self.right_panel_open {
+            egui::SidePanel::right("right_panel_collapsed")
+                .exact_width(22.0)
+                .resizable(false)
+                .frame(Frame::NONE.fill(BG_2).stroke(Stroke::new(1.0_f32, LINE)))
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    if icon_btn(
+                        ui,
+                        "expand_right_sidebar",
+                        Icon::ChevronLeft,
+                        20.0,
+                        false,
+                        true,
+                        Some("Rozwiń prawy inspektor"),
+                    )
+                    .clicked()
+                    {
+                        self.right_panel_open = true;
+                    }
+                });
+            return;
+        }
 
-        const RIGHT_W: f32 = 400.0;
         egui::SidePanel::right("right_panel")
-            .exact_width(RIGHT_W)
-            .min_width(RIGHT_W)
-            .max_width(RIGHT_W)
-            .resizable(false)
+            .default_width(400.0)
+            .width_range(340.0..=560.0)
+            .resizable(true)
             .frame(Frame::NONE.fill(BG_1).stroke(Stroke::new(1.0_f32, LINE)))
             .show(ctx, |ui| {
-                ui.set_width(RIGHT_W);
-                ui.set_max_width(RIGHT_W);
+                let right_w = ui.available_width();
+                ui.set_max_width(right_w);
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
 
                 // ── KARTA 1: GABARYTY FORMATKI ──
@@ -1388,7 +1841,7 @@ impl NanxingStudioApp {
                     panel_header(ui, "GABARYTY FORMATKI", "");
                     draw_full_width_dimensions_strip(
                         ui,
-                        RIGHT_W,
+                        right_w,
                         prog.length,
                         prog.width,
                         prog.thickness,
@@ -1543,15 +1996,7 @@ impl NanxingStudioApp {
                                                             egui::Align::Center,
                                                         ),
                                                         |ui| {
-                                                            ui.label(
-                                                                RichText::new("■")
-                                                                    .size(6.5_f32)
-                                                                    .color(if is_manual {
-                                                                        WARN
-                                                                    } else {
-                                                                        ACC
-                                                                    }),
-                                                            );
+                                                            icon_widget(ui, Icon::Square, 7.0, if is_manual { WARN } else { ACC });
                                                         },
                                                     );
                                                 });
@@ -1582,7 +2027,7 @@ impl NanxingStudioApp {
                                         .size(10.0_f32)
                                         .color(TX_3),
                                     );
-                                    ui.label(RichText::new("■").size(8.0_f32).color(WARN));
+                                    icon_widget(ui, Icon::Warning, 10.0, WARN);
                                     ui.label(
                                         RichText::new(" ręczna korekta").size(10.0_f32).color(TX_3),
                                     );
@@ -2176,15 +2621,7 @@ impl NanxingStudioApp {
                                                         ),
                                                         |ui| {
                                                             ui.spacing_mut().item_spacing.x = 4.0;
-                                                            ui.label(
-                                                                RichText::new("■")
-                                                                    .size(12.0_f32)
-                                                                    .color(if visible {
-                                                                        col
-                                                                    } else {
-                                                                        TX_3
-                                                                    }),
-                                                            );
+                                                            icon_widget(ui, Icon::Square, 10.0, if visible { col } else { TX_3 });
                                                             ui.label(
                                                                 RichText::new(format!(
                                                                     "c{}",
@@ -2237,14 +2674,11 @@ impl NanxingStudioApp {
                                                             );
                                                         },
                                                     );
+                                                    icon_widget(ui, if visible { Icon::Eye } else { Icon::EyeOff }, 12.0, if visible { OK } else { TX_3 });
                                                     ui.label(
-                                                        RichText::new(if visible {
-                                                            "● Widoczna"
-                                                        } else {
-                                                            "○ Ukryta"
-                                                        })
-                                                        .size(10.0_f32)
-                                                        .color(if visible { OK } else { TX_3 }),
+                                                        RichText::new(if visible { "Widoczna" } else { "Ukryta" })
+                                                            .size(10.0_f32)
+                                                            .color(if visible { OK } else { TX_3 }),
                                                     );
                                                 });
                                             })
@@ -2559,19 +2993,12 @@ impl NanxingStudioApp {
                                 }
 
                                 ui.separator();
-                                ui.label(
-                                    RichText::new("● Góra")
-                                        .size(10.5_f32)
-                                        .color(COL_VDRILL),
-                                );
-                                ui.label(
-                                    RichText::new("◯ Dół").size(10.5_f32).color(COL_VDRILL),
-                                );
-                                ui.label(
-                                    RichText::new("◉ Przelot")
-                                        .size(10.5_f32)
-                                        .color(COL_VDRILL_THRU),
-                                );
+                                icon_widget(ui, Icon::Dot, 11.0, COL_VDRILL);
+                                ui.label(RichText::new("Góra").size(10.5_f32).color(COL_VDRILL));
+                                icon_widget(ui, Icon::Circle, 11.0, COL_VDRILL);
+                                ui.label(RichText::new("Dół").size(10.5_f32).color(COL_VDRILL));
+                                icon_widget(ui, Icon::Dot, 11.0, COL_VDRILL_THRU);
+                                ui.label(RichText::new("Przelot").size(10.5_f32).color(COL_VDRILL_THRU));
                             }
                         });
                     });
@@ -2602,19 +3029,19 @@ impl NanxingStudioApp {
 
                     let side_note: Option<(&str, Color32)> = match (is_upside_down_side, is_back_view) {
                         (true, true) => Some((
-                            "👁⟲ Widok od spodu (po obrocie 180°)",
+                            "Widok od spodu (po obrocie 180°)",
                             Color32::from_rgb(104, 214, 196),
                         )),
                         (true, false) => Some((
                             if active_pass_ref.is_second_side_pass {
-                                "⟲ Druga strona · obrót 180° (_STR2)"
+                                "Druga strona · obrót 180° (_STR2)"
                             } else {
-                                "⟲ Odwrócona do góry nogami"
+                                "Odwrócona do góry nogami"
                             },
                             WARN,
                         )),
                         (false, true) => Some((
-                            "👁 Widok od spodu (Face 6)",
+                            "Widok od spodu (Face 6)",
                             Color32::from_rgb(164, 152, 236),
                         )),
                         (false, false) => None,
@@ -2699,6 +3126,7 @@ impl NanxingStudioApp {
                                     }
 
                                     if let Some((note_txt, note_col)) = side_note {
+                                        icon_widget(ui, if is_back_view { Icon::Eye } else { Icon::RotateCcw }, 12.0, note_col);
                                         ui.label(
                                             RichText::new(note_txt)
                                                 .monospace()
@@ -2711,11 +3139,8 @@ impl NanxingStudioApp {
                                     }
 
                                     if !warnings_ref.is_empty() {
-                                        let combined = warnings_ref
-                                            .iter()
-                                            .map(|w| format!("▲ {w}"))
-                                            .collect::<Vec<_>>()
-                                            .join("   ·   ");
+                                        icon_widget(ui, Icon::Warning, 12.0, WARN);
+                                        let combined = warnings_ref.join("   ·   ");
                                         ui.label(
                                             RichText::new(combined)
                                                 .monospace()
@@ -2780,20 +3205,23 @@ impl NanxingStudioApp {
                         )
                     }
                 } else {
-                    Frame::NONE.fill(BG_CANVAS).show(ui, |ui| {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                RichText::new("Załaduj plik lub folder STEP, aby wyświetlić podgląd formatki")
-                                    .size(12.5_f32)
-                                    .color(TX_3),
-                            );
-                        });
-                    });
+                    let avail = ui.available_rect_before_wrap();
+                    let (rect, _) = ui.allocate_exact_size(avail.size(), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 0.0_f32, BG_CANVAS);
+                    ui_kit::draw_subtle_empty_hint(
+                        ui,
+                        rect,
+                        "Wczytaj plik lub folder STEP (Ctrl+O), aby wyświetlić podgląd formatki",
+                        "Obsługiwane przeciąganie i upuszczanie plików .STEP, .DXF, .CSV oraz folderów w tym miejscu",
+                    );
                     ViewportAction::None
                 };
 
+                ui_kit::draw_toast_overlay(ui, ui.max_rect());
+
                 match vp_action {
                     ViewportAction::Transform(xf) => {
+                        self.push_undo(format!("orientacja {}", xf.short_chip_label()));
                         let opts = self.cfg.to_convert_options();
                         if let Some(panel) = self.panels.get_mut(self.selected_idx) {
                             panel.apply_transform(xf, &opts);
@@ -2807,6 +3235,7 @@ impl NanxingStudioApp {
                         }
                     }
                     ViewportAction::ResetTransforms => {
+                        self.push_undo("reset orientacji");
                         let opts = self.cfg.to_convert_options();
                         if let Some(panel) = self.panels.get_mut(self.selected_idx) {
                             panel.reset_transforms(&opts);
@@ -2819,6 +3248,7 @@ impl NanxingStudioApp {
                         }
                     }
                     ViewportAction::OpenMillEditor(pass_op_i) => {
+                        self.mill_pre_edit_snap = Some(self.make_undo_snapshot("edycja ścieżki frezowania"));
                         if let Some(panel) = self.panels.get(self.selected_idx) {
                             let real_i = map_pass1_idx_to_program_idx(
                                 &panel.program,
@@ -2841,55 +3271,508 @@ impl NanxingStudioApp {
 
         match modal {
             ActiveModal::About => {
-                let mut open = true;
-                let mut close_clicked = false;
-                egui::Window::new("O programie")
-                    .collapsible(false)
-                    .resizable(false)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                    .fixed_size([440.0, 175.0])
-                    .open(&mut open)
-                    .show(ctx, |ui| {
-                        Frame::NONE.inner_margin(Margin::same(14)).show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Nanxing Converter v{}",
-                                    env!("CARGO_PKG_VERSION")
-                                ))
-                                .strong()
-                                .color(TX),
-                            );
-                            ui.add_space(6.0_f32);
-                            ui.label(
-                                RichText::new(
-                                    "Natywna aplikacja Windows w Rust (egui + B-Rep ISO-10303-21 + True-Shape Nesting sparrow/jagua-rs) dla 6-stronnej wiertarki CNC Nanxing oraz rozkroju arkuszy 2D DXF.",
-                                )
-                                .color(TX_2),
-                            );
-                            ui.add_space(6.0_f32);
-                            ui.label(
-                                RichText::new(format!("Plik konfiguracji: {}", self.cfg_path.display()))
-                                    .monospace()
-                                    .size(10.5_f32)
-                                    .color(TX_3),
-                            );
-                            ui.add_space(12.0_f32);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if toolbar_btn(ui, "Zamknij", true).clicked() {
-                                        close_clicked = true;
-                                    }
-                                },
-                            );
-                        });
-                    });
-                if !open || close_clicked {
+                let mut close_req = false;
+                let closed = show_modal_dlg(
+                    ctx,
+                    "dlg_about",
+                    "O programie",
+                    460.0,
+                    |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Nanxing Converter v{}",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .strong()
+                            .color(TX),
+                        );
+                        ui.add_space(4.0_f32);
+                        ui.label(
+                            RichText::new(
+                                "Natywna aplikacja Windows w Rust (egui + B-Rep ISO-10303-21 + True-Shape Nesting sparrow/jagua-rs) dla 6-stronnej wiertarki CNC Nanxing oraz rozkroju arkuszy 2D DXF.",
+                            )
+                            .color(TX_2),
+                        );
+                        ui.add_space(6.0_f32);
+                        ui.label(
+                            RichText::new(format!(
+                                "Plik konfiguracji: {}",
+                                self.cfg_path.display()
+                            ))
+                            .monospace()
+                            .size(FS_SM)
+                            .color(TX_3),
+                        );
+                    },
+                    |ui| {
+                        if btn(ui, BtnSpec::primary("dlg_about_ok", "Zamknij")).clicked() {
+                            close_req = true;
+                        }
+                    },
+                );
+                if closed || close_req {
                     self.active_modal = None;
                 }
             }
+            ActiveModal::Shortcuts => {
+                let mut close_req = false;
+                let closed = show_modal_dlg(
+                    ctx,
+                    "dlg_shortcuts",
+                    "Skróty klawiszowe i sterowanie myszą",
+                    560.0,
+                    |ui| {
+                        let rows = [
+                            ("Ctrl+O", "Otwórz folder z plikami STEP"),
+                            ("Ctrl+L", "Wczytaj plik CSV obrzeży / pozycji"),
+                            ("Ctrl+S", "Otwórz okno eksportu (SCX + DXF)"),
+                            ("Ctrl+Z / Ctrl+Y", "Cofnij / Ponów ostatnią zmianę"),
+                            ("Ctrl+,", "Otwórz Ustawienia programu"),
+                            ("F5", "Przelicz ponownie geometrię B-Rep"),
+                            ("F8", "Przełącz tryb Nesting 2D"),
+                            ("1 / 2 / 3 / 4", "Widok X-Ray / Góra / Dół / Podgląd 2D DXF"),
+                            ("F / Dwuklik ŚPM", "Dopasuj widok do ekranu"),
+                            ("G", "Włącz / wyłącz siatkę CAD"),
+                            ("Kółko myszy", "Zoom do pozycji kursora"),
+                            ("ŚPM / Spacja+LPM", "Przesuwanie widoku (Pan)"),
+                            ("PPM", "Menu kontekstowe obiektu pod kursorem"),
+                            ("R (w Nestingu)", "Obrót formatki o 90°"),
+                        ];
+                        ScrollArea::vertical()
+                            .id_salt("shortcuts_scroll")
+                            .max_height(340.0)
+                            .show(ui, |ui| {
+                                for (k, desc) in rows {
+                                    let w = ui.available_width();
+                                    let (r, _) =
+                                        ui.allocate_exact_size(Vec2::new(w, 24.0), egui::Sense::hover());
+                                    ui.painter().line_segment(
+                                        [r.left_bottom(), r.right_bottom()],
+                                        Stroke::new(1.0_f32, Color32::from_rgb(28, 28, 28)),
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(r.left() + 6.0, r.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        k,
+                                        egui::FontId::monospace(FS_SM),
+                                        ACC_2,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(r.left() + 150.0, r.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        desc,
+                                        egui::FontId::proportional(FS_MD),
+                                        TX,
+                                    );
+                                }
+                            });
+                    },
+                    |ui| {
+                        if btn(ui, BtnSpec::primary("dlg_sc_ok", "Zamknij")).clicked() {
+                            close_req = true;
+                        }
+                    },
+                );
+                if closed || close_req {
+                    self.active_modal = None;
+                }
+            }
+            ActiveModal::Export(kind) => {
+                self.draw_export_modal(ctx, kind);
+            }
         }
     }
+
+    fn draw_export_modal(&mut self, ctx: &egui::Context, kind: ExportModalKind) {
+        let title = match kind {
+            ExportModalKind::Both => "Eksportuj wszystko (SCX + DXF)",
+            ExportModalKind::ScxOnly => "Eksportuj programy (Tylko SCX)",
+            ExportModalKind::DxfOnly => "Eksportuj rysunki 2D (Tylko DXF)",
+        };
+        let mode_tag = match kind {
+            ExportModalKind::Both => "SCX + DXF",
+            ExportModalKind::ScxOnly => "SCX",
+            ExportModalKind::DxfOnly => "DXF",
+        };
+
+        let conv_opts = self.cfg.to_convert_options();
+        let out_dir_preview = if let Some(first) = self.panels.first() {
+            let (scx_dir, dxf_dir) = self.export_dirs_for_panel(first);
+            match kind {
+                ExportModalKind::Both => format!("{}   ·   {}", scx_dir.display(), dxf_dir.display()),
+                ExportModalKind::ScxOnly => scx_dir.display().to_string(),
+                ExportModalKind::DxfOnly => dxf_dir.display().to_string(),
+            }
+        } else {
+            String::new()
+        };
+
+        struct RowPreview {
+            files_label: String,
+            ops_label: String,
+            status_kind: u8, // 0 = skipped, 1 = ok, 2 = warning
+            status_text: String,
+        }
+
+        let mut rows: Vec<RowPreview> = Vec::with_capacity(self.panels.len());
+        let mut total_files = 0usize;
+        let mut active_panels = 0usize;
+
+        for p in &self.panels {
+            let passes = build_scx_passes(&p.program, &conv_opts);
+            let scx_files_for_panel = if p.program.operations.is_empty() && self.cfg.skip_empty_panels {
+                0
+            } else {
+                passes.len()
+            };
+
+            let is_skipped_manual = p.manual_skip;
+            let is_skipped_empty = !is_skipped_manual
+                && p.program.operations.is_empty()
+                && (self.cfg.skip_empty_panels || matches!(kind, ExportModalKind::ScxOnly));
+
+            let scx_part = if passes.len() > 1 {
+                format!("{}.scx (+ _STR2)", p.file_stem)
+            } else {
+                format!("{}.scx", p.file_stem)
+            };
+            let dxf_part = format!("{}.dxf", p.file_stem);
+            let files_label = match kind {
+                ExportModalKind::Both => format!("{scx_part} · {dxf_part}"),
+                ExportModalKind::ScxOnly => scx_part,
+                ExportModalKind::DxfOnly => dxf_part,
+            };
+
+            if is_skipped_manual {
+                rows.push(RowPreview {
+                    files_label,
+                    ops_label: "—".to_string(),
+                    status_kind: 0,
+                    status_text: "pominięta (ręcznie)".to_string(),
+                });
+                continue;
+            }
+            if is_skipped_empty && !matches!(kind, ExportModalKind::DxfOnly) {
+                if matches!(kind, ExportModalKind::Both) {
+                    // W trybie Both pusta formatka pomija SCX, ale zapisuje DXF jeśli nie jest ręcznie pominięta
+                    total_files += 1;
+                    active_panels += 1;
+                    rows.push(RowPreview {
+                        files_label,
+                        ops_label: "—".to_string(),
+                        status_kind: 0,
+                        status_text: "pominięta SCX (pusta) · tylko DXF".to_string(),
+                    });
+                } else {
+                    rows.push(RowPreview {
+                        files_label,
+                        ops_label: "—".to_string(),
+                        status_kind: 0,
+                        status_text: "pominięta (pusta)".to_string(),
+                    });
+                }
+                continue;
+            }
+
+            let panel_file_cnt = match kind {
+                ExportModalKind::Both => scx_files_for_panel.max(usize::from(!p.program.operations.is_empty())) + 1,
+                ExportModalKind::ScxOnly => scx_files_for_panel.max(usize::from(!p.program.operations.is_empty())),
+                ExportModalKind::DxfOnly => 1,
+            };
+            if panel_file_cnt > 0 {
+                total_files += panel_file_cnt;
+                active_panels += 1;
+            }
+
+            let ops_label = p.program.operations.len().to_string();
+            if let Some(first_warn) = p.program.warnings.first() {
+                rows.push(RowPreview {
+                    files_label,
+                    ops_label,
+                    status_kind: 2,
+                    status_text: first_warn.clone(),
+                });
+            } else {
+                rows.push(RowPreview {
+                    files_label,
+                    ops_label,
+                    status_kind: 1,
+                    status_text: "OK".to_string(),
+                });
+            }
+        }
+
+        let mut cancel_clicked = false;
+        let mut confirm_clicked = ctx.input(|i| i.key_pressed(Key::Enter)) && total_files > 0;
+        let mut pick_dir_clicked = false;
+
+        let closed = show_modal_dlg(
+            ctx,
+            "dlg_export_preview",
+            title,
+            620.0,
+            |ui| {
+                // .fld — Katalog wyjściowy
+                ui.label(
+                    RichText::new("KATALOG WYJŚCIOWY")
+                        .size(FS_SM)
+                        .color(TX_3),
+                );
+                ui.horizontal(|ui| {
+                    let avail_w = (ui.available_width() - 86.0).max(160.0);
+                    let (box_r, _) =
+                        ui.allocate_exact_size(Vec2::new(avail_w, 26.0), egui::Sense::hover());
+                    ui.painter().rect_filled(box_r, 0.0_f32, BG_0);
+                    ui.painter().rect_stroke(
+                        box_r,
+                        0.0_f32,
+                        Stroke::new(1.0_f32, LINE_2),
+                        egui::StrokeKind::Inside,
+                    );
+                    let galley = ui.painter().layout_no_wrap(
+                        out_dir_preview.clone(),
+                        egui::FontId::monospace(11.0),
+                        TX,
+                    );
+                    ui.painter().with_clip_rect(box_r.shrink2(Vec2::new(6.0, 0.0))).galley(
+                        egui::pos2(box_r.left() + 8.0, box_r.center().y - galley.size().y * 0.5),
+                        galley,
+                        TX,
+                    );
+
+                    if btn(
+                        ui,
+                        BtnSpec::new("dlg_exp_pick_dir", "Zmień…")
+                            .icon(Icon::Folder)
+                            .height(26.0),
+                    )
+                    .clicked()
+                    {
+                        pick_dir_clicked = true;
+                    }
+                });
+
+                ui.add_space(6.0_f32);
+
+                // Nagłówek tabeli: Pliki | Op. | Status
+                let full_w = ui.available_width();
+                let col_files_w = (full_w * 0.52).floor();
+                let col_ops_w = 48.0_f32;
+
+                let (th_r, _) = ui.allocate_exact_size(Vec2::new(full_w, 24.0), egui::Sense::hover());
+                ui.painter().line_segment(
+                    [th_r.left_bottom(), th_r.right_bottom()],
+                    Stroke::new(1.0_f32, LINE_2),
+                );
+                ui.painter().text(
+                    egui::pos2(th_r.left() + 6.0, th_r.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Pliki",
+                    egui::FontId::monospace(11.0),
+                    TX_3,
+                );
+                ui.painter().text(
+                    egui::pos2(th_r.left() + col_files_w + 6.0, th_r.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Op.",
+                    egui::FontId::monospace(11.0),
+                    TX_3,
+                );
+                ui.painter().text(
+                    egui::pos2(th_r.left() + col_files_w + col_ops_w + 6.0, th_r.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Status",
+                    egui::FontId::monospace(11.0),
+                    TX_3,
+                );
+
+                // Ciało tabeli
+                ScrollArea::vertical()
+                    .id_salt("dlg_export_rows_scroll")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for row in &rows {
+                            let rw = ui.available_width();
+                            let (rr, _) =
+                                ui.allocate_exact_size(Vec2::new(rw, 24.0), egui::Sense::hover());
+                            ui.painter().line_segment(
+                                [rr.left_bottom(), rr.right_bottom()],
+                                Stroke::new(1.0_f32, Color32::from_rgb(28, 28, 28)),
+                            );
+
+                            let files_clip = egui::Rect::from_min_max(
+                                rr.left_top(),
+                                egui::pos2(rr.left() + col_files_w - 4.0, rr.bottom()),
+                            );
+                            let fg_file = if row.status_kind == 0 { TX_3 } else { TX_2 };
+                            let fg_galley = ui.painter().layout_no_wrap(
+                                row.files_label.clone(),
+                                egui::FontId::monospace(11.0),
+                                fg_file,
+                            );
+                            ui.painter().with_clip_rect(files_clip).galley(
+                                egui::pos2(
+                                    rr.left() + 6.0,
+                                    rr.center().y - fg_galley.size().y * 0.5,
+                                ),
+                                fg_galley,
+                                fg_file,
+                            );
+
+                            ui.painter().text(
+                                egui::pos2(rr.left() + col_files_w + 6.0, rr.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                &row.ops_label,
+                                egui::FontId::monospace(11.0),
+                                fg_file,
+                            );
+
+                            let st_x = rr.left() + col_files_w + col_ops_w + 6.0;
+                            let st_clip = egui::Rect::from_min_max(
+                                egui::pos2(st_x, rr.top()),
+                                rr.right_bottom(),
+                            );
+                            match row.status_kind {
+                                1 => {
+                                    ui.painter().text(
+                                        egui::pos2(st_x, rr.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        "OK",
+                                        egui::FontId::monospace(11.0),
+                                        OK,
+                                    );
+                                }
+                                2 => {
+                                    let ir = egui::Rect::from_center_size(
+                                        egui::pos2(st_x + 6.0, rr.center().y),
+                                        Vec2::new(11.0, 11.0),
+                                    );
+                                    draw_icon(ui.painter(), Icon::Warning, ir, WARN);
+                                    let wg = ui.painter().layout_no_wrap(
+                                        row.status_text.clone(),
+                                        egui::FontId::monospace(11.0),
+                                        WARN,
+                                    );
+                                    ui.painter().with_clip_rect(st_clip).galley(
+                                        egui::pos2(st_x + 16.0, rr.center().y - wg.size().y * 0.5),
+                                        wg,
+                                        WARN,
+                                    );
+                                }
+                                _ => {
+                                    let mg = ui.painter().layout_no_wrap(
+                                        row.status_text.clone(),
+                                        egui::FontId::monospace(11.0),
+                                        TX_3,
+                                    );
+                                    ui.painter().with_clip_rect(st_clip).galley(
+                                        egui::pos2(st_x, rr.center().y - mg.size().y * 0.5),
+                                        mg,
+                                        TX_3,
+                                    );
+                                }
+                            }
+                        }
+                    });
+
+                ui.add_space(6.0_f32);
+                ui.label(
+                    RichText::new(format!(
+                        "Do zapisu: {total_files} plików z {active_panels} formatek ({mode_tag})."
+                    ))
+                    .size(FS_MD)
+                    .color(TX_3),
+                );
+            },
+            |ui| {
+                let cta_lbl = format!("Eksportuj {total_files} plików");
+                if btn(
+                    ui,
+                    BtnSpec::primary("dlg_exp_confirm", &cta_lbl)
+                        .icon(Icon::Export)
+                        .enabled(total_files > 0)
+                        .disabled_reason("Brak aktywnych plików do zapisu"),
+                )
+                .clicked()
+                {
+                    confirm_clicked = true;
+                }
+                if btn(ui, BtnSpec::new("dlg_exp_cancel", "Anuluj")).clicked() {
+                    cancel_clicked = true;
+                }
+            },
+        );
+
+        if pick_dir_clicked {
+            let mut dlg = rfd::FileDialog::new().set_title("Wybierz katalog bazowy zapisu (SCX / DXF)");
+            if let Some(dir) = existing_dir(&self.cfg.default_save_dir) {
+                dlg = dlg.set_directory(dir);
+            }
+            if let Some(chosen) = dlg.pick_folder() {
+                self.cfg.default_save_dir = chosen.display().to_string();
+                self.save_config();
+            }
+            return;
+        }
+
+        if confirm_clicked {
+            match kind {
+                ExportModalKind::Both => self.export_all_both(),
+                ExportModalKind::ScxOnly => self.export_all_scx(),
+                ExportModalKind::DxfOnly => self.export_all_dxf(),
+            }
+            ui_kit::push_toast(ctx, ToastKind::Success, self.status_msg.clone());
+            self.active_modal = None;
+        } else if closed || cancel_clicked {
+            self.active_modal = None;
+        }
+    }
+}
+
+fn menu_state_row(
+    ui: &mut egui::Ui,
+    active: bool,
+    radio_style: bool,
+    label: &str,
+    shortcut: &str,
+) -> bool {
+    let w = 220.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 0.0_f32, MENU_HOV);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if active {
+        let ir = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 10.0, rect.center().y),
+            Vec2::new(10.0, 10.0),
+        );
+        draw_icon(
+            ui.painter(),
+            if radio_style { Icon::Dot } else { Icon::Check },
+            ir,
+            ACC_2,
+        );
+    }
+    let fg = if resp.hovered() { PRI_TX } else { TX };
+    ui.painter().text(
+        egui::pos2(rect.left() + 22.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(FS_MD),
+        fg,
+    );
+    if !shortcut.is_empty() {
+        ui.painter().text(
+            egui::pos2(rect.right() - 6.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            shortcut,
+            egui::FontId::monospace(FS_XS),
+            TX_3,
+        );
+    }
+    resp.clicked()
 }
 
 /// Odwzorowuje indeks operacji z 1. przejścia (`active_pass.scx_program.operations`) na indeks w głównym `panel.operations`
@@ -3160,11 +4043,10 @@ fn draw_dxf_opt_toggle(
         egui::FontId::monospace(9.5_f32),
         if active { ACC_2 } else { TX_3 },
     );
-    ui.painter().text(
-        egui::Pos2::new(rect.right() - 8.0_f32, rect.center().y),
-        egui::Align2::RIGHT_CENTER,
-        if active { "●" } else { "○" },
-        egui::FontId::proportional(11.0_f32),
+    draw_icon(
+        ui.painter(),
+        if active { Icon::Dot } else { Icon::Circle },
+        egui::Rect::from_center_size(egui::pos2(rect.right() - 12.0_f32, rect.center().y), Vec2::new(11.0_f32, 11.0_f32)),
         if active { ACC_2 } else { TX_3 },
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -3432,7 +4314,7 @@ fn draw_ops_row(
                         ui.spacing_mut().item_spacing.y = 1.0_f32;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0_f32;
-                            ui.label(RichText::new("■").size(8.5_f32).color(col));
+                            icon_widget(ui, Icon::Square, 9.0, col);
                             ui.label(RichText::new(op_name).monospace().size(10.5_f32).color(col));
                         });
                         ui.label(RichText::new(face_sub).size(10.0_f32).color(TX_3));

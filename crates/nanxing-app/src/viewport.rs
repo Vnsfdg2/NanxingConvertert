@@ -1,5 +1,8 @@
 use crate::theme::*;
-use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
+use crate::ui_kit::{self, Icon, show_context_menu};
+use egui::{
+    Align2, Color32, FontId, Key, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2,
+};
 use nanxing_core::clamps::{compute_clamps, op_bbox_mm};
 use nanxing_core::config::AppConfig;
 use nanxing_core::dxf_writer::{
@@ -62,6 +65,8 @@ pub struct ViewportState {
     pub selected_dxf_entity: Option<usize>,
     pub hidden_layers: HashSet<LayerKind>,
     pub hidden_dxf_layers: HashSet<String>,
+    pub ctx_menu_pos: Option<Pos2>,
+    pub ctx_menu_op: Option<usize>,
 }
 
 impl Default for ViewportState {
@@ -78,6 +83,8 @@ impl Default for ViewportState {
             selected_dxf_entity: None,
             hidden_layers: HashSet::new(),
             hidden_dxf_layers: HashSet::new(),
+            ctx_menu_pos: None,
+            ctx_menu_op: None,
         }
     }
 }
@@ -130,17 +137,6 @@ pub fn draw_cad_viewport(
 
     painter.rect_filled(rect, 0.0_f32, BG_CANVAS);
 
-    if response.hovered() {
-        let scroll = ui.input(|i| i.raw_scroll_delta.y);
-        if scroll.abs() > 0.1 {
-            let factor = if scroll > 0.0 { 1.12_f32 } else { 1.0 / 1.12_f32 };
-            vp.zoom = (vp.zoom * factor).clamp(0.45, 8.0);
-        }
-    }
-    if response.dragged() {
-        vp.pan += response.drag_delta();
-    }
-
     let pad_l = 74.0_f32;
     let pad_r = 74.0_f32;
     let pad_t = 68.0_f32;
@@ -153,6 +149,36 @@ pub fn draw_cad_viewport(
 
     let usable_w = (rect.width() - pad_l - pad_r).max(80.0);
     let usable_h = (rect.height() - pad_t - pad_b).max(80.0);
+    let zoom_pivot = Pos2::new(
+        rect.left() + pad_l + usable_w * 0.5,
+        rect.top() + pad_t + usable_h * 0.5,
+    );
+
+    if response.double_clicked_by(PointerButton::Middle) {
+        vp.reset_camera();
+    }
+
+    if response.hovered() {
+        let scroll = ui.input(|i| i.raw_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            let old_zoom = vp.zoom;
+            let factor = if scroll > 0.0 { 1.14_f32 } else { 1.0 / 1.14_f32 };
+            let new_zoom = (old_zoom * factor).clamp(0.45, 8.0);
+            let ratio = new_zoom / old_zoom;
+            let anchor = response.hover_pos().unwrap_or(zoom_pivot);
+            vp.pan = (anchor - zoom_pivot) * (1.0 - ratio) + vp.pan * ratio;
+            vp.zoom = new_zoom;
+        }
+    }
+
+    let is_panning = response.dragged_by(PointerButton::Middle)
+        || response.dragged_by(PointerButton::Primary)
+        || (ui.input(|i| i.key_down(Key::Space)) && response.dragged());
+    if is_panning {
+        vp.pan += response.drag_delta();
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+
     let base_scale = (usable_w / (pl + ex_r)).min(usable_h / (pw + ex_t)).max(0.02);
     let scale = base_scale * vp.zoom;
 
@@ -1146,8 +1172,83 @@ pub fn draw_cad_viewport(
     //      [1] Przybliż (+)   [2] Oddal (−)   [3] Centruj widok (celownik narożny)   [4] Siatka (kratka z 4 linii)
     draw_floating_viewport_controls(ui, &painter, ctrl_bar_rect, vp, true);
 
-    // 12. Tooltip
-    if !pointer_on_ctrl {
+    // 12. Podpowiedź na pasku stanu + wąskie menu kontekstowe PPM
+    if response.hovered() && !pointer_on_ctrl {
+        let can_edit_hov = vp.hovered_op.is_some_and(|oi| {
+            !is_second_pass
+                && panel.operations.get(oi).is_some_and(|op| {
+                    is_editable_milling_op(op, cfg.saw_blade_thickness, cfg.max_saw_groove_width)
+                })
+        });
+        if can_edit_hov {
+            ui_kit::set_hint(
+                ui.ctx(),
+                "Kliknij ponownie lub PPM: edytuj ścieżkę frezowania · Kółko: zoom do kursora",
+            );
+        } else {
+            ui_kit::set_hint(
+                ui.ctx(),
+                "Kółko: zoom do kursora · ŚPM / przeciągnij: przesuń · Dwuklik ŚPM / F: dopasuj · PPM: menu",
+            );
+        }
+    }
+
+    if response.secondary_clicked() && !pointer_on_ctrl {
+        vp.ctx_menu_pos = response.interact_pointer_pos().or(pointer_pos);
+        vp.ctx_menu_op = vp.hovered_op;
+        if let Some(op_i) = vp.hovered_op {
+            *selection = Some(Selection::Op(op_i));
+        }
+    }
+
+    let editable_ctx_op = vp.ctx_menu_op.filter(|&oi| {
+        !is_second_pass
+            && panel.operations.get(oi).is_some_and(|op| {
+                is_editable_milling_op(op, cfg.saw_blade_thickness, cfg.max_saw_groove_width)
+            })
+    });
+    let mut menu_pos = vp.ctx_menu_pos;
+    let ctx_clone = ui.ctx().clone();
+    show_context_menu(&ctx_clone, "cad_vp_ppm", &mut menu_pos, |m| {
+        if let Some(ed_op) = editable_ctx_op {
+            if m.item(Some(Icon::Edit), "Edytuj ścieżkę frezu…", "", true) {
+                action = ViewportAction::OpenMillEditor(ed_op);
+            }
+            m.separator();
+        }
+        if m.item(Some(Icon::Fit), "Dopasuj widok", "F", true) {
+            vp.reset_camera();
+        }
+        if m.item(Some(Icon::Search), "Powiększenie 100%", "", (vp.zoom - 1.0).abs() > 0.01) {
+            vp.zoom = 1.0;
+            vp.pan = Vec2::ZERO;
+        }
+        let grid_lbl = if vp.show_grid {
+            "Ukryj siatkę CAD"
+        } else {
+            "Pokaż siatkę CAD"
+        };
+        if m.item(Some(Icon::Grid), grid_lbl, "G", true) {
+            vp.show_grid = !vp.show_grid;
+        }
+        m.separator();
+        if m.item(Some(Icon::RotateCw), "Obróć +90°", "", true) {
+            action = ViewportAction::Transform(PanelTransform::Rotate90Plus);
+        }
+        if m.item(Some(Icon::RotateCcw), "Obróć -90°", "", true) {
+            action = ViewportAction::Transform(PanelTransform::Rotate90Minus);
+        }
+        if m.item(Some(Icon::FlipV), "Odwróć stronę (F5/F6)", "", true) {
+            action = ViewportAction::Transform(PanelTransform::FlipUpsideDown);
+        }
+        if m.item(Some(Icon::Reset), "Resetuj orientację", "", has_user_transforms) {
+            action = ViewportAction::ResetTransforms;
+        }
+    });
+    vp.ctx_menu_pos = menu_pos;
+
+    // 13. Tooltip
+    if !pointer_on_ctrl && vp.ctx_menu_pos.is_none() {
         if let Some(pos) = pointer_pos {
             if let Some(op_idx) = vp.hovered_op {
                 if let Some(op) = panel.operations.get(op_idx) {
@@ -1546,6 +1647,43 @@ fn draw_floating_viewport_controls(
         Stroke::new(1.0_f32, LINE_2),
         StrokeKind::Inside,
     );
+
+    // Klikalny wskaźnik powiększenia % po lewej od dolnej krawędzi paska zoomu (klik = powrót do 100%)
+    let pct_rect = Rect::from_min_size(
+        Pos2::new(bar_rect.left() - 50.0, bar_rect.bottom() - 24.0),
+        Vec2::new(46.0, 24.0),
+    );
+    let pct_resp = ui
+        .interact(
+            pct_rect,
+            ui.id().with(("vp_zoom_pct_chip", show_grid_btn)),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Aktualny zoom — kliknij, aby przywrócić 100%");
+    let pct_hov = pct_resp.hovered();
+    painter.rect_filled(
+        pct_rect,
+        0.0_f32,
+        if pct_hov { BG_3 } else { Color32::from_rgb(20, 20, 20) },
+    );
+    painter.rect_stroke(
+        pct_rect,
+        0.0_f32,
+        Stroke::new(1.0_f32, if pct_hov { ACC } else { LINE_2 }),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        pct_rect.center(),
+        Align2::CENTER_CENTER,
+        format!("{:.0}%", vp.zoom * 100.0),
+        FontId::monospace(FS_XS),
+        if (vp.zoom - 1.0).abs() > 0.01 { ACC_2 } else { TX_2 },
+    );
+    if pct_resp.clicked() {
+        vp.zoom = 1.0;
+        vp.pan = Vec2::ZERO;
+    }
 }
 
 fn draw_metric_grid(
@@ -2407,17 +2545,6 @@ pub fn draw_dxf_viewport(
     // Tło #0c0c0c (BG_CANVAS) w trybie DXF — bez siatki i bez wypełnień obrysów
     painter.rect_filled(rect, 0.0_f32, BG_CANVAS);
 
-    if response.hovered() {
-        let scroll = ui.input(|i| i.raw_scroll_delta.y);
-        if scroll.abs() > 0.1 {
-            let factor = if scroll > 0.0 { 1.12_f32 } else { 1.0 / 1.12_f32 };
-            vp.zoom = (vp.zoom * factor).clamp(0.45, 10.0);
-        }
-    }
-    if response.dragged() {
-        vp.pan += response.drag_delta();
-    }
-
     let pad_l = 82.0_f32;
     let pad_r = 82.0_f32;
     let pad_t = 68.0_f32;
@@ -2430,6 +2557,36 @@ pub fn draw_dxf_viewport(
 
     let usable_w = (rect.width() - pad_l - pad_r).max(80.0);
     let usable_h = (rect.height() - pad_t - pad_b).max(80.0);
+    let zoom_pivot = Pos2::new(
+        rect.left() + pad_l + usable_w * 0.5,
+        rect.top() + pad_t + usable_h * 0.5,
+    );
+
+    if response.double_clicked_by(PointerButton::Middle) {
+        vp.reset_camera();
+    }
+
+    if response.hovered() {
+        let scroll = ui.input(|i| i.raw_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            let old_zoom = vp.zoom;
+            let factor = if scroll > 0.0 { 1.14_f32 } else { 1.0 / 1.14_f32 };
+            let new_zoom = (old_zoom * factor).clamp(0.45, 10.0);
+            let ratio = new_zoom / old_zoom;
+            let anchor = response.hover_pos().unwrap_or(zoom_pivot);
+            vp.pan = (anchor - zoom_pivot) * (1.0 - ratio) + vp.pan * ratio;
+            vp.zoom = new_zoom;
+        }
+    }
+
+    let is_panning = response.dragged_by(PointerButton::Middle)
+        || response.dragged_by(PointerButton::Primary)
+        || (ui.input(|i| i.key_down(Key::Space)) && response.dragged());
+    if is_panning {
+        vp.pan += response.drag_delta();
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+
     let base_scale = (usable_w / wx).min(usable_h / wy).max(0.02);
     let scale = base_scale * vp.zoom;
 
@@ -2688,11 +2845,48 @@ pub fn draw_dxf_viewport(
         vp.selected_dxf_entity = vp.hovered_dxf_entity;
     }
 
-    let action = draw_floating_orient_controls(ui, &painter, orient_bar_rect, has_user_transforms);
+    let mut action = draw_floating_orient_controls(ui, &painter, orient_bar_rect, has_user_transforms);
     draw_floating_viewport_controls(ui, &painter, ctrl_bar_rect, vp, false);
 
+    if response.hovered() && !pointer_on_ctrl {
+        ui_kit::set_hint(
+            ui.ctx(),
+            "Kółko: zoom do kursora · ŚPM / przeciągnij: przesuń · Dwuklik ŚPM / F: dopasuj · PPM: menu",
+        );
+    }
+
+    if response.secondary_clicked() && !pointer_on_ctrl {
+        vp.ctx_menu_pos = response.interact_pointer_pos().or(pointer_pos);
+    }
+
+    let mut menu_pos = vp.ctx_menu_pos;
+    let ctx_clone = ui.ctx().clone();
+    show_context_menu(&ctx_clone, "dxf_vp_ppm", &mut menu_pos, |m| {
+        if m.item(Some(Icon::Fit), "Dopasuj widok", "F", true) {
+            vp.reset_camera();
+        }
+        if m.item(Some(Icon::Search), "Powiększenie 100%", "", (vp.zoom - 1.0).abs() > 0.01) {
+            vp.zoom = 1.0;
+            vp.pan = Vec2::ZERO;
+        }
+        m.separator();
+        if m.item(Some(Icon::RotateCw), "Obróć +90°", "", true) {
+            action = ViewportAction::Transform(PanelTransform::Rotate90Plus);
+        }
+        if m.item(Some(Icon::RotateCcw), "Obróć -90°", "", true) {
+            action = ViewportAction::Transform(PanelTransform::Rotate90Minus);
+        }
+        if m.item(Some(Icon::FlipV), "Odwróć stronę (F5/F6)", "", true) {
+            action = ViewportAction::Transform(PanelTransform::FlipUpsideDown);
+        }
+        if m.item(Some(Icon::Reset), "Resetuj orientację", "", has_user_transforms) {
+            action = ViewportAction::ResetTransforms;
+        }
+    });
+    vp.ctx_menu_pos = menu_pos;
+
     // 6. Tooltip encji DXF pod kursorem
-    if !pointer_on_ctrl {
+    if !pointer_on_ctrl && vp.ctx_menu_pos.is_none() {
         if let (Some(pos), Some(e_idx)) = (pointer_pos, vp.hovered_dxf_entity) {
             if let Some(ent) = scene.entities.get(e_idx) {
                 let lyr = ent.layer();

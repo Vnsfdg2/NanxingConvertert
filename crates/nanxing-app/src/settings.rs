@@ -1,4 +1,5 @@
 use crate::theme::*;
+use crate::ui_kit::{Icon, draw_icon};
 use egui::{
     Align, Align2, Color32, FontId, Frame, Id, Key, Label, Layout, Margin, Order, Pos2, Rect,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
@@ -187,11 +188,10 @@ impl SettingsDialogState {
                             ui.painter()
                                 .rect_filled(close_rect, 0.0_f32, SDLG_CLOSE_HOV);
                         }
-                        ui.painter().text(
-                            close_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "✕",
-                            FontId::proportional(12.5_f32),
+                        draw_icon(
+                            ui.painter(),
+                            Icon::Close,
+                            Rect::from_center_size(close_rect.center(), Vec2::new(11.0_f32, 11.0_f32)),
                             if close_resp.hovered() {
                                 Color32::WHITE
                             } else {
@@ -977,11 +977,10 @@ fn reset_btn_22(ui: &mut egui::Ui, enabled: bool, tip: &str) -> bool {
         }
         ui.painter()
             .rect_stroke(rect, 0.0_f32, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "↺",
-            FontId::proportional(12.0_f32),
+        draw_icon(
+            ui.painter(),
+            Icon::Reset,
+            Rect::from_center_size(rect.center(), Vec2::new(12.0_f32, 12.0_f32)),
             fg,
         );
         resp.on_hover_text(tip).clicked()
@@ -995,11 +994,10 @@ fn reset_btn_22(ui: &mut egui::Ui, enabled: bool, tip: &str) -> bool {
             ),
             StrokeKind::Inside,
         );
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "↺",
-            FontId::proportional(12.0_f32),
+        draw_icon(
+            ui.painter(),
+            Icon::Reset,
+            Rect::from_center_size(rect.center(), Vec2::new(12.0_f32, 12.0_f32)),
             Color32::from_rgba_unmultiplied(TX_2.r(), TX_2.g(), TX_2.b(), 65),
         );
         false

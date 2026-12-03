@@ -1,4 +1,5 @@
 use crate::theme::*;
+use crate::ui_kit::{Icon, draw_icon};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Order, Pos2,
     Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Vec2,
@@ -170,11 +171,10 @@ impl MillEditorState {
                         if close_resp.hovered() {
                             ui.painter().rect_filled(close_rect, 0.0_f32, CLOSE_HOV);
                         }
-                        ui.painter().text(
-                            close_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "✕",
-                            FontId::proportional(12.5_f32),
+                        draw_icon(
+                            ui.painter(),
+                            Icon::Close,
+                            Rect::from_center_size(close_rect.center(), Vec2::new(11.0_f32, 11.0_f32)),
                             if close_resp.hovered() {
                                 Color32::WHITE
                             } else {
@@ -404,14 +404,26 @@ fn draw_zoomed_mill_canvas(
     let rect = response.rect;
     painter.rect_filled(rect, 0.0_f32, BG_CANVAS);
 
+    let base_pivot = Pos2::new(rect.center().x, rect.center().y - 10.0);
+    if response.double_clicked_by(egui::PointerButton::Middle) {
+        *zoom = 1.0;
+        *pan = Vec2::ZERO;
+    }
     if response.hovered() {
         let scroll = ui.input(|i| i.raw_scroll_delta.y);
         if scroll.abs() > 0.1 {
+            let old_z = *zoom;
             let factor = if scroll > 0.0 { 1.14_f32 } else { 1.0 / 1.14_f32 };
-            *zoom = (*zoom * factor).clamp(0.45, 8.0);
+            let new_z = (old_z * factor).clamp(0.45, 8.0);
+            let ratio = new_z / old_z;
+            let anchor = response.hover_pos().unwrap_or(base_pivot);
+            *pan = (anchor - base_pivot) * (1.0 - ratio) + (*pan) * ratio;
+            *zoom = new_z;
         }
     }
-    if response.dragged() {
+    if response.dragged_by(egui::PointerButton::Primary)
+        || response.dragged_by(egui::PointerButton::Middle)
+    {
         *pan += response.drag_delta();
     }
 
@@ -1025,12 +1037,13 @@ fn draw_mill_controls_panel(
                     // 2. Kierunek posuwu i zamiana wrzecion
                     section_label(ui, "2. KIERUNEK I WRZECIONO");
                     ui.columns(2, |cols| {
-                        let r1 = toggle_chip_btn(
+                        let r1 = toggle_chip_btn_ico(
                             &mut cols[0],
+                            Some(Icon::FlipH),
                             if cfg.reverse_direction {
-                                "⇄ Kierunek: Odwrócony"
+                                "Kierunek: Odwrócony"
                             } else {
-                                "⇄ Odwróć kierunek"
+                                "Odwróć kierunek"
                             },
                             cfg.reverse_direction,
                         )
@@ -1039,12 +1052,13 @@ fn draw_mill_controls_panel(
                             cfg.reverse_direction = !cfg.reverse_direction;
                         }
 
-                        let r2 = toggle_chip_btn(
+                        let r2 = toggle_chip_btn_ico(
                             &mut cols[1],
+                            Some(Icon::FlipV),
                             if cfg.swap_spindles {
-                                "⇅ Wrzeciona: Zamienione"
+                                "Wrzeciona: Zamienione"
                             } else {
-                                "⇅ Zamień F5 ↔ F6"
+                                "Zamień F5 / F6"
                             },
                             cfg.swap_spindles,
                         )
@@ -1070,19 +1084,25 @@ fn draw_mill_controls_panel(
                         .into_iter()
                         .enumerate()
                         {
-                            if toggle_chip_btn(&mut cols[ci], lbl, cfg.offset_side == side).clicked()
+                            if toggle_chip_btn_ico(&mut cols[ci], None, lbl, cfg.offset_side == side)
+                                .clicked()
                             {
                                 cfg.offset_side = side;
                             }
                         }
                     });
 
-                    let bake_resp = toggle_chip_btn(
+                    let bake_resp = toggle_chip_btn_ico(
                         ui,
-                        if cfg.bake_geometric_offset {
-                            "✓ Korekta przeliczona we współrzędnych X/Y (ToolOffset=\"中\")"
+                        Some(if cfg.bake_geometric_offset {
+                            Icon::Check
                         } else {
-                            "○ Korekta atrybutem maszyny ToolOffset=\"左/右\""
+                            Icon::Circle
+                        }),
+                        if cfg.bake_geometric_offset {
+                            "Korekta przeliczona we współrzędnych X/Y (ToolOffset=\"中\")"
+                        } else {
+                            "Korekta atrybutem maszyny ToolOffset=\"左/右\""
                         },
                         cfg.bake_geometric_offset,
                     );
@@ -1143,8 +1163,9 @@ fn draw_mill_controls_panel(
                             .into_iter()
                             .enumerate()
                             {
-                                if toggle_chip_btn(
+                                if toggle_chip_btn_ico(
                                     &mut cols[ci],
+                                    None,
                                     lbl,
                                     cfg.hog_scrap_to_sawdust == opt_val,
                                 )
@@ -1230,10 +1251,20 @@ fn strategy_choice_row(
         Stroke::new(1.0_f32, bd),
         StrokeKind::Inside,
     );
+    let radio_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 8.0_f32, rect.top() + 6.0_f32),
+        Vec2::new(10.0_f32, 10.0_f32),
+    );
+    draw_icon(
+        ui.painter(),
+        if active { Icon::Dot } else { Icon::Circle },
+        radio_rect,
+        if active { ACC_2 } else { TX_3 },
+    );
     ui.painter().text(
-        Pos2::new(rect.left() + 9.0_f32, rect.top() + 5.0_f32),
+        Pos2::new(rect.left() + 22.0_f32, rect.top() + 5.0_f32),
         Align2::LEFT_TOP,
-        format!("{}  {title}", if active { "●" } else { "○" }),
+        title,
         FontId::proportional(11.0_f32),
         if active { Color32::WHITE } else { TX },
     );
@@ -1247,7 +1278,12 @@ fn strategy_choice_row(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn toggle_chip_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+fn toggle_chip_btn_ico(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    label: &str,
+    active: bool,
+) -> egui::Response {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 25.0_f32), Sense::click());
     let hov = resp.hovered();
@@ -1259,6 +1295,7 @@ fn toggle_chip_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Respon
         BG_0
     };
     let bd = if active { ACC_2 } else if hov { ACC } else { LINE_2 };
+    let fg = if active { Color32::WHITE } else { TX_2 };
     ui.painter().rect_filled(rect, 0.0_f32, fill);
     ui.painter().rect_stroke(
         rect,
@@ -1266,12 +1303,25 @@ fn toggle_chip_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Respon
         Stroke::new(1.0_f32, bd),
         StrokeKind::Inside,
     );
+    let font = FontId::proportional(10.5_f32);
+    let txt_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), fg)
+        .size()
+        .x;
+    let ico_w = if icon.is_some() { 15.0_f32 } else { 0.0_f32 };
+    let mut cx = rect.center().x - (txt_w + ico_w) * 0.5_f32;
+    if let Some(ico) = icon {
+        let ir = Rect::from_min_size(Pos2::new(cx, rect.center().y - 5.5_f32), Vec2::new(11.0_f32, 11.0_f32));
+        draw_icon(ui.painter(), ico, ir, fg);
+        cx += 15.0_f32;
+    }
     ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
+        Pos2::new(cx, rect.center().y),
+        Align2::LEFT_CENTER,
         label,
-        FontId::proportional(10.5_f32),
-        if active { Color32::WHITE } else { TX_2 },
+        font,
+        fg,
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

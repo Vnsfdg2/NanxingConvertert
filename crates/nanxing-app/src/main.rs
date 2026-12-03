@@ -5,6 +5,7 @@ mod mill_dialog;
 mod nesting_ui;
 mod settings;
 mod theme;
+mod ui_kit;
 mod viewport;
 
 use app::NanxingStudioApp;
