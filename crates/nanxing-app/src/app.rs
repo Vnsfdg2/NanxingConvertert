@@ -86,6 +86,8 @@ pub struct NanxingStudioApp {
     active_modal: Option<ActiveModal>,
     pub left_panel_open: bool,
     pub right_panel_open: bool,
+    pub left_panel_width: f32,
+    pub right_panel_width: f32,
     left_panel_ppm: Option<(usize, egui::Pos2)>,
     focus_search_next: bool,
     undo_stack: Vec<UndoSnapshot>,
@@ -126,6 +128,8 @@ impl NanxingStudioApp {
             active_modal: None,
             left_panel_open: true,
             right_panel_open: true,
+            left_panel_width: 288.0,
+            right_panel_width: 400.0,
             left_panel_ppm: None,
             focus_search_next: false,
             undo_stack: Vec::new(),
@@ -1286,13 +1290,15 @@ impl NanxingStudioApp {
             return;
         }
 
-        egui::SidePanel::left("left_panel")
-            .default_width(288.0)
-            .width_range(256.0..=440.0)
-            .resizable(true)
+        let left_w = self.left_panel_width.clamp(256.0, 480.0);
+        let panel_resp = egui::SidePanel::left("left_panel")
+            .exact_width(left_w)
+            .min_width(left_w)
+            .max_width(left_w)
+            .resizable(false)
             .frame(Frame::NONE.fill(BG_1).stroke(Stroke::new(1.0_f32, LINE)))
             .show(ctx, |ui| {
-                let left_w = ui.available_width();
+                ui.set_width(left_w);
                 ui.set_max_width(left_w);
 
                 if self.nesting.mode_active {
@@ -1723,6 +1729,19 @@ impl NanxingStudioApp {
                     });
             });
 
+        let lp_rect = panel_resp.response.rect;
+        draw_panel_resize_handle(
+            ctx,
+            "left_panel_resize_seam",
+            lp_rect.right(),
+            lp_rect.top(),
+            lp_rect.bottom(),
+            &mut self.left_panel_width,
+            288.0,
+            256.0..=480.0,
+            false,
+        );
+
         if let Some((p_idx, pos)) = self.left_panel_ppm {
             let mut open_pos = Some(pos);
             let mut do_toggle_skip = false;
@@ -1818,13 +1837,15 @@ impl NanxingStudioApp {
             return;
         }
 
-        egui::SidePanel::right("right_panel")
-            .default_width(400.0)
-            .width_range(340.0..=560.0)
-            .resizable(true)
+        let right_w = self.right_panel_width.clamp(340.0, 560.0);
+        let panel_resp = egui::SidePanel::right("right_panel")
+            .exact_width(right_w)
+            .min_width(right_w)
+            .max_width(right_w)
+            .resizable(false)
             .frame(Frame::NONE.fill(BG_1).stroke(Stroke::new(1.0_f32, LINE)))
             .show(ctx, |ui| {
-                let right_w = ui.available_width();
+                ui.set_width(right_w);
                 ui.set_max_width(right_w);
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
 
@@ -2897,6 +2918,19 @@ impl NanxingStudioApp {
                     });
                 }
             });
+
+        let rp_rect = panel_resp.response.rect;
+        draw_panel_resize_handle(
+            ctx,
+            "right_panel_resize_seam",
+            rp_rect.left(),
+            rp_rect.top(),
+            rp_rect.bottom(),
+            &mut self.right_panel_width,
+            400.0,
+            340.0..=560.0,
+            true,
+        );
     }
 
     fn draw_center_panel(&mut self, ctx: &egui::Context) {
@@ -3773,6 +3807,54 @@ fn menu_state_row(
         );
     }
     resp.clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_panel_resize_handle(
+    ctx: &egui::Context,
+    id_salt: &str,
+    edge_x: f32,
+    top_y: f32,
+    bottom_y: f32,
+    width: &mut f32,
+    default_w: f32,
+    range: std::ops::RangeInclusive<f32>,
+    invert_delta: bool,
+) {
+    let h = (bottom_y - top_y).max(16.0);
+    let handle_w = 6.0_f32;
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(edge_x - handle_w * 0.5, top_y),
+        Vec2::new(handle_w, h),
+    );
+    egui::Area::new(egui::Id::new(id_salt))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .show(ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(rect.size(), egui::Sense::click_and_drag());
+            let active = resp.hovered() || resp.dragged();
+            if active {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                ui_kit::set_hint(
+                    ctx,
+                    "Przeciągnij krawędź, aby zmienić szerokość panelu · dwuklik = szerokość domyślna",
+                );
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(r.center().x, r.top()),
+                        egui::pos2(r.center().x, r.bottom()),
+                    ],
+                    Stroke::new(2.0_f32, ACC_2),
+                );
+            }
+            if resp.double_clicked() {
+                *width = default_w;
+            } else if resp.dragged() {
+                let dx = resp.drag_delta().x;
+                let delta = if invert_delta { -dx } else { dx };
+                *width = (*width + delta).clamp(*range.start(), *range.end());
+            }
+        });
 }
 
 /// Odwzorowuje indeks operacji z 1. przejścia (`active_pass.scx_program.operations`) na indeks w głównym `panel.operations`

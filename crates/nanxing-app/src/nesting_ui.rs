@@ -1100,7 +1100,7 @@ impl NestingUiState {
                 .map(|d| d.part.quantity)
                 .sum::<usize>();
 
-        let total_area_m2: f64 = (step_panels
+        let raw_area_m2: f64 = (step_panels
             .iter()
             .filter(|p| !p.manual_skip)
             .map(|p| {
@@ -1119,6 +1119,7 @@ impl NestingUiState {
                 .map(|d| d.part.area_mm2 * d.part.quantity as f64)
                 .sum::<f64>())
             * 1e-6;
+        let total_area_m2 = if raw_area_m2 <= 1e-6 { 0.0 } else { raw_area_m2 };
 
         let sheet_cnt = self.result.as_ref().map(|r| r.sheets.len()).unwrap_or(0);
         let avail_stock_cnt = self.stock_sheets.iter().filter(|s| !s.used).count();
@@ -2927,8 +2928,7 @@ impl NestingUiState {
         let center_width = ui.max_rect().width();
         let def_cfg = AppConfig::default();
 
-        // Liczba ustawień zaawansowanych zmienionych względem domyślnych
-        let modified_adv_cnt = count_modified_advanced_params(cfg, &def_cfg);
+        let _ = &def_cfg;
 
         let mut sheet_btn_rect = Rect::NOTHING;
         let mut params_btn_rect = Rect::NOTHING;
@@ -3016,7 +3016,7 @@ impl NestingUiState {
                         0.5,
                         1,
                         "mm",
-                        Some(def_cfg.nest_trim_mm),
+                        None,
                         64.0,
                         H_BAR_CTRL,
                         !self.is_running,
@@ -3034,7 +3034,7 @@ impl NestingUiState {
                             0.5,
                             1,
                             "mm",
-                            Some(def_cfg.nest_kerf_mm),
+                            None,
                             64.0,
                             H_BAR_CTRL,
                             !self.is_running,
@@ -3052,7 +3052,7 @@ impl NestingUiState {
                             1.0,
                             0,
                             "s",
-                            Some(def_cfg.nest_time_secs as f64),
+                            None,
                             56.0,
                             H_BAR_CTRL,
                             !self.is_running,
@@ -3336,7 +3336,7 @@ impl NestingUiState {
                             10.0,
                             0,
                             "mm",
-                            Some(def_cfg.nest_sheet_length),
+                            None,
                             96.0,
                             26.0,
                             true,
@@ -3356,7 +3356,7 @@ impl NestingUiState {
                             10.0,
                             0,
                             "mm",
-                            Some(def_cfg.nest_sheet_width),
+                            None,
                             96.0,
                             26.0,
                             true,
@@ -3389,7 +3389,7 @@ impl NestingUiState {
                             0.5,
                             1,
                             "mm",
-                            Some(def_cfg.nest_kerf_mm),
+                            None,
                             84.0,
                             26.0,
                             !self.is_running,
@@ -3410,7 +3410,7 @@ impl NestingUiState {
                             1.0,
                             0,
                             "s",
-                            Some(def_cfg.nest_time_secs as f64),
+                            None,
                             84.0,
                             26.0,
                             !self.is_running,
@@ -3483,7 +3483,7 @@ impl NestingUiState {
         let cur_drawer_h = full_drawer_h * eased_t;
 
         // Uchwyt wkomponowany w górną krawędź dolnego paska (ponowne kliknięcie zamyka szufladę!)
-        let pull_w = if modified_adv_cnt > 0 { 156.0_f32 } else { 136.0_f32 };
+        let pull_w = 126.0_f32;
         let pull_h = 19.0_f32;
         let pull_rect = Rect::from_center_size(
             Pos2::new(center_left_x + center_width * 0.5, bottom_bar_top_y - 1.0),
@@ -3544,7 +3544,11 @@ impl NestingUiState {
                 p.rect_filled(r, 0.0_f32, bg);
                 p.rect_stroke(r, 0.0_f32, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
 
-                let mut x = r.left() + 10.0;
+                let lbl = "Zaawansowane";
+                let font = FontId::proportional(FS_SM);
+                let txt_w = p.layout_no_wrap(lbl.to_string(), font.clone(), fg).size().x;
+                let content_w = 10.0 + 5.0 + txt_w;
+                let mut x = r.center().x - content_w * 0.5;
                 let cy = r.center().y;
                 let chev_r = Rect::from_min_size(Pos2::new(x, cy - 5.0), Vec2::new(10.0, 10.0));
                 draw_icon(
@@ -3562,22 +3566,10 @@ impl NestingUiState {
                 p.text(
                     Pos2::new(x, cy),
                     Align2::LEFT_CENTER,
-                    "Zaawansowane",
-                    FontId::proportional(FS_SM),
+                    lbl,
+                    font,
                     fg,
                 );
-
-                if modified_adv_cnt > 0 {
-                    let dot_x = r.right() - 22.0;
-                    p.circle_filled(Pos2::new(dot_x, cy), 2.6, WARN);
-                    p.text(
-                        Pos2::new(dot_x + 6.0, cy),
-                        Align2::LEFT_CENTER,
-                        format!("{modified_adv_cnt}"),
-                        FontId::monospace(FS_XS),
-                        WARN,
-                    );
-                }
 
                 if hov {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3953,16 +3945,30 @@ impl NestingUiState {
 
                 Frame::NONE
                     .fill(Color32::from_rgb(18, 20, 23))
-                    .stroke(Stroke::new(1.0_f32, LINE_2))
-                    .inner_margin(Margin::same(12))
+                    .stroke(Stroke::NONE)
+                    .inner_margin(Margin::ZERO)
                     .show(ui, |ui| {
-                        ui.set_width((d_rect.width() - 24.0_f32).max(200.0_f32));
-                        ui.set_height((d_rect.height() - 24.0_f32).max(40.0_f32));
+                        ui.set_width(d_rect.width().max(200.0_f32));
+                        ui.set_height(d_rect.height().max(40.0_f32));
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
 
                         ui.painter().line_segment(
                             [d_rect.left_top(), d_rect.right_top()],
                             Stroke::new(1.5_f32, ACC_2),
                         );
+
+                        let wide = d_rect.width() >= 880.0;
+                        let ncols = if wide { 4 } else { 2 };
+
+                        // Subtelne pionowe linie podziału 1 px między 4 równymi sekcjami (1/4 szerokości każda)
+                        let div_col = Color32::from_rgb(38, 42, 47);
+                        for di in 1..ncols {
+                            let x = d_rect.left() + (d_rect.width() * di as f32 / ncols as f32).round();
+                            ui.painter().line_segment(
+                                [Pos2::new(x, d_rect.top() + 1.5), Pos2::new(x, d_rect.bottom())],
+                                Stroke::new(1.0_f32, div_col),
+                            );
+                        }
 
                         if content_alpha <= 0.02 {
                             return;
@@ -3973,9 +3979,7 @@ impl NestingUiState {
                             .id_salt("nest_adv_drawer_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let wide = d_rect.width() >= 880.0;
-                                let ncols = if wide { 4 } else { 2 };
-
+                                ui.spacing_mut().item_spacing = Vec2::ZERO;
                                 ui.columns(ncols, |cols| {
                                     // ── KARTA 1: OBRÓT I LUSTRO ──
                                     draw_adv_card(
@@ -5736,13 +5740,12 @@ fn draw_adv_card(
     add_contents: impl FnOnce(&mut egui::Ui, &mut bool, bool),
 ) {
     Frame::NONE
-        .fill(BG_1)
-        .stroke(Stroke::new(1.0_f32, LINE_2))
-        .inner_margin(Margin::symmetric(10, 8))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(138.0_f32);
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             let mut master_on = true;
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).size(FS_XS).strong().color(ACC_2));
@@ -5755,7 +5758,6 @@ fn draw_adv_card(
                     master_on = *val;
                 }
             });
-            ui.separator();
             add_contents(ui, changed, master_on);
         });
 }
@@ -5805,7 +5807,7 @@ fn draw_adv_num_row(
                 speed,
                 decimals,
                 unit,
-                Some(default_val),
+                None,
                 82.0,
                 24.0,
                 enabled,
@@ -6217,7 +6219,7 @@ fn draw_nest_part_row_modern(
                         1.0,
                         0,
                         "szt",
-                        Some(1.0),
+                        None,
                         52.0,
                         20.0,
                         true,

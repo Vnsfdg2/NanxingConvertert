@@ -1064,23 +1064,20 @@ pub fn split_button(
     let mut main_resp_opt: Option<Response> = None;
     let mut arrow_rect = Rect::NOTHING;
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let mr = btn(ui, main_spec);
+    let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
+    let draw_arrow = |ui: &mut Ui, is_open: &mut bool| -> Rect {
         let arrow_sense = if menu_enabled {
             Sense::click()
         } else {
             Sense::hover()
         };
         let (ar, aresp) = ui.allocate_exact_size(vec2(24.0, h), arrow_sense);
-        arrow_rect = Rect::from_min_max(mr.rect.min, ar.max);
-
         let hov_t = ui.ctx().animate_bool_with_time(
             pop_id.with("ahov"),
-            menu_enabled && (aresp.hovered() || is_open),
+            menu_enabled && (aresp.hovered() || *is_open),
             0.12,
         );
-        let ((bg0, bd0, fg0), (bg1, bd1, fg1)) = variant_palette(variant, active || is_open);
+        let ((bg0, bd0, fg0), (bg1, bd1, fg1)) = variant_palette(variant, active || *is_open);
         let alpha = if menu_enabled { 1.0 } else { 0.42 };
         let bg = with_alpha(lerp_color(bg0, bg1, hov_t), alpha);
         let bd = with_alpha(lerp_color(bd0, bd1, hov_t), alpha);
@@ -1093,7 +1090,7 @@ pub fn split_button(
             let ir = Rect::from_center_size(ar.center(), vec2(11.0, 11.0));
             draw_icon(
                 p,
-                if is_open {
+                if *is_open {
                     Icon::ChevronUp
                 } else {
                     Icon::ChevronDown
@@ -1107,8 +1104,23 @@ pub fn split_button(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if menu_enabled && aresp.clicked() {
-            is_open = !is_open;
+            *is_open = !*is_open;
         }
+        ar
+    };
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (mr, ar) = if rtl {
+            let ar = draw_arrow(ui, &mut is_open);
+            let mr = btn(ui, main_spec);
+            (mr, ar)
+        } else {
+            let mr = btn(ui, main_spec);
+            let ar = draw_arrow(ui, &mut is_open);
+            (mr, ar)
+        };
+        arrow_rect = mr.rect.union(ar);
         main_resp_opt = Some(mr);
     });
 
