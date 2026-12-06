@@ -1,6 +1,7 @@
 use crate::mill_planner::{MillPass, plan_operation_passes};
 use crate::model::{
-    GrainDirection, Operation, PanelProgram, Point2, groove_uses_saw_blade, tessellate_loop,
+    GrainDirection, Operation, PanelProgram, Point2, groove_uses_saw_blade,
+    rabbet_saw_pass_y_coords, tessellate_loop,
 };
 
 fn xml_escape(s: &str) -> String {
@@ -19,12 +20,6 @@ fn fmt_num(v: f64) -> String {
     } else {
         trimmed.to_string()
     }
-}
-
-/// Formatuje liczbę z przecinkiem dziesiętnym (wymagane przez parser `Type="1002"` w CAM wiertarki Nanxing
-/// na polskim systemie Windows — z kropką CAM zerował `Width="9.8"` oraz `Width="10.15"` na `0`).
-fn fmt_num_comma(v: f64) -> String {
-    fmt_num(v).replace('.', ",")
 }
 
 pub fn render_scx_xml(panel: &PanelProgram) -> String {
@@ -165,9 +160,9 @@ pub fn render_scx_xml_full(
                         fmt_num(*x),
                         fmt_num(*y),
                         fmt_num(*z),
-                        fmt_num_comma(*length),
-                        fmt_num_comma(*width),
-                        fmt_num_comma(*max_depth),
+                        fmt_num(*length),
+                        fmt_num(*width),
+                        fmt_num(*max_depth),
                     ));
                 }
                 Operation::LamelloCabineo {
@@ -222,19 +217,42 @@ pub fn render_scx_xml_full(
                         saw_blade_thickness,
                         max_saw_groove_width,
                     ) {
-                        out.push_str(&format!(
-                            "          <Machining Type=\"4\" IsGenCode=\"2\" Face=\"{}\" X=\"{}\" Y=\"{}\" Z=\"{}\" EndX=\"{}\" EndY=\"{}\" EndZ=\"{}\" Depth=\"{}\" Width=\"{}\" ToolOffset=\"{}\" />\r\n",
-                            face,
-                            fmt_num(*x),
-                            fmt_num(*y),
-                            fmt_num(*z),
-                            fmt_num(*end_x),
-                            fmt_num(*end_y),
-                            fmt_num(*end_z),
-                            fmt_num(*depth),
-                            fmt_num(*width),
-                            xml_escape(tool_offset),
-                        ));
+                        if *is_rabbet {
+                            let pass_ys = rabbet_saw_pass_y_coords(
+                                *y,
+                                *width,
+                                panel.width,
+                                saw_blade_thickness,
+                            );
+                            for py in pass_ys {
+                                out.push_str(&format!(
+                                    "          <Machining Type=\"4\" IsGenCode=\"2\" Face=\"{}\" X=\"{}\" Y=\"{}\" Z=\"{}\" EndX=\"{}\" EndY=\"{}\" EndZ=\"{}\" Depth=\"{}\" Width=\"{}\" ToolOffset=\"中\" />\r\n",
+                                    face,
+                                    fmt_num(*x),
+                                    fmt_num(py),
+                                    fmt_num(*z),
+                                    fmt_num(*end_x),
+                                    fmt_num(py),
+                                    fmt_num(*end_z),
+                                    fmt_num(*depth),
+                                    fmt_num(saw_blade_thickness),
+                                ));
+                            }
+                        } else {
+                            out.push_str(&format!(
+                                "          <Machining Type=\"4\" IsGenCode=\"2\" Face=\"{}\" X=\"{}\" Y=\"{}\" Z=\"{}\" EndX=\"{}\" EndY=\"{}\" EndZ=\"{}\" Depth=\"{}\" Width=\"{}\" ToolOffset=\"{}\" />\r\n",
+                                face,
+                                fmt_num(*x),
+                                fmt_num(*y),
+                                fmt_num(*z),
+                                fmt_num(*end_x),
+                                fmt_num(*end_y),
+                                fmt_num(*end_z),
+                                fmt_num(*depth),
+                                fmt_num(*width),
+                                xml_escape(tool_offset),
+                            ));
+                        }
                     } else {
                         let passes = plan_operation_passes(
                             op,

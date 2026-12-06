@@ -1577,6 +1577,7 @@ mod tests {
             has_asymmetric_ops: false,
             mirror_override: None,
             rotation_90_override: None,
+            edges: crate::model::EdgeBanding::default(),
             scene: DxfScene {
                 width_x: l,
                 height_y: w,
@@ -1757,6 +1758,7 @@ mod tests {
             has_asymmetric_ops: false,
             mirror_override: None,
             rotation_90_override: None,
+            edges: crate::model::EdgeBanding::default(),
         }
     }
 

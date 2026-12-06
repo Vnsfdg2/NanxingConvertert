@@ -30,21 +30,8 @@ pub enum ViewportAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
-    XRay,
-    TopF5,
-    BottomF6,
+    Cad,
     Dxf2D,
-}
-
-impl ViewMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::XRay => "X-Ray",
-            Self::TopF5 => "Góra",
-            Self::BottomF6 => "Dół",
-            Self::Dxf2D => "Podgląd DXF",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +61,7 @@ impl Default for ViewportState {
         Self {
             zoom: 1.0,
             pan: Vec2::ZERO,
-            view_mode: ViewMode::XRay,
+            view_mode: ViewMode::Cad,
             show_grid: true,
             cursor_mm: None,
             hovered_op: None,
@@ -140,7 +127,7 @@ pub fn draw_cad_viewport(
     let pad_l = 74.0_f32;
     let pad_r = 74.0_f32;
     let pad_t = 68.0_f32;
-    let pad_b = 72.0_f32;
+    let pad_b = if is_upside_down_side { 88.0_f32 } else { 72.0_f32 };
     let ex_t = 68.0_f32;
     let ex_r = (cfg.pin_dx_mm as f32 + cfg.pin_dia_mm as f32 * 0.5).max(20.0) + 12.0;
 
@@ -213,28 +200,17 @@ pub fn draw_cad_viewport(
         Pos2::new(ox_right, oy_bottom),
     );
 
-    // 2. Realny kontur <Outline> formatki (albo prostokąt L×W) — subtelne, czytelne rozróżnienie stron bez przysłaniania otworów
-    let is_back_view = vp.view_mode == ViewMode::BottomF6;
-    let (board_fill, board_stroke) = match (is_upside_down_side, is_back_view) {
-        (false, false) => (
+    // 2. Realny kontur <Outline> formatki (albo prostokąt L×W) — gdy program jest odwrócony, turkusowe oznaczenie bez kreskowania
+    let (board_fill, board_stroke) = if is_upside_down_side {
+        (
+            Color32::from_rgb(16, 30, 31),
+            Stroke::new(1.8_f32, Color32::from_rgb(56, 198, 182)),
+        )
+    } else {
+        (
             Color32::from_rgb(22, 25, 28),
             Stroke::new(1.1_f32, Color32::from_rgb(64, 72, 80)),
-        ),
-        (true, false) => (
-            // Odwrócona formatka do góry nogami (lub Program 2 _STR2): stonowany ciepły brąz + delikatna bursztynowa ramka
-            Color32::from_rgb(30, 24, 19),
-            Stroke::new(1.5_f32, Color32::from_rgb(178, 122, 52)),
-        ),
-        (false, true) => (
-            // Widok od tyłu / spodu (klawisz 3) dla strony głównej: stonowany ciemny granat-indygo
-            Color32::from_rgb(21, 22, 34),
-            Stroke::new(1.5_f32, Color32::from_rgb(114, 108, 196)),
-        ),
-        (true, true) => (
-            // Widok od tyłu na formatce obróconej do góry nogami: stonowany ciemny morski
-            Color32::from_rgb(18, 29, 30),
-            Stroke::new(1.5_f32, Color32::from_rgb(62, 164, 148)),
-        ),
+        )
     };
 
     if panel.outline.len() >= 3 {
@@ -254,29 +230,10 @@ pub fn draw_cad_viewport(
         painter.rect_stroke(board_rect, 0.0_f32, board_stroke, StrokeKind::Outside);
     }
 
-    // Subtelny deseń odróżniający stronę odwróconą (+45°) oraz podgląd od tyłu (-45°) — niska intensywność, nie przysłania otworów
-    let clipped_board = painter.with_clip_rect(board_rect.intersect(rect));
     if is_upside_down_side {
-        let hatch_col = if is_back_view {
-            Color32::from_rgba_unmultiplied(68, 192, 172, 10)
-        } else {
-            Color32::from_rgba_unmultiplied(214, 146, 56, 11)
-        };
-        draw_diagonal_hatch(&clipped_board, board_rect, 26.0, hatch_col);
-    }
-    if is_back_view {
-        let rev_col = if is_upside_down_side {
-            Color32::from_rgba_unmultiplied(214, 152, 62, 10)
-        } else {
-            Color32::from_rgba_unmultiplied(136, 128, 222, 12)
-        };
-        draw_reverse_diagonal_hatch(&clipped_board, board_rect, 26.0, rev_col);
-    }
-    if is_upside_down_side || is_back_view {
         let inner_r = board_rect.shrink(4.0);
         if inner_r.width() > 16.0 && inner_r.height() > 16.0 {
-            let bc = board_stroke.color;
-            let dash_col = Color32::from_rgba_unmultiplied(bc.r(), bc.g(), bc.b(), 52);
+            let dash_col = Color32::from_rgba_unmultiplied(56, 198, 182, 85);
             let corners = [
                 inner_r.left_top(),
                 inner_r.right_top(),
@@ -387,18 +344,46 @@ pub fn draw_cad_viewport(
         );
     }
 
-    // 4. Wymiary X / Y
+    // 4. Wymiary X / Y + napis pod formatką dla drugiej strony
     draw_dimensions(&painter, panel, board_rect);
+    if is_upside_down_side {
+        let side_txt = if is_second_pass {
+            "DRUGA STRONA FORMATKI (_STR2)"
+        } else {
+            "DRUGA STRONA FORMATKI"
+        };
+        let turq = Color32::from_rgb(72, 214, 198);
+        let galley = painter.layout_no_wrap(
+            side_txt.to_string(),
+            FontId::monospace(11.0_f32),
+            turq,
+        );
+        let badge_center = Pos2::new(board_rect.center().x, board_rect.bottom() + 72.0);
+        let badge_rect = Rect::from_center_size(badge_center, galley.size() + Vec2::new(14.0, 6.0));
+        painter.rect_filled(badge_rect, 0.0_f32, Color32::from_rgb(14, 34, 35));
+        painter.rect_stroke(
+            badge_rect,
+            0.0_f32,
+            Stroke::new(1.0_f32, Color32::from_rgb(56, 198, 182)),
+            StrokeKind::Inside,
+        );
+        painter.galley(
+            Pos2::new(
+                badge_center.x - galley.size().x * 0.5,
+                badge_center.y - galley.size().y * 0.5,
+            ),
+            galley,
+            turq,
+        );
+    }
 
-    // 4b. Półprzezroczyste duchy operacji z drugiej strony / drugiego programu (widoczne w X-Ray oraz w podglądzie Dół F6)
-    if vp.view_mode != ViewMode::TopF5 {
-        for gop in ghost_ops {
-            let gkind = LayerKind::of_op(gop);
-            if !vp.is_layer_visible(gkind) {
-                continue;
-            }
-            draw_ghost_operation(&painter, gop, panel, scale, &sx, &sy);
+    // 4b. Półprzezroczyste duchy operacji z drugiej strony / drugiego programu
+    for gop in ghost_ops {
+        let gkind = LayerKind::of_op(gop);
+        if !vp.is_layer_visible(gkind) {
+            continue;
         }
+        draw_ghost_operation(&painter, gop, panel, scale, &sx, &sy);
     }
 
     // 5. Wykryte operacje B-Rep (wiercenia, Lamello P14, nuty)
@@ -417,28 +402,10 @@ pub fn draw_cad_viewport(
             | Operation::MillPocket { face, .. } => *face,
             Operation::ContourCut { .. } => 5,
         };
-        let op_is_through = matches!(
-            op,
-            Operation::VerticalDrill {
-                is_through: true,
-                ..
-            } | Operation::MillPocket {
-                is_through: true,
-                ..
-            } | Operation::ContourCut { .. }
-        );
-        if !op_is_through {
-            if vp.view_mode == ViewMode::TopF5 && op_face == 6 {
-                continue;
-            }
-            if vp.view_mode == ViewMode::BottomF6 && op_face == 5 {
-                continue;
-            }
-        }
 
         let is_sel = *selection == Some(Selection::Op(idx));
         let col = kind.color();
-        let is_ghost = vp.view_mode == ViewMode::XRay && op_face == 6;
+        let is_ghost = op_face == 6;
 
         let hit_rect = match op {
             Operation::VerticalDrill {
@@ -453,7 +420,7 @@ pub fn draw_cad_viewport(
                 let r_mm = (*diameter as f32) * 0.5;
                 let r = (r_mm * scale).max(1.2_f32);
                 let is_lamello_imbus = !*is_through
-                    && *face == 5
+                    && (*face == 5 || *face == 6)
                     && is_edge_lamello_key_hole(panel, *x, *y, *diameter);
 
                 if is_lamello_imbus {
@@ -1130,8 +1097,12 @@ pub fn draw_cad_viewport(
         FontId::monospace(11.5_f32),
         TX,
     );
-    let flip_tag = if panel.flipped_top_bottom {
-        " (auto-obrót 180° Y)"
+    let side_tag = if is_upside_down_side {
+        if is_second_pass {
+            "  ·  Druga strona (_STR2)"
+        } else {
+            "  ·  Druga strona"
+        }
     } else {
         ""
     };
@@ -1139,17 +1110,19 @@ pub fn draw_cad_viewport(
         ovl_pos + Vec2::new(0.0, 16.0),
         Align2::LEFT_TOP,
         format!(
-            "{} × {} × {} mm  ·  Widok: {}{}",
+            "{} × {} × {} mm{}",
             format_num(panel.length),
             format_num(panel.width),
             format_num(panel.thickness),
-            vp.view_mode.label(),
-            flip_tag
+            side_tag
         ),
         FontId::monospace(10.5_f32),
-        TX_2,
+        if is_upside_down_side {
+            Color32::from_rgb(72, 214, 198)
+        } else {
+            TX_2
+        },
     );
-    let _ = is_second_pass;
     if manual_skip {
         painter.text(
             ovl_pos + Vec2::new(0.0, 32.0),
@@ -1161,7 +1134,18 @@ pub fn draw_cad_viewport(
     }
 
     // 11a. Pływające przyciski obracania i odbijania w prawym górnym rogu wzdłuż prawej krawędzi
-    let mut action = draw_floating_orient_controls(ui, &painter, orient_bar_rect, has_user_transforms);
+    let has_lamello_p14 = panel
+        .operations
+        .iter()
+        .chain(ghost_ops.iter())
+        .any(|op| matches!(op, Operation::LamelloP14 { .. }));
+    let mut action = draw_floating_orient_controls(
+        ui,
+        &painter,
+        orient_bar_rect,
+        has_user_transforms,
+        has_lamello_p14,
+    );
     if matches!(action, ViewportAction::None) {
         if let Some(ed_idx) = click_mill_editor_op {
             action = ViewportAction::OpenMillEditor(ed_idx);
@@ -1271,6 +1255,7 @@ fn draw_floating_orient_controls(
     painter: &egui::Painter,
     bar_rect: Rect,
     has_user_transforms: bool,
+    has_lamello_p14: bool,
 ) -> ViewportAction {
     let mut action = ViewportAction::None;
     let btn_w = bar_rect.width();
@@ -1311,13 +1296,23 @@ fn draw_floating_orient_controls(
             Vec2::new(btn_w, btn_h),
         );
         let is_reset = xf_opt.is_none();
-        let enabled = !is_reset || has_user_transforms;
+        let is_mirror = matches!(
+            xf_opt,
+            Some(PanelTransform::MirrorTopBottom | PanelTransform::MirrorLeftRight)
+        );
+        let mirror_blocked = is_mirror && has_lamello_p14;
+        let enabled = (!is_reset || has_user_transforms) && !mirror_blocked;
 
         let mut resp = ui.interact(r, egui::Id::new(("vp_orient_btn", idx)), Sense::click());
         if enabled {
             resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         }
-        resp = resp.on_hover_text(*tip);
+        let eff_tip = if mirror_blocked {
+            "Zablokowane: formatka zawiera gniazda Lamello P14 (odbicie lustrzane jest niedozwolone)"
+        } else {
+            *tip
+        };
+        resp = resp.on_hover_text(eff_tip);
 
         let down = enabled && resp.is_pointer_button_down_on();
         let hov = enabled && resp.hovered();
@@ -1751,22 +1746,6 @@ fn draw_diagonal_hatch(painter: &egui::Painter, rect: Rect, step: f32, col: Colo
         let y2 = rect.bottom().min(rect.top() + (rect.right() - (rect.left() + d)));
         let x2 = rect.left() + d + (y2 - rect.top());
         if x1 <= rect.right() && y1 <= rect.bottom() && x2 >= rect.left() && y2 >= rect.top() {
-            painter.line_segment([Pos2::new(x1, y1), Pos2::new(x2, y2)], stroke);
-        }
-        d += step;
-    }
-}
-
-fn draw_reverse_diagonal_hatch(painter: &egui::Painter, rect: Rect, step: f32, col: Color32) {
-    let stroke = Stroke::new(1.0_f32, col);
-    let mut d = 0.0_f32;
-    let max_d = rect.width() + rect.height();
-    while d < max_d {
-        let x1 = (rect.left() + d).min(rect.right());
-        let y1 = rect.top() + (d - (x1 - rect.left()));
-        let y2 = rect.bottom().min(rect.top() + d);
-        let x2 = rect.left() + (d - (y2 - rect.top()));
-        if x2 <= rect.right() && y1 <= rect.bottom() && x1 >= rect.left() && y2 >= rect.top() {
             painter.line_segment([Pos2::new(x1, y1), Pos2::new(x2, y2)], stroke);
         }
         d += step;
@@ -2536,6 +2515,7 @@ pub fn draw_dxf_viewport(
     vp: &mut ViewportState,
     external_hover_layer: Option<&str>,
     has_user_transforms: bool,
+    has_lamello_p14: bool,
     manual_skip: bool,
 ) -> ViewportAction {
     let available = ui.available_rect_before_wrap();
@@ -2845,7 +2825,13 @@ pub fn draw_dxf_viewport(
         vp.selected_dxf_entity = vp.hovered_dxf_entity;
     }
 
-    let mut action = draw_floating_orient_controls(ui, &painter, orient_bar_rect, has_user_transforms);
+    let mut action = draw_floating_orient_controls(
+        ui,
+        &painter,
+        orient_bar_rect,
+        has_user_transforms,
+        has_lamello_p14,
+    );
     draw_floating_viewport_controls(ui, &painter, ctrl_bar_rect, vp, false);
 
     if response.hovered() && !pointer_on_ctrl {

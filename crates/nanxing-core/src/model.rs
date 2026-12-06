@@ -459,10 +459,53 @@ pub fn groove_uses_saw_blade(
     true
 }
 
-/// Szacowana liczba przejść tarczy `4 mm` dla nutowania / wręgu wykonywanego piłą (`1..=3`).
+/// Szacowana liczba przejść tarczy `4 mm` dla nutowania wewnętrznego wykonywanego piłą (`1..=3`).
 pub fn groove_saw_passes(width: f64, saw_thickness: f64) -> usize {
     let blade = saw_thickness.max(1.0);
     ((width - 0.05) / blade).ceil().max(1.0) as usize
+}
+
+/// Wylicza kolejne pozycje środka tarczy (odległość od zewnętrznej krawędzi formatki w mm)
+/// dla wieloprzejściowego nutowania wręgu tarczą:
+/// - pierwsze przejście ma `1 mm` szerokości tarczy poza formatką (`c_first = B/2 - 1`),
+/// - kolejne przejścia dodawane są z `1 mm` zakładką (`krok = B - 1`),
+/// - ostatnie przejście domyka dokładnie pełną szerokość wręgu (`c_final = W - B/2`).
+pub fn rabbet_saw_pass_offsets_from_edge(rabbet_width: f64, saw_thickness: f64) -> Vec<f64> {
+    let b = saw_thickness.max(0.5);
+    let overhang = 1.0_f64.min(b * 0.45);
+    let overlap = 1.0_f64.min(b * 0.45);
+    let step = (b - overlap).max(0.5);
+
+    let c_first = b * 0.5 - overhang;
+    let c_final = rabbet_width - b * 0.5;
+    if c_final <= c_first + 0.05 {
+        return vec![c_final];
+    }
+
+    let mut out = vec![c_first];
+    let mut cur = c_first;
+    while cur + step < c_final - 0.05 {
+        cur += step;
+        out.push(cur);
+    }
+    out.push(c_final);
+    out
+}
+
+/// Przelicza pozycje środka tarczy z `rabbet_saw_pass_offsets_from_edge` na współrzędne `Y` w układzie formatki
+/// (dla wręgu przy dolnej krawędzi `Y = panel_width` oraz przy górnej krawędzi `Y = 0`).
+pub fn rabbet_saw_pass_y_coords(
+    groove_center_y: f64,
+    rabbet_width: f64,
+    panel_width: f64,
+    saw_thickness: f64,
+) -> Vec<f64> {
+    let offsets = rabbet_saw_pass_offsets_from_edge(rabbet_width, saw_thickness);
+    let on_bottom_edge = groove_center_y > panel_width * 0.5;
+    offsets
+        .into_iter()
+        .map(|d| if on_bottom_edge { panel_width - d } else { d })
+        .collect()
 }
 
 #[derive(Debug, Clone)]

@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::csv_viewer::{CsvViewerAction, CsvViewerModal};
 use crate::mill_dialog::{MillEditorAction, MillEditorState};
 use crate::nesting_ui::{NestUndoPayload, NestingUiState};
 use crate::settings::{SettingsAction, SettingsCategory, SettingsDialogState};
@@ -22,11 +23,11 @@ use nanxing_core::mill_planner::{
 };
 use nanxing_core::model::{
     GrainDirection, Operation, PanelProgram, groove_can_use_saw_width, groove_saw_passes,
-    groove_uses_saw_blade, tessellate_loop,
+    groove_uses_saw_blade, rabbet_saw_pass_offsets_from_edge, tessellate_loop,
 };
 use nanxing_core::scx_writer::render_scx_xml_full;
 use nanxing_core::transforms::{
-    PanelTransform, build_scx_passes, ensure_saw_grooves_on_top, format_transforms_chip,
+    PanelTransform, build_scx_passes, ensure_saw_grooves_on_top_with_steps, format_transforms_chip,
     has_dual_scx_passes_with_saw, recompute_panel_warnings,
 };
 use nanxing_core::{
@@ -77,6 +78,7 @@ pub struct NanxingStudioApp {
     pub cfg: AppConfig,
     pub settings_dlg: SettingsDialogState,
     pub mill_dlg: MillEditorState,
+    pub csv_viewer: CsvViewerModal,
     pub nesting: NestingUiState,
     pub panels: Vec<LoadedStepPanel>,
     pub selected_idx: usize,
@@ -123,6 +125,7 @@ impl NanxingStudioApp {
             cfg,
             settings_dlg: SettingsDialogState::default(),
             mill_dlg: MillEditorState::default(),
+            csv_viewer: CsvViewerModal::default(),
             nesting: NestingUiState::default(),
             panels: Vec::new(),
             selected_idx: 0,
@@ -416,6 +419,16 @@ impl NanxingStudioApp {
         match self.attach_csv_file(file) {
             Ok(msg) => self.set_status(msg),
             Err(err) => self.set_status(format!("Błąd CSV: {err}")),
+        }
+    }
+
+    fn open_csv_viewer(&mut self) {
+        let Some(path) = self.nesting.loaded_csv_path.clone() else {
+            self.set_status("Najpierw wczytaj plik CSV zamówienia (Ctrl+L)");
+            return;
+        };
+        if let Err(err) = self.csv_viewer.open_file(&path) {
+            self.set_status(format!("Błąd podglądu CSV: {err}"));
         }
     }
 
@@ -726,7 +739,7 @@ impl NanxingStudioApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.settings_dlg.open || self.mill_dlg.is_open() {
+        if self.settings_dlg.open || self.mill_dlg.is_open() || self.csv_viewer.open {
             return;
         }
 
@@ -796,14 +809,11 @@ impl NanxingStudioApp {
                     }
                 } else if i.key_pressed(Key::Num1) {
                     self.nesting.mode_active = false;
-                    self.viewport.view_mode = ViewMode::XRay;
+                    self.viewport.view_mode = ViewMode::Cad;
+                    if self.bottom_tab == BottomTab::DxfLayers {
+                        self.bottom_tab = BottomTab::Operations;
+                    }
                 } else if i.key_pressed(Key::Num2) {
-                    self.nesting.mode_active = false;
-                    self.viewport.view_mode = ViewMode::TopF5;
-                } else if i.key_pressed(Key::Num3) {
-                    self.nesting.mode_active = false;
-                    self.viewport.view_mode = ViewMode::BottomF6;
-                } else if i.key_pressed(Key::Num4) {
                     self.nesting.mode_active = false;
                     self.viewport.view_mode = ViewMode::Dxf2D;
                     if self.bottom_tab == BottomTab::Operations {
@@ -846,7 +856,9 @@ impl eframe::App for NanxingStudioApp {
             self.set_status(nest_msg);
         }
         if self.nesting.is_running {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else if self.nesting.is_in_finish_hold() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
 
         let desired_title = if self.active_folder_path.is_empty()
@@ -895,6 +907,47 @@ impl eframe::App for NanxingStudioApp {
             }
         }
 
+        match self.csv_viewer.draw(ctx) {
+            CsvViewerAction::SavedCurrent(path) => {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("plik.csv")
+                    .to_string();
+                if !self.panels.is_empty() {
+                    let mut programs: Vec<PanelProgram> =
+                        self.panels.iter().map(|p| p.program.clone()).collect();
+                    match apply_csv_edges_from_file(&path, &mut programs) {
+                        Ok(matched) => {
+                            for (dst, prog) in self.panels.iter_mut().zip(programs.into_iter()) {
+                                for face in 1u8..=4u8 {
+                                    if !dst.edge_manual[(face - 1) as usize] {
+                                        dst.program.edges.set(face, prog.edges.get(face));
+                                    }
+                                }
+                            }
+                            self.csv_matched_panels = matched;
+                            self.set_status(format!(
+                                "Zapisano CSV {fname} i odświeżono obrzeża ({matched}/{} formatek)",
+                                self.panels.len()
+                            ));
+                        }
+                        Err(e) => self.set_status(format!("Zapisano {fname}, ale błąd odświeżania obrzeży: {e}")),
+                    }
+                } else {
+                    self.set_status(format!("Zapisano zmiany w pliku CSV: {fname}"));
+                }
+            }
+            CsvViewerAction::ExportedAs(path) => {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("plik.csv");
+                self.set_status(format!("Wyeksportowano CSV do: {fname}"));
+            }
+            CsvViewerAction::None => {}
+        }
+
         match self.settings_dlg.draw(ctx, &mut self.cfg) {
             SettingsAction::ChangedLive => {
                 self.redetect_all();
@@ -926,6 +979,7 @@ impl NanxingStudioApp {
         let mut act_open_dxf_files = false;
         let mut act_open_dxf_dir = false;
         let mut act_open_csv = false;
+        let mut act_preview_csv = false;
         let mut act_clear_csv = false;
         let mut act_export: Option<ExportModalKind> = None;
         let mut act_close_app = false;
@@ -1038,16 +1092,10 @@ impl NanxingStudioApp {
                                     }
                                 });
                                 m.submenu_item("widok", Some(Icon::Eye), "Widok", "", "", 224.0, |s| {
-                                    if s.check_item(!in_nest && view_m == ViewMode::XRay, "X-Ray", "1", true) {
-                                        act_set_view = Some(ViewMode::XRay);
+                                    if s.check_item(!in_nest && view_m == ViewMode::Cad, "Wiertarka (SCX)", "1", true) {
+                                        act_set_view = Some(ViewMode::Cad);
                                     }
-                                    if s.check_item(!in_nest && view_m == ViewMode::TopF5, "Góra", "2", true) {
-                                        act_set_view = Some(ViewMode::TopF5);
-                                    }
-                                    if s.check_item(!in_nest && view_m == ViewMode::BottomF6, "Dół", "3", true) {
-                                        act_set_view = Some(ViewMode::BottomF6);
-                                    }
-                                    if s.check_item(!in_nest && view_m == ViewMode::Dxf2D, "Podgląd 2D DXF", "4", true) {
+                                    if s.check_item(!in_nest && view_m == ViewMode::Dxf2D, "Podgląd 2D DXF", "2", true) {
                                         act_set_view = Some(ViewMode::Dxf2D);
                                     }
                                     if s.check_item(in_nest, "Rozkrój / Nesting 2D", "Ctrl+Tab", true) {
@@ -1207,7 +1255,7 @@ impl NanxingStudioApp {
                             ui_kit::set_hint(
                                 ctx,
                                 format!(
-                                    "CSV zamówienia wczytany ({} z {} formatek) · Klik: menu (wczytaj inny, usuń)",
+                                    "CSV zamówienia wczytany ({} z {} formatek) · Klik: menu (podgląd/edycja, wczytaj inny, usuń)",
                                     self.csv_matched_panels,
                                     self.panels.len()
                                 ),
@@ -1234,6 +1282,9 @@ impl NanxingStudioApp {
                             238.0,
                             |m| {
                                 if has_csv {
+                                    if m.item(Some(Icon::Eye), "Podgląd i edycja CSV…", "", true) {
+                                        act_preview_csv = true;
+                                    }
                                     if m.item(Some(Icon::Csv), "Wczytaj inny plik…", "Ctrl+L", true) {
                                         act_open_csv = true;
                                     }
@@ -1246,6 +1297,7 @@ impl NanxingStudioApp {
                                     if m.item(Some(Icon::Csv), "Wczytaj CSV zamówienia…", "Ctrl+L", true) {
                                         act_open_csv = true;
                                     }
+                                    m.item(Some(Icon::Eye), "Podgląd i edycja CSV…", "", false);
                                     m.danger_item(Some(Icon::Close), "Usuń CSV z projektu", "", false);
                                 }
                             },
@@ -1443,7 +1495,7 @@ impl NanxingStudioApp {
                             .clicked()
                             {
                                 act_set_view = Some(if in_dxf {
-                                    ViewMode::XRay
+                                    ViewMode::Cad
                                 } else {
                                     ViewMode::Dxf2D
                                 });
@@ -1474,6 +1526,9 @@ impl NanxingStudioApp {
         }
         if act_open_csv {
             self.open_csv_edges_dialog();
+        }
+        if act_preview_csv {
+            self.open_csv_viewer();
         }
         if act_clear_csv {
             self.clear_csv_from_project();
@@ -1558,12 +1613,20 @@ impl NanxingStudioApp {
             let conv_opts = self.cfg.to_convert_options();
             let passes = build_scx_passes(&loaded.program, &conv_opts);
             let pass_idx = self.active_scx_pass.min(passes.len().saturating_sub(1));
-            let prog = &passes[pass_idx].scx_program;
+            let active_pass = &passes[pass_idx];
+            let prog = &active_pass.scx_program;
+            let is_sec = active_pass.is_second_side_pass;
             let edges_on = [
-                loaded.program.edges.get(1) > 0.01,
-                loaded.program.edges.get(2) > 0.01,
-                loaded.program.edges.get(3) > 0.01,
-                loaded.program.edges.get(4) > 0.01,
+                prog.edges.get(1) > 0.01,
+                prog.edges.get(2) > 0.01,
+                prog.edges.get(3) > 0.01,
+                prog.edges.get(4) > 0.01,
+            ];
+            let edge_manual_mapped = [
+                loaded.edge_manual[(map_pass_edge_face(&loaded.program, is_sec, 1) - 1) as usize],
+                loaded.edge_manual[(map_pass_edge_face(&loaded.program, is_sec, 2) - 1) as usize],
+                loaded.edge_manual[(map_pass_edge_face(&loaded.program, is_sec, 3) - 1) as usize],
+                loaded.edge_manual[(map_pass_edge_face(&loaded.program, is_sec, 4) - 1) as usize],
             ];
             let cur_grain = if self.cfg.dxf_hide_grain_arrow {
                 GrainDirection::None
@@ -1575,8 +1638,9 @@ impl NanxingStudioApp {
                 prog.width,
                 prog.thickness,
                 edges_on,
-                loaded.edge_manual,
+                edge_manual_mapped,
                 cur_grain,
+                is_sec,
             )
         });
 
@@ -1592,8 +1656,8 @@ impl NanxingStudioApp {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0_f32;
 
-                    // ── Lewa strona: Gabaryty + zestaw aktywnych ikon + kompaktowe obrzeża (bez grubości) ──
-                    if let Some((len, wid, thk, edges_on, edge_manual, cur_grain)) = active_info {
+                    // ── Lewa strona: Gabaryty + kompaktowe obrzeża (bez grubości) ──
+                    if let Some((len, wid, thk, edges_on, edge_manual, cur_grain, _is_sec)) = active_info {
                         // 1. Wielkość formatki (kompaktowy chip monospace)
                         let dim_txt = format!(
                             "{} × {} × {} mm",
@@ -1637,34 +1701,7 @@ impl NanxingStudioApp {
                         ui.painter().rect_filled(s1, 0.0_f32, LINE_2);
 
                         if !is_dxf {
-                            // 2. Zestaw aktywnych ikon widoku (X-Ray | Góra | Dół)
-                            let cur_vm = self.viewport.view_mode;
-                            ui.scope(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0_f32;
-                                for (id_s, lbl, vm, key_h) in [
-                                    ("bb_vm_xray", "X-Ray", ViewMode::XRay, "Widok X-Ray (klawisz 1)"),
-                                    ("bb_vm_top", "Góra", ViewMode::TopF5, "Widok od góry F5 (klawisz 2)"),
-                                    ("bb_vm_bot", "Dół", ViewMode::BottomF6, "Widok od dołu F6 (klawisz 3)"),
-                                ] {
-                                    if btn(
-                                        ui,
-                                        BtnSpec::new(id_s, lbl)
-                                            .height(30.0)
-                                            .active(cur_vm == vm)
-                                            .hint(key_h),
-                                    )
-                                    .clicked()
-                                    {
-                                        self.viewport.view_mode = vm;
-                                    }
-                                }
-                            });
-
-                            // Separator 1×22
-                            let (s2, _) = ui.allocate_exact_size(Vec2::new(1.0, 22.0), egui::Sense::hover());
-                            ui.painter().rect_filled(s2, 0.0_f32, LINE_2);
-
-                            // 3. Kompaktowe przyciski obrzeża (WŁ/WYŁ bez podziału na grubość)
+                            // 2. Kompaktowe przyciski obrzeża (WŁ/WYŁ bez podziału na grubość)
                             ui.scope(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0_f32;
                                 for (face, short_lbl, full_lbl, m_idx) in [
@@ -1827,15 +1864,27 @@ impl NanxingStudioApp {
                 });
             });
 
-        if let Some((face, m_idx)) = toggle_edge_opt {
+        if let Some((face, _m_idx)) = toggle_edge_opt {
+            self.push_undo(format!("obrzeże F{face}"));
+            let is_sec = self
+                .panels
+                .get(self.selected_idx)
+                .map(|p| {
+                    let passes = build_scx_passes(&p.program, &self.cfg.to_convert_options());
+                    let pi = self.active_scx_pass.min(passes.len().saturating_sub(1));
+                    passes[pi].is_second_side_pass
+                })
+                .unwrap_or(false);
             if let Some(panel) = self.panels.get_mut(self.selected_idx) {
-                let cur = panel.program.edges.get(face);
-                panel.program.edges.set(face, if cur > 0.01 { 0.0 } else { 1.0 });
-                panel.edge_manual[m_idx] = true;
+                let real_face = map_pass_edge_face(&panel.program, is_sec, face);
+                let cur = panel.program.edges.get(real_face);
+                panel.program.edges.set(real_face, if cur > 0.01 { 0.0 } else { 0.8 });
+                panel.edge_manual[(real_face - 1) as usize] = true;
                 self.selection = Some(Selection::Edge(face));
             }
         }
         if let Some(ng) = new_grain_opt {
+            self.push_undo("kierunek usłojenia");
             if ng != GrainDirection::None && self.cfg.dxf_hide_grain_arrow {
                 self.cfg.dxf_hide_grain_arrow = false;
                 cfg_changed = true;
@@ -1869,20 +1918,44 @@ impl NanxingStudioApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let status_max_w = (ui.available_width() * 0.44).max(160.0);
+                    let status_max_w = (ui.available_width() * 0.56).max(160.0);
                     ui.allocate_ui_with_layout(
                         Vec2::new(status_max_w, 18.0),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&self.status_msg)
-                                        .monospace()
-                                        .size(FS_SM)
-                                        .color(if self.status_highlight { ACC_2 } else { TX }),
-                                )
-                                .truncate(),
-                            );
+                            if self.nesting.mode_active && self.nesting.is_running {
+                                let (sp_r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
+                                ui_kit::draw_spinner(
+                                    ui.painter(),
+                                    sp_r.center(),
+                                    4.5,
+                                    1.4,
+                                    WARN,
+                                    ctx.input(|i| i.time),
+                                );
+                                ui.add_space(4.0);
+                                let line = self.nesting.current_status_line();
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line)
+                                            .monospace()
+                                            .size(FS_SM)
+                                            .color(WARN),
+                                    )
+                                    .truncate(),
+                                );
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&self.status_msg)
+                                            .monospace()
+                                            .size(FS_SM)
+                                            .color(if self.status_highlight { ACC_2 } else { TX }),
+                                    )
+                                    .truncate(),
+                                );
+                            }
                         },
                     );
 
@@ -2791,10 +2864,18 @@ impl NanxingStudioApp {
                                                         self.cfg.saw_blade_thickness,
                                                         self.cfg.max_saw_groove_width,
                                                     );
-                                                    let passes_n = groove_saw_passes(
-                                                        *width,
-                                                        self.cfg.saw_blade_thickness,
-                                                    );
+                                                    let passes_n = if *is_rabbet {
+                                                        rabbet_saw_pass_offsets_from_edge(
+                                                            *width,
+                                                            self.cfg.saw_blade_thickness,
+                                                        )
+                                                        .len()
+                                                    } else {
+                                                        groove_saw_passes(
+                                                            *width,
+                                                            self.cfg.saw_blade_thickness,
+                                                        )
+                                                    };
                                                     let tool_info = if uses_saw {
                                                         format!("tarcza X · {passes_n} przej.")
                                                     } else {
@@ -2987,6 +3068,7 @@ impl NanxingStudioApp {
                                                     if is_sel && !active_pass.is_second_side_pass {
                                                         if let Operation::Groove {
                                                             width,
+                                                            is_rabbet,
                                                             prefer_saw,
                                                             ..
                                                         } = *op
@@ -2996,10 +3078,18 @@ impl NanxingStudioApp {
                                                                 self.cfg.saw_blade_thickness,
                                                                 self.cfg.max_saw_groove_width,
                                                             ) {
-                                                                let pn = groove_saw_passes(
-                                                                    width,
-                                                                    self.cfg.saw_blade_thickness,
-                                                                );
+                                                                let pn = if is_rabbet {
+                                                                    rabbet_saw_pass_offsets_from_edge(
+                                                                        width,
+                                                                        self.cfg.saw_blade_thickness,
+                                                                    )
+                                                                    .len()
+                                                                } else {
+                                                                    groove_saw_passes(
+                                                                        width,
+                                                                        self.cfg.saw_blade_thickness,
+                                                                    )
+                                                                };
                                                                 Some((idx, prefer_saw, pn))
                                                             } else {
                                                                 None
@@ -3343,6 +3433,7 @@ impl NanxingStudioApp {
 
                     // Zastosuj zmianę narzędzia Nuta / Wręg z wiersza tabeli operacji (Tarcza <-> Frez ATC)
                     if let Some((pass_op_i, new_pref)) = pending_groove_tool_change {
+                        self.push_undo("narzędzie nuty/wręgu");
                         let mut flipped_auto = false;
                         if let Some(panel) = self.panels.get_mut(self.selected_idx) {
                             let real_i = map_pass1_idx_to_program_idx(
@@ -3357,11 +3448,18 @@ impl NanxingStudioApp {
                                 *prefer_saw = new_pref;
                             }
                             if new_pref {
-                                flipped_auto = ensure_saw_grooves_on_top(
+                                let steps = ensure_saw_grooves_on_top_with_steps(
                                     &mut panel.program,
                                     Some(&mut panel.edge_manual),
                                     &conv_opts,
                                 );
+                                flipped_auto = !steps.is_empty();
+                                for xf in steps {
+                                    nanxing_core::transforms::push_simplified_transform(
+                                        &mut panel.user_transforms,
+                                        xf,
+                                    );
+                                }
                             }
                             recompute_panel_warnings(&mut panel.program, &conv_opts);
                         }
@@ -3629,26 +3727,18 @@ impl NanxingStudioApp {
                         .count();
                     let is_upside_down_side =
                         (manual_flips % 2 == 1) ^ active_pass_ref.is_second_side_pass;
-                    let is_back_view = self.viewport.view_mode == ViewMode::BottomF6;
 
-                    let side_note: Option<(&str, Color32)> = match (is_upside_down_side, is_back_view) {
-                        (true, true) => Some((
-                            "Widok od spodu (po obrocie 180°)",
-                            Color32::from_rgb(104, 214, 196),
-                        )),
-                        (true, false) => Some((
+                    let side_note: Option<(&str, Color32)> = if is_upside_down_side {
+                        Some((
                             if active_pass_ref.is_second_side_pass {
-                                "Druga strona · obrót 180° (_STR2)"
+                                "Druga strona formatki · obrót 180° (_STR2)"
                             } else {
-                                "Odwrócona do góry nogami"
+                                "Druga strona formatki"
                             },
-                            WARN,
-                        )),
-                        (false, true) => Some((
-                            "Widok od spodu (Face 6)",
-                            Color32::from_rgb(164, 152, 236),
-                        )),
-                        (false, false) => None,
+                            Color32::from_rgb(72, 214, 198),
+                        ))
+                    } else {
+                        None
                     };
 
                     let warnings_ref = &active_pass_ref.scx_program.warnings;
@@ -3730,7 +3820,7 @@ impl NanxingStudioApp {
                                     }
 
                                     if let Some((note_txt, note_col)) = side_note {
-                                        icon_widget(ui, if is_back_view { Icon::Eye } else { Icon::RotateCcw }, 12.0, note_col);
+                                        icon_widget(ui, Icon::RotateCcw, 12.0, note_col);
                                         ui.label(
                                             RichText::new(note_txt)
                                                 .monospace()
@@ -3772,6 +3862,11 @@ impl NanxingStudioApp {
                         let scene =
                             build_dxf_scene(&loaded.dxf_program, &self.cfg.to_dxf_options());
                         let disp_xfs = loaded.dxf_display_transforms();
+                        let has_lamello_p14 = loaded
+                            .program
+                            .operations
+                            .iter()
+                            .any(|op| matches!(op, Operation::LamelloP14 { .. }));
                         draw_dxf_viewport(
                             ui,
                             &loaded.file_stem,
@@ -3780,6 +3875,7 @@ impl NanxingStudioApp {
                             &mut self.viewport,
                             combined_hover_dxf_layer,
                             !loaded.user_transforms.is_empty(),
+                            has_lamello_p14,
                             loaded.manual_skip,
                         )
                     } else {
@@ -3825,17 +3921,34 @@ impl NanxingStudioApp {
 
                 match vp_action {
                     ViewportAction::Transform(xf) => {
-                        self.push_undo(format!("orientacja {}", xf.short_chip_label()));
-                        let opts = self.cfg.to_convert_options();
-                        if let Some(panel) = self.panels.get_mut(self.selected_idx) {
-                            panel.apply_transform(xf, &opts);
-                            self.selection = None;
-                            let name = panel.program.name.clone();
-                            self.set_status(format!(
-                                "Zmieniono orientację ({}) dla: {}",
-                                xf.short_chip_label(),
-                                name
-                            ));
+                        let is_mirror = matches!(
+                            xf,
+                            PanelTransform::MirrorTopBottom | PanelTransform::MirrorLeftRight
+                        );
+                        let blocked_p14 = is_mirror
+                            && self.panels.get(self.selected_idx).is_some_and(|p| {
+                                p.program
+                                    .operations
+                                    .iter()
+                                    .any(|op| matches!(op, Operation::LamelloP14 { .. }))
+                            });
+                        if blocked_p14 {
+                            self.set_status(
+                                "Odbicie lustrzane jest zablokowane dla formatek z gniazdami Lamello P14",
+                            );
+                        } else {
+                            self.push_undo(format!("orientacja {}", xf.short_chip_label()));
+                            let opts = self.cfg.to_convert_options();
+                            if let Some(panel) = self.panels.get_mut(self.selected_idx) {
+                                panel.apply_transform(xf, &opts);
+                                self.selection = None;
+                                let name = panel.program.name.clone();
+                                self.set_status(format!(
+                                    "Zmieniono orientację ({}) dla: {}",
+                                    xf.short_chip_label(),
+                                    name
+                                ));
+                            }
                         }
                     }
                     ViewportAction::ResetTransforms => {
@@ -4427,6 +4540,26 @@ fn draw_panel_resize_handle(
         });
 }
 
+/// Mapuje krawędź `face` (1..=4) z wyświetlanego przejścia (`Strona 1` albo `_STR2`) na krawędź w głównym `panel.program`.
+fn map_pass_edge_face(panel: &PanelProgram, is_second_pass: bool, face: u8) -> u8 {
+    if !is_second_pass {
+        return face;
+    }
+    if panel.length + 1e-6 >= panel.width {
+        match face {
+            1 => 2,
+            2 => 1,
+            other => other,
+        }
+    } else {
+        match face {
+            3 => 4,
+            4 => 3,
+            other => other,
+        }
+    }
+}
+
 /// Odwzorowuje indeks operacji z 1. przejścia (`active_pass.scx_program.operations`) na indeks w głównym `panel.operations`
 /// (uwzględniając ewentualne dolne gniazda Lamello/tarczy przeniesione do `_STR2`).
 fn map_pass1_idx_to_program_idx(
@@ -4440,16 +4573,11 @@ fn map_pass1_idx_to_program_idx(
     }
     let mut seen_pass1 = 0usize;
     for (real_i, op) in panel.operations.iter().enumerate() {
-        let in_second_pass = match *op {
-            Operation::LamelloP14 { face: 6, .. } => true,
-            Operation::Groove {
-                face: 6,
-                width,
-                prefer_saw: true,
-                ..
-            } => groove_can_use_saw_width(width, saw_thickness, max_saw_width),
-            _ => false,
-        };
+        let in_second_pass = nanxing_core::transforms::op_needs_top_head_from_f6(
+            op,
+            saw_thickness,
+            max_saw_width,
+        );
         if !in_second_pass {
             if seen_pass1 == pass1_idx {
                 return real_i;

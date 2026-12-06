@@ -175,12 +175,113 @@ pub fn export_split_csv_per_sheet_files(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CsvEncoding {
+pub enum CsvEncoding {
     Utf8,
     Utf8Bom,
     Utf16LeBom,
     Utf16BeBom,
     Cp1250,
+}
+
+impl CsvEncoding {
+    pub fn label(self) -> &'static str {
+        match self {
+            CsvEncoding::Utf8 => "UTF-8",
+            CsvEncoding::Utf8Bom => "UTF-8 BOM",
+            CsvEncoding::Utf16LeBom => "UTF-16 LE",
+            CsvEncoding::Utf16BeBom => "UTF-16 BE",
+            CsvEncoding::Cp1250 => "Windows-1250",
+        }
+    }
+}
+
+/// Pełny dokument tabeli CSV wczytany do podglądu, sortowania, grupowania i edycji.
+/// Zachowuje oryginalne kodowanie (UTF-8/BOM/UTF-16/CP1250), separator (`;` / `,`) oraz końce linii (CRLF/LF).
+#[derive(Debug, Clone)]
+pub struct CsvTableDocument {
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub delimiter: u8,
+    pub use_crlf: bool,
+    pub encoding: CsvEncoding,
+}
+
+impl CsvTableDocument {
+    /// Wczytuje plik `.csv` z dysku do struktury tabelarycznej.
+    pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("Nie można odczytać pliku CSV '{}': {e}", path.display()))?;
+        let (raw, encoding) = decode_csv_bytes(&bytes);
+        Self::parse_str(&raw, encoding)
+    }
+
+    /// Parsuje treść CSV do struktury tabelarycznej, wyrównując długość wszystkich wierszy do liczby kolumn.
+    pub fn parse_str(csv_text: &str, encoding: CsvEncoding) -> Result<Self, String> {
+        let body = csv_text.strip_prefix('\u{feff}').unwrap_or(csv_text);
+        let use_crlf = body.contains("\r\n");
+        let first_line = body.lines().next().unwrap_or("");
+        let delimiter = if first_line.contains(';') { b';' } else { b',' };
+
+        let mut rdr = csv::ReaderBuilder::new()
+            .delimiter(delimiter)
+            .flexible(true)
+            .has_headers(false)
+            .from_reader(body.as_bytes());
+
+        let mut all_rows: Vec<Vec<String>> = Vec::new();
+        for rec in rdr.records() {
+            let rec = rec.map_err(|e| format!("Błąd parsowania CSV: {e}"))?;
+            all_rows.push(rec.iter().map(|s| s.to_string()).collect());
+        }
+
+        if all_rows.is_empty() {
+            return Err("Plik CSV jest pusty".to_string());
+        }
+
+        let max_cols = all_rows.iter().map(Vec::len).max().unwrap_or(0);
+        let mut headers = all_rows.remove(0);
+        if headers.len() < max_cols {
+            let start = headers.len();
+            for i in start..max_cols {
+                headers.push(format!("Kolumna{}", i + 1));
+            }
+        }
+
+        let mut rows = Vec::with_capacity(all_rows.len());
+        for mut row in all_rows {
+            if row.iter().all(|c| c.trim().is_empty()) {
+                continue;
+            }
+            if row.len() < max_cols {
+                row.resize(max_cols, String::new());
+            }
+            rows.push(row);
+        }
+
+        Ok(Self {
+            headers,
+            rows,
+            delimiter,
+            use_crlf,
+            encoding,
+        })
+    }
+
+    /// Serializuje tabelę i zapisuje na dysk w oryginalnym kodowaniu i formacie separatora.
+    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        let col_count = self.headers.len();
+        let mut all = Vec::with_capacity(self.rows.len() + 1);
+        all.push(self.headers.clone());
+        for row in &self.rows {
+            let mut r = row.clone();
+            r.resize(col_count, String::new());
+            all.push(r);
+        }
+        let text = serialize_csv_rows(&all, self.delimiter, self.use_crlf, false)?;
+        let bytes = encode_csv_bytes(&text, self.encoding);
+        fs::write(path, bytes)
+            .map_err(|e| format!("Nie można zapisać pliku CSV '{}': {e}", path.display()))
+    }
 }
 
 /// Pełna tabela dekodowania Windows-1250 (CP1250) dla bajtów `0x80..=0xFF`

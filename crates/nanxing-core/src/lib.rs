@@ -1,3 +1,4 @@
+pub mod biesse_labels;
 pub mod clamps;
 pub mod code_pattern;
 pub mod config;
@@ -264,12 +265,8 @@ pub fn convert_step_file(
     opts: &ConvertOptions,
 ) -> Result<Option<(PanelProgram, PathBuf)>, String> {
     let loaded = load_step_panel(input_path, opts)?;
-    match save_program_scx(
-        &loaded.program,
-        &loaded.file_stem,
-        output_dir,
-        opts.skip_empty_panels,
-    )? {
+    let paths = save_program_scx_passes(&loaded.program, &loaded.file_stem, output_dir, opts)?;
+    match paths.into_iter().next() {
         Some(path) => Ok(Some((loaded.program, path))),
         None => Ok(None),
     }
@@ -428,12 +425,12 @@ mod tests {
             panic!("Oczekiwano LamelloP14 w Pass 2");
         }
 
-        // Sprawdzenie zapisu przecinków w Width="9,8" oraz Width="10,15" dla CAM wiertarki Nanxing:
+        // Sprawdzenie zapisu kropek dziesiętnych w Width="9.8" oraz Width="10.15" dla CAM wiertarki Nanxing:
         let xml1 = crate::scx_writer::render_scx_xml(&passes[0].scx_program);
-        assert!(xml1.contains("Width=\"10,15\""));
-        assert!(xml1.contains("Width=\"9,8\""));
+        assert!(xml1.contains("Width=\"10.15\""));
+        assert!(xml1.contains("Width=\"9.8\""));
         let xml2 = crate::scx_writer::render_scx_xml(&passes[1].scx_program);
-        assert!(xml2.contains("Width=\"9,8\""));
+        assert!(xml2.contains("Width=\"9.8\""));
     }
 
     #[test]
@@ -796,11 +793,11 @@ mod tests {
         let dxf_thru = render_dxf(&p_thru.program, &dxf_opts);
         assert!(dxf_thru.contains("0\r\nCIRCLE\r\n8\r\nFREZOWANIE\r\n"));
 
-        // 3. Wreg_Nut.step -> Nuta 4×8 (Nutowanie GF8) + Wręg 6×10 (Frezowanie GF10) + podcięcie narożne R20 (ContourCut)
+        // 3. Wreg_Nut.step -> Nuta 4×8 (1 przejście Type="4") + Wręg 6×10 (2 przejścia Type="4" tarczą 4 mm) + podcięcie narożne R20 (ContourCut)
         let p_wn = super::load_step_panel(&dir.join("Wreg_Nut.step"), &opts).unwrap();
         assert_eq!(p_wn.program.operations.len(), 3);
         let scx_wn = render_scx_xml(&p_wn.program);
-        assert_eq!(scx_wn.matches("Type=\"4\"").count(), 2);
+        assert_eq!(scx_wn.matches("Type=\"4\"").count(), 3);
         let dxf_wn = render_dxf(&p_wn.dxf_program, &dxf_opts);
         assert!(dxf_wn.contains("\r\nNutowanie GF8\r\n"));
         assert!(dxf_wn.contains("\r\nFrezowanie GF10\r\n"));
@@ -1054,5 +1051,89 @@ mod tests {
         let xml = render_scx_xml_full(&panel, 4.0, 12.0, 12.0, 12.0);
         assert!(xml.contains("Pocket=\"1\" Closed=\"1\""));
         assert!(xml.contains("Pocket=\"0\" Closed=\"0\""));
+    }
+
+    #[test]
+    fn test_multipass_rabbet_saw_and_auto_orient_away_from_clamps() {
+        use crate::model::{
+            ConvertOptions, EdgeBanding, GrainDirection, MillPathConfig, Operation, PanelProgram,
+            Point2, rabbet_saw_pass_offsets_from_edge, rabbet_saw_pass_y_coords,
+        };
+        use crate::scx_writer::render_scx_xml_full;
+        use crate::transforms::auto_orient_in_z;
+
+        // 1. Przejścia tarczy 4 mm z 1 mm wystawaniem poza formatkę i 1 mm zakładką:
+        //    - Wręg 6 mm -> [1.0, 4.0] (1. przejście: [-1..3], 2. przejście: [2..6])
+        let off6 = rabbet_saw_pass_offsets_from_edge(6.0, 4.0);
+        assert_eq!(off6.len(), 2);
+        assert!((off6[0] - 1.0).abs() < 1e-6);
+        assert!((off6[1] - 4.0).abs() < 1e-6);
+
+        //    - Wręg 10 mm -> [1.0, 4.0, 7.0, 8.0]
+        let off10 = rabbet_saw_pass_offsets_from_edge(10.0, 4.0);
+        assert_eq!(off10.len(), 4);
+        assert!((off10[0] - 1.0).abs() < 1e-6);
+        assert!((off10[1] - 4.0).abs() < 1e-6);
+        assert!((off10[2] - 7.0).abs() < 1e-6);
+        assert!((off10[3] - 8.0).abs() < 1e-6);
+
+        // 2. Auto-orientacja wręgu pod tarczę: wręg na Y=0 (przy łapach) musi obrócić się o 180° na Y=W (przeciwny bok)
+        let mut panel = PanelProgram {
+            id: "R1".into(),
+            name: "WREG_TARCZA".into(),
+            length: 700.0,
+            width: 300.0,
+            thickness: 18.0,
+            material: None,
+            grain: GrainDirection::Length,
+            outline: vec![
+                Point2::new(700.0, 0.0),
+                Point2::new(0.0, 0.0),
+                Point2::new(0.0, 300.0),
+                Point2::new(700.0, 300.0),
+            ],
+            operations: vec![Operation::Groove {
+                face: 5,
+                x: 0.0,
+                y: 3.0, // wręg 6 mm przy krawędzi Y=0 (od strony łap!)
+                z: 18.0,
+                end_x: 700.0,
+                end_y: 3.0,
+                end_z: 18.0,
+                depth: 10.0,
+                width: 6.0,
+                tool_offset: "中".into(),
+                is_rabbet: true,
+                prefer_saw: true,
+                mill_config: MillPathConfig::default(),
+            }],
+            edges: EdgeBanding::default(),
+            warnings: vec![],
+            flipped_top_bottom: false,
+        };
+
+        let opts = ConvertOptions::default();
+        auto_orient_in_z(&mut panel, &opts);
+
+        // Po auto-orientacji wręg musi być na przeciwnej krawędzi (Y = 297.0, czyli W - 3.0)
+        if let Operation::Groove { y, end_y, .. } = panel.operations[0] {
+            assert!((y - 297.0).abs() < 1e-4, "Oczekiwano wręgu po stronie przeciwnej do łap (Y=297), było Y={y}");
+            assert!((end_y - 297.0).abs() < 1e-4);
+        } else {
+            panic!("Oczekiwano Operation::Groove");
+        }
+
+        // Współrzędne Y przejść na dolnej krawędzi W=300: 299.0 oraz 296.0
+        let ys = rabbet_saw_pass_y_coords(297.0, 6.0, 300.0, 4.0);
+        assert_eq!(ys.len(), 2);
+        assert!((ys[0] - 299.0).abs() < 1e-6);
+        assert!((ys[1] - 296.0).abs() < 1e-6);
+
+        // SCX musi wygenerować 2 osobne operacje Type="4" z Width="4", Y="299" i Y="296"
+        let xml = render_scx_xml_full(&panel, 4.0, 12.0, 12.0, 12.0);
+        assert!(xml.contains("Type=\"4\" IsGenCode=\"2\" Face=\"5\" X=\"700\" Y=\"299\" Z=\"18\" EndX=\"0\" EndY=\"299\" EndZ=\"18\" Depth=\"10\" Width=\"4\" ToolOffset=\"中\"")
+            || xml.contains("Type=\"4\" IsGenCode=\"2\" Face=\"5\" X=\"0\" Y=\"299\" Z=\"18\" EndX=\"700\" EndY=\"299\" EndZ=\"18\" Depth=\"10\" Width=\"4\" ToolOffset=\"中\""));
+        assert!(xml.contains("Type=\"4\" IsGenCode=\"2\" Face=\"5\" X=\"700\" Y=\"296\" Z=\"18\" EndX=\"0\" EndY=\"296\" EndZ=\"18\" Depth=\"10\" Width=\"4\" ToolOffset=\"中\"")
+            || xml.contains("Type=\"4\" IsGenCode=\"2\" Face=\"5\" X=\"0\" Y=\"296\" Z=\"18\" EndX=\"700\" EndY=\"296\" EndZ=\"18\" Depth=\"10\" Width=\"4\" ToolOffset=\"中\""));
     }
 }

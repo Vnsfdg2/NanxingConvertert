@@ -297,6 +297,28 @@ pub fn draw_toast_overlay(ui: &mut Ui, canvas_rect: Rect) {
         });
 }
 
+/// Rysuje wektorowy, płynnie obracający się łuk (spinner 270°), używany w panelu postępu i pasku statusu.
+pub fn draw_spinner(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    stroke_w: f32,
+    color: Color32,
+    time_secs: f64,
+) {
+    let start_ang = (time_secs * std::f64::consts::TAU) as f32;
+    let sweep = std::f32::consts::TAU * 0.72;
+    let steps = 14usize;
+    let pts: Vec<Pos2> = (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let a = start_ang + sweep * t;
+            pos2(center.x + radius * a.cos(), center.y + radius * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(stroke_w, color)));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Wektorowe ikony (100% bez emoji)
 // ─────────────────────────────────────────────────────────────────────────────

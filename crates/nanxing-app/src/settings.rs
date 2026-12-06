@@ -550,6 +550,30 @@ impl SettingsDialogState {
                                                                     &mut cfg.dxf_layer_strzalka,
                                                                     &def.dxf_layer_strzalka,
                                                                 );
+                                                                path_like_text_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Ścieżka bazowa Biesse (dysk C:)",
+                                                                    "Folder bazowy wpisywany do LabelGraphicsFolderPath i OUTPATH w plikach .mno/.xml dla maszyny Biesse.",
+                                                                    &mut cfg.nest_biesse_base_dir,
+                                                                    &def.nest_biesse_base_dir,
+                                                                );
+                                                                path_like_text_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Nazwa etykiety Biesse (LabelName)",
+                                                                    "Atrybut LabelName w pliku .mno/.xml (np. ACRON_01).",
+                                                                    &mut cfg.nest_biesse_label_name,
+                                                                    &def.nest_biesse_label_name,
+                                                                );
+                                                                path_like_text_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Szablon LEdit (LayoutName)",
+                                                                    "Atrybut LayoutName w pliku .mno/.xml (np. ACRON_1).",
+                                                                    &mut cfg.nest_biesse_layout_name,
+                                                                    &def.nest_biesse_layout_name,
+                                                                );
                                                             }
                                                             SettingsCategory::RulesDrilling => {
                                                                 toggle_row(
@@ -1416,6 +1440,10 @@ fn reset_category(cfg: &mut AppConfig, cat: SettingsCategory) {
             cfg.dxf_layer_cabineo = d.dxf_layer_cabineo;
             cfg.dxf_layer_widmo = d.dxf_layer_widmo;
             cfg.dxf_layer_strzalka = d.dxf_layer_strzalka;
+            cfg.nest_export_biesse_labels = d.nest_export_biesse_labels;
+            cfg.nest_biesse_base_dir = d.nest_biesse_base_dir;
+            cfg.nest_biesse_label_name = d.nest_biesse_label_name;
+            cfg.nest_biesse_layout_name = d.nest_biesse_layout_name;
         }
         SettingsCategory::RulesDrilling => {
             cfg.compensate_drill_cone = d.compensate_drill_cone;

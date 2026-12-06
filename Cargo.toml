@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.9"
+version = "0.8.0"
 edition = "2021"
 authors = ["Nanxing Studio Team"]
 license = "MIT"
@@ -16,10 +16,12 @@ anyhow = "1.0"
 csv = "1.3"
 eframe = "0.31"
 egui = "0.31"
+egui_table = "0.3.0"
 rfd = "0.15"
 jagua-rs = { version = "2.0.0", features = ["spp", "bpp"] }
 sparrow = { git = "https://github.com/JeroenGar/sparrow", rev = "6186a79ecc33ba74a4b559b74eb68910c830e073" }
 rand = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [profile.dev.package.jagua-rs]
 opt-level = 3

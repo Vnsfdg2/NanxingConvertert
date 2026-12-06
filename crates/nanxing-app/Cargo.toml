@@ -12,5 +12,6 @@ path = "src/main.rs"
 nanxing-core = { path = "../nanxing-core" }
 eframe.workspace = true
 egui.workspace = true
+egui_table.workspace = true
 rfd.workspace = true
 anyhow.workspace = true

@@ -74,6 +74,8 @@ pub const BAD_BG: Color32 = Color32::from_rgb(43, 22, 20);
 pub const BAD_HOV: Color32 = Color32::from_rgb(62, 28, 25);
 pub const BAD_BORDER: Color32 = Color32::from_rgb(122, 52, 46);
 pub const BAD_TX: Color32 = Color32::from_rgb(242, 198, 194);
+/// Cienki pasek postępu w panelu obliczeń nestingu (#f0877d z makiety Panel postępu).
+pub const PROG_BAR: Color32 = Color32::from_rgb(240, 135, 125);
 
 // ── Fioletowy stan Eksportu (aktywny plik CSV w projekcie) ──
 pub const VIO_BG: Color32 = Color32::from_rgb(42, 26, 74); // #2a1a4a

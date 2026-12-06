@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod csv_viewer;
 mod mill_dialog;
 mod nesting_ui;
 mod settings;

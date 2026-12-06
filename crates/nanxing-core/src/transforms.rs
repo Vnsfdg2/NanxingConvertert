@@ -1,6 +1,6 @@
 use crate::mill_planner::reverse_open_chain_after_reflection;
 use crate::model::{
-    ConvertOptions, EdgeBanding, GrainDirection, Operation, PanelProgram, Point2,
+    ConvertOptions, EdgeBanding, GrainDirection, MillOffsetSide, Operation, PanelProgram, Point2,
     groove_can_use_saw_width, groove_uses_saw_blade, reverse_loop_after_reflection,
     tessellate_loop,
 };
@@ -306,6 +306,8 @@ pub fn apply_panel_transform(
                 end_x,
                 end_y,
                 end_z,
+                tool_offset,
+                mill_config,
                 ..
             } => {
                 let (nx, ny) = map_xy(*x, *y);
@@ -314,6 +316,18 @@ pub fn apply_panel_transform(
                 *y = clean_zero(ny);
                 *end_x = clean_zero(nex);
                 *end_y = clean_zero(ney);
+                if is_reflection {
+                    if tool_offset == "左" {
+                        *tool_offset = "右".to_string();
+                    } else if tool_offset == "右" {
+                        *tool_offset = "左".to_string();
+                    }
+                    mill_config.offset_side = match mill_config.offset_side {
+                        MillOffsetSide::Left => MillOffsetSide::Right,
+                        MillOffsetSide::Right => MillOffsetSide::Left,
+                        other => other,
+                    };
+                }
                 if flip_z {
                     *face = if *face == 5 { 6 } else { 5 };
                     *z = clean_zero(t - *z);
@@ -412,6 +426,7 @@ pub fn recompute_panel_warnings(panel: &mut PanelProgram, opts: &ConvertOptions)
     let mut narrow_nut_warn = false;
     let mut y_nut_warn = false;
     let mut f6_saw_warn = false;
+    let mut rabbet_at_clamps_warn = false;
     let mut f6_cabineo_warn = false;
 
     for op in &panel.operations {
@@ -437,6 +452,8 @@ pub fn recompute_panel_warnings(panel: &mut PanelProgram, opts: &ConvertOptions)
                     ) {
                         if (end_y - y).abs() >= 0.05 {
                             y_nut_warn = true;
+                        } else if is_rabbet && face == 5 && y <= panel.width * 0.5 {
+                            rabbet_at_clamps_warn = true;
                         }
                         if face == 6 {
                             f6_saw_warn = true;
@@ -466,6 +483,12 @@ pub fn recompute_panel_warnings(panel: &mut PanelProgram, opts: &ConvertOptions)
     if f6_saw_warn {
         panel.warnings.push(
             "UWAGA: Nuta/wręg pod tarczę na spodzie (Face 6) — tarcza jest tylko u góry (obróć formatkę do góry nogami)."
+                .to_string(),
+        );
+    }
+    if rabbet_at_clamps_warn {
+        panel.warnings.push(
+            "UWAGA: Wręg pod tarczę leży od strony łap (Y=0) — łapy blokują tarczę, obróć formatkę o 180°."
                 .to_string(),
         );
     }
@@ -511,7 +534,7 @@ fn score_z_candidate(
     is_rect: bool,
     rot_steps: usize,
     opts: &ConvertOptions,
-) -> (bool, bool, bool, bool, i64, i64, i64, i64) {
+) -> (bool, bool, bool, bool, i64, i64, i64, i64, i64) {
     let l = cand.length;
     let w = cand.width;
 
@@ -562,6 +585,37 @@ fn score_z_candidate(
         })
         .count() as i64;
 
+    // Wręg pod tarczę NIE może leżeć od strony łap zaciskowych (Y = 0) — preferujemy przeciwny bok (Y = W)!
+    let saw_rabbets_at_clamps = cand
+        .operations
+        .iter()
+        .filter(|op| {
+            if let Operation::Groove {
+                face,
+                y,
+                end_y,
+                width,
+                is_rabbet: true,
+                prefer_saw: true,
+                ..
+            } = **op
+            {
+                groove_uses_saw_blade(
+                    if face == 6 { 5 } else { face },
+                    y,
+                    end_y,
+                    width,
+                    true,
+                    true,
+                    opts.saw_blade_thickness,
+                    opts.max_saw_groove_width,
+                ) && y <= w * 0.5
+            } else {
+                false
+            }
+        })
+        .count() as i64;
+
     let tie_break = -(rot_steps as i64);
 
     if is_rect {
@@ -573,6 +627,7 @@ fn score_z_candidate(
             true,
             0,
             saw_grooves_in_x,
+            -saw_rabbets_at_clamps,
             -ops_at_clamps,
             tie_break,
         )
@@ -586,6 +641,7 @@ fn score_z_candidate(
             geom.full_unbroken_top_edge,
             straight_top_mm,
             saw_grooves_in_x,
+            -saw_rabbets_at_clamps,
             -ops_at_clamps,
             tie_break,
         )
@@ -745,15 +801,22 @@ pub struct ScxProgramPass {
     pub is_second_side_pass: bool,
 }
 
-fn op_needs_top_head_from_f6(op: &Operation, saw_thickness: f64, max_saw_width: f64) -> bool {
+pub fn op_needs_top_head_from_f6(op: &Operation, saw_thickness: f64, max_saw_width: f64) -> bool {
     match *op {
         Operation::LamelloP14 { face: 6, .. } => true,
+        Operation::LamelloCabineo {
+            face: 6,
+            collar_depth: Some(cd),
+            ..
+        } => cd > 0.05,
         Operation::Groove {
             face: 6,
+            y,
+            end_y,
             width,
             prefer_saw: true,
             ..
-        } => groove_can_use_saw_width(width, saw_thickness, max_saw_width),
+        } => (end_y - y).abs() < 0.05 && groove_can_use_saw_width(width, saw_thickness, max_saw_width),
         _ => false,
     }
 }
@@ -761,57 +824,127 @@ fn op_needs_top_head_from_f6(op: &Operation, saw_thickness: f64, max_saw_width: 
 fn op_is_top_head_locked_on_f5(op: &Operation, saw_thickness: f64, max_saw_width: f64) -> bool {
     match *op {
         Operation::LamelloP14 { face: 5, .. } => true,
+        Operation::LamelloCabineo {
+            face: 5,
+            collar_depth: Some(cd),
+            ..
+        } => cd > 0.05,
         Operation::Groove {
             face: 5,
+            y,
+            end_y,
             width,
             prefer_saw: true,
             ..
-        } => groove_can_use_saw_width(width, saw_thickness, max_saw_width),
+        } => (end_y - y).abs() < 0.05 && groove_can_use_saw_width(width, saw_thickness, max_saw_width),
         _ => false,
     }
 }
 
 /// Jeśli na spodzie (Face 6) znajduje się nutowanie/wręg wybrane pod tarczę (albo Lamello P14),
 /// a na górze (Face 5) nie ma żadnych operacji wymagających górnego agregatu, automatycznie obraca
-/// formatkę do góry nogami, aby tarcza zawsze cięła od góry (Face 5). Zwraca `true`, jeśli obrócono.
+/// formatkę do góry nogami, aby tarcza zawsze cięła od góry (Face 5). Dodatkowo, jeśli wręg pod tarczę
+/// leży od strony łap (Y=0), obraca formatkę o 180° na przeciwny bok (Y=W).
+/// Zwraca listę wykonanych transformacji (pustą, jeśli nic nie zmieniono).
+pub fn ensure_saw_grooves_on_top_with_steps(
+    panel: &mut PanelProgram,
+    mut edge_manual: Option<&mut [bool; 4]>,
+    opts: &ConvertOptions,
+) -> Vec<PanelTransform> {
+    let mut applied: Vec<PanelTransform> = Vec::new();
+
+    let f6_top_req = panel
+        .operations
+        .iter()
+        .any(|o| op_needs_top_head_from_f6(o, opts.saw_blade_thickness, opts.max_saw_groove_width));
+    let f5_top_req = panel.operations.iter().any(|o| {
+        op_is_top_head_locked_on_f5(o, opts.saw_blade_thickness, opts.max_saw_groove_width)
+    });
+
+    if f6_top_req && !f5_top_req {
+        if panel.length + 1e-6 >= panel.width {
+            apply_panel_transform(panel, edge_manual.as_deref_mut(), PanelTransform::FlipUpsideDown, opts);
+            push_simplified_transform(&mut applied, PanelTransform::FlipUpsideDown);
+        } else {
+            apply_panel_transform(panel, edge_manual.as_deref_mut(), PanelTransform::FlipUpsideDown, opts);
+            apply_panel_transform(panel, edge_manual.as_deref_mut(), PanelTransform::Rotate90Plus, opts);
+            apply_panel_transform(panel, edge_manual.as_deref_mut(), PanelTransform::Rotate90Plus, opts);
+            push_simplified_transform(&mut applied, PanelTransform::FlipUpsideDown);
+            push_simplified_transform(&mut applied, PanelTransform::Rotate90Plus);
+            push_simplified_transform(&mut applied, PanelTransform::Rotate90Plus);
+        }
+    }
+
+    // Jeśli wręg pod tarczę na Face 5 leży od strony łap (Y=0), a na przeciwnej krawędzi (Y=W) nie ma wręgu,
+    // obróć formatkę o 180°, żeby łapy nie blokowały tarczy.
+    let rabbet_at_clamps = panel.operations.iter().any(|o| {
+        if let Operation::Groove {
+            face: 5,
+            y,
+            end_y,
+            width,
+            is_rabbet: true,
+            prefer_saw: true,
+            ..
+        } = *o
+        {
+            groove_uses_saw_blade(
+                5,
+                y,
+                end_y,
+                width,
+                true,
+                true,
+                opts.saw_blade_thickness,
+                opts.max_saw_groove_width,
+            ) && y <= panel.width * 0.5
+        } else {
+            false
+        }
+    });
+    let rabbet_opposite_clamps = panel.operations.iter().any(|o| {
+        if let Operation::Groove {
+            face: 5,
+            y,
+            end_y,
+            width,
+            is_rabbet: true,
+            prefer_saw: true,
+            ..
+        } = *o
+        {
+            groove_uses_saw_blade(
+                5,
+                y,
+                end_y,
+                width,
+                true,
+                true,
+                opts.saw_blade_thickness,
+                opts.max_saw_groove_width,
+            ) && y > panel.width * 0.5
+        } else {
+            false
+        }
+    });
+
+    if rabbet_at_clamps && !rabbet_opposite_clamps {
+        apply_panel_transform(panel, edge_manual.as_deref_mut(), PanelTransform::Rotate90Plus, opts);
+        apply_panel_transform(panel, edge_manual, PanelTransform::Rotate90Plus, opts);
+        push_simplified_transform(&mut applied, PanelTransform::Rotate90Plus);
+        push_simplified_transform(&mut applied, PanelTransform::Rotate90Plus);
+    }
+
+    applied
+}
+
+/// Wersja skrócona zwracająca `true`, jeśli formatka została automatycznie obrócona.
 pub fn ensure_saw_grooves_on_top(
     panel: &mut PanelProgram,
     edge_manual: Option<&mut [bool; 4]>,
     opts: &ConvertOptions,
 ) -> bool {
-    let f6_top_req = panel
-        .operations
-        .iter()
-        .any(|o| op_needs_top_head_from_f6(o, opts.saw_blade_thickness, opts.max_saw_groove_width));
-    if !f6_top_req {
-        return false;
-    }
-    let f5_top_req = panel.operations.iter().any(|o| {
-        op_is_top_head_locked_on_f5(o, opts.saw_blade_thickness, opts.max_saw_groove_width)
-    });
-    if f5_top_req {
-        return false;
-    }
-
-    if panel.length + 1e-6 >= panel.width {
-        apply_panel_transform(panel, edge_manual, PanelTransform::FlipUpsideDown, opts);
-    } else {
-        let mut em = edge_manual;
-        apply_panel_transform(
-            panel,
-            em.as_deref_mut(),
-            PanelTransform::FlipUpsideDown,
-            opts,
-        );
-        apply_panel_transform(
-            panel,
-            em.as_deref_mut(),
-            PanelTransform::Rotate90Plus,
-            opts,
-        );
-        apply_panel_transform(panel, em, PanelTransform::Rotate90Plus, opts);
-    }
-    true
+    !ensure_saw_grooves_on_top_with_steps(panel, edge_manual, opts).is_empty()
 }
 
 pub fn has_dual_scx_passes(panel: &PanelProgram) -> bool {

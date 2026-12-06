@@ -11,3 +11,4 @@ csv.workspace = true
 jagua-rs.workspace = true
 sparrow.workspace = true
 rand.workspace = true
+image.workspace = true

@@ -52,7 +52,7 @@ Samodzielny konwerter i edytor orientacji formatek (`STEP` → `.scx`) dla **6-s
    - zamontowany na stałe frez **`Ø12 mm`**,
    - otwarte kontury / gniazda od spodu formatki (w plikach 2D DXF wszystkie operacje z dołu `Face="6"` rysowane są linią przerywaną `DASHED`).
 5. **Tarcza boczna Lamello + obsługa Lamello Cabineo**:
-   - **Lamello P14**: gniazda w 4 krawędziach (`Face 1..4`, tarcza `Width="10,15"`) oraz w powierzchni (`Face 5`, frez `Width="9,8"`; przy dwustronnym Lamello powierzchniowym generowane są 2 programy `.scx` z sufiksem `_STR2` po obrocie o 180° wokół dłuższego boku; uwaga na przecinek dziesiętny wymagany przez parser `Type="1002"`),
+   - **Lamello P14**: gniazda w 4 krawędziach (`Face 1..4`, tarcza `Width="10.15"`) oraz w powierzchni (`Face 5`, frez `Width="9.8"`; przy dwustronnym Lamello powierzchniowym generowane są 2 programy `.scx` z sufiksem `_STR2` po obrocie o 180° wokół dłuższego boku; używana jest kropka dziesiętna `.`, ponieważ CAM ignoruje przecinek i z `9,8` robi `98`),
    - **Lamello Cabineo**: w konwerterze widoczne jako pojedyncza operacja `Lamello Cabineo` (w pliku 2D DXF trafia na osobną warstwę `CABINEO` / `CABINEO GF...`), natomiast przy zapisie do `.scx` automatycznie rozwija się na **3 nakładające się wiercenia pionowe `Ø15 mm`** (`Type="2"`) oraz — w wariancie wpuszczanym z kołnierzem pod zaślepkę — dodatkowe płytkie **frezowanie kołnierza górnym wrzecionem ATC (`Type="3"`)**.
 
 ---

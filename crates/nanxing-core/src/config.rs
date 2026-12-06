@@ -107,6 +107,10 @@ pub struct AppConfig {
     pub nest_split_csv_per_sheet: bool,
     pub nest_detect_remnants: bool,
     pub nest_min_remnant_dim_mm: f64,
+    pub nest_export_biesse_labels: bool,
+    pub nest_biesse_base_dir: String,
+    pub nest_biesse_label_name: String,
+    pub nest_biesse_layout_name: String,
 }
 
 impl Default for AppConfig {
@@ -205,6 +209,10 @@ impl Default for AppConfig {
             nest_split_csv_per_sheet: true,
             nest_detect_remnants: true,
             nest_min_remnant_dim_mm: 350.0,
+            nest_export_biesse_labels: true,
+            nest_biesse_base_dir: r"C:\WNC\home\d_xnc\p_p\prog\bNest".to_string(),
+            nest_biesse_label_name: "ACRON_01".to_string(),
+            nest_biesse_layout_name: "ACRON_1".to_string(),
         }
     }
 }
@@ -395,7 +403,11 @@ impl AppConfig {
              nest_open_html_report = {}\r\n\
              nest_split_csv_per_sheet = {}\r\n\
              nest_detect_remnants = {}\r\n\
-             nest_min_remnant_dim_mm = {}\r\n",
+             nest_min_remnant_dim_mm = {}\r\n\
+             nest_export_biesse_labels = {}\r\n\
+             nest_biesse_base_dir = {}\r\n\
+             nest_biesse_label_name = {}\r\n\
+             nest_biesse_layout_name = {}\r\n",
             self.default_open_dir,
             self.default_save_dir,
             self.default_csv_dir,
@@ -482,6 +494,10 @@ impl AppConfig {
             self.nest_split_csv_per_sheet,
             self.nest_detect_remnants,
             self.nest_min_remnant_dim_mm,
+            self.nest_export_biesse_labels,
+            self.nest_biesse_base_dir,
+            self.nest_biesse_label_name,
+            self.nest_biesse_layout_name,
         )
     }
 
@@ -933,6 +949,26 @@ impl AppConfig {
                 "nest_min_remnant_dim_mm" => {
                     if let Ok(n) = val.parse() {
                         cfg.nest_min_remnant_dim_mm = n;
+                    }
+                }
+                "nest_export_biesse_labels" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.nest_export_biesse_labels = b;
+                    }
+                }
+                "nest_biesse_base_dir" => {
+                    if !val.trim().is_empty() {
+                        cfg.nest_biesse_base_dir = val.trim().to_string();
+                    }
+                }
+                "nest_biesse_label_name" => {
+                    if !val.trim().is_empty() {
+                        cfg.nest_biesse_label_name = val.trim().to_string();
+                    }
+                }
+                "nest_biesse_layout_name" => {
+                    if !val.trim().is_empty() {
+                        cfg.nest_biesse_layout_name = val.trim().to_string();
                     }
                 }
                 _ => {}

@@ -6,12 +6,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{
     Align2, Color32, FontId, Frame, Key, Margin, Order, Pos2, Rect, RichText,
     ScrollArea, Sense, Shape, Stroke, StrokeKind, Vec2,
 };
+use nanxing_core::biesse_labels::{BiesseLabelExportOptions, export_biesse_labels_package};
 use nanxing_core::config::AppConfig;
 use nanxing_core::csv_edges::{export_split_csv_per_sheet_files, update_csv_with_nesting_file};
 use nanxing_core::dxf_writer::{
@@ -25,7 +26,7 @@ use nanxing_core::nest_report::{
 use nanxing_core::nesting::{
     DetectedRemnant, FrozenPlacement, ManualDragCollider, NestConfig, NestEngineMode, NestInputPart,
     NestResult, NestRotationMode, NestedSheet, detect_sheet_remnants_single,
-    export_nested_sheet_dxf, point_in_polygon, repack_single_sheet,
+    export_nested_sheet_dxf, point_in_polygon, repack_single_sheet_with_progress,
     run_nesting_with_stock_and_frozen,
 };
 use nanxing_core::stock_sheets::{
@@ -112,8 +113,19 @@ pub struct ClipboardEntry {
     pub selected: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct ProgressLogEntry {
+    pub elapsed_s: f32,
+    pub label: String,
+    pub detail: String,
+}
+
 enum WorkerMsg {
     Progress(NestResult),
+    SingleSheetProgress {
+        target_sheet_idx: Option<usize>,
+        progress: NestResult,
+    },
     Finished(Result<NestResult, String>),
     SingleSheetFinished {
         /// `Some(idx)` = zastąp płytę `idx`, `None` = dodaj jako nową płytę
@@ -189,6 +201,13 @@ pub struct NestingUiState {
     pub last_parts_snapshot: HashMap<u64, NestInputPart>,
     pub is_running: bool,
     pub run_started_at: Option<Instant>,
+    pub run_time_limit_secs: u64,
+    pub run_was_cancelled: bool,
+    pub progress_log: Vec<ProgressLogEntry>,
+    pub run_finish_hold_until: Option<Instant>,
+    pub run_finish_ok: bool,
+    pub run_finish_elapsed_s: f32,
+    pub live_compression_width_mm: Option<f64>,
     cancel_flag: Option<Arc<AtomicBool>>,
     worker_rx: Option<Receiver<WorkerMsg>>,
 
@@ -265,6 +284,13 @@ impl Default for NestingUiState {
             last_parts_snapshot: HashMap::new(),
             is_running: false,
             run_started_at: None,
+            run_time_limit_secs: 60,
+            run_was_cancelled: false,
+            progress_log: Vec::new(),
+            run_finish_hold_until: None,
+            run_finish_ok: true,
+            run_finish_elapsed_s: 0.0,
+            live_compression_width_mm: None,
             cancel_flag: None,
             worker_rx: None,
             sheet_popover_open: false,
@@ -333,31 +359,137 @@ impl NestingUiState {
         self.cancel_clipboard_carry();
     }
 
+    pub fn is_in_finish_hold(&self) -> bool {
+        self.run_finish_hold_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    pub fn current_status_line(&self) -> String {
+        if let Some(last) = self.progress_log.last() {
+            if last.detail.is_empty() {
+                last.label.clone()
+            } else {
+                format!("{} · {}", last.label, last.detail)
+            }
+        } else {
+            "Przygotowanie obliczeń nestingu…".to_string()
+        }
+    }
+
+    fn push_progress_step_to(
+        log: &mut Vec<ProgressLogEntry>,
+        label: &str,
+        detail: &str,
+        elapsed_s: f32,
+    ) {
+        let lbl = label.trim();
+        if lbl.is_empty() {
+            return;
+        }
+        let det = detail.trim();
+        if let Some(last) = log.last_mut() {
+            if last.label == lbl {
+                if !det.is_empty() {
+                    last.detail = det.to_string();
+                }
+                return;
+            }
+        }
+        log.push(ProgressLogEntry {
+            elapsed_s,
+            label: lbl.to_string(),
+            detail: det.to_string(),
+        });
+    }
+
     pub fn poll_worker(&mut self) -> Option<String> {
         let mut status_out: Option<String> = None;
         let mut finished = false;
+        let mut finish_summary_label = String::new();
+        let mut finish_summary_detail = String::new();
+
+        if let Some(until) = self.run_finish_hold_until {
+            if Instant::now() >= until {
+                self.run_finish_hold_until = None;
+            }
+        }
+
+        let live_elapsed = self
+            .run_started_at
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
 
         if let Some(ref rx) = self.worker_rx {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
                     WorkerMsg::Progress(res) => {
-                        if self.active_sheet_idx >= res.sheets.len() && !res.sheets.is_empty() {
-                            self.active_sheet_idx = res.sheets.len() - 1;
+                        self.live_compression_width_mm = res.compression_width_mm;
+                        Self::push_progress_step_to(
+                            &mut self.progress_log,
+                            &res.phase_label,
+                            &res.phase_detail,
+                            live_elapsed,
+                        );
+                        if !res.sheets.is_empty() {
+                            if self.active_sheet_idx >= res.sheets.len() {
+                                self.active_sheet_idx = res.sheets.len() - 1;
+                            }
+                            self.result = Some(res);
                         }
-                        self.result = Some(res);
+                    }
+                    WorkerMsg::SingleSheetProgress {
+                        target_sheet_idx,
+                        progress,
+                    } => {
+                        self.live_compression_width_mm = progress.compression_width_mm;
+                        Self::push_progress_step_to(
+                            &mut self.progress_log,
+                            &progress.phase_label,
+                            &progress.phase_detail,
+                            live_elapsed,
+                        );
+                        if let (Some(idx), Some(live_sh)) =
+                            (target_sheet_idx, progress.sheets.into_iter().next())
+                        {
+                            if let Some(ref mut cur) = self.result {
+                                if idx < cur.sheets.len() {
+                                    let mut sh = live_sh;
+                                    sh.sheet_index = idx;
+                                    cur.sheets[idx] = sh;
+                                }
+                            }
+                        }
                     }
                     WorkerMsg::Finished(outcome) => {
                         finished = true;
                         match outcome {
                             Ok(res) => {
                                 let n_sheets = res.sheets.len();
-                                let n_placed: usize =
-                                    res.sheets.iter().map(|s| s.placed.len()).sum();
+                                let waste = res.total_waste_m2;
                                 let util = res.total_utilization_pct;
-                                status_out = Some(format!(
-                                    "Nesting v0.6 zakończony: ułożono {n_placed} szt. na {n_sheets} płytach · Wykorzystanie: {util:.1}% ({:.1} s)",
-                                    res.elapsed_secs
-                                ));
+                                let sheet_word = match n_sheets {
+                                    1 => "płyta",
+                                    2..=4 => "płyty",
+                                    _ => "płyt",
+                                };
+                                if self.run_was_cancelled {
+                                    status_out = Some(format!(
+                                        "Przerwano. Zachowano najlepszy dotychczasowy rozkład ({n_sheets} {sheet_word} · {util:.1}%)"
+                                    ));
+                                    finish_summary_label = "Przerwano".to_string();
+                                    finish_summary_detail =
+                                        "zachowano najlepszy dotychczasowy rozkład".to_string();
+                                } else {
+                                    let waste_str = format!("{waste:.2}").replace('.', ",");
+                                    status_out = Some(format!(
+                                        "Gotowe: {n_sheets} {sheet_word} · odpad {waste_str} m² · wyk. {util:.1}% ({:.1} s)",
+                                        res.elapsed_secs
+                                    ));
+                                    finish_summary_label = "Gotowe".to_string();
+                                    finish_summary_detail = format!(
+                                        "{n_sheets} {sheet_word} · odpad {waste_str} m² · wyk. {util:.1}%"
+                                    );
+                                }
                                 if self.active_sheet_idx >= n_sheets && n_sheets > 0 {
                                     self.active_sheet_idx = 0;
                                 }
@@ -365,6 +497,8 @@ impl NestingUiState {
                             }
                             Err(err) => {
                                 status_out = Some(format!("Błąd nestingu: {err}"));
+                                finish_summary_label = "Błąd obliczeń".to_string();
+                                finish_summary_detail = err;
                             }
                         }
                     }
@@ -377,6 +511,8 @@ impl NestingUiState {
                             Ok((new_sheet, leftover_ids)) => {
                                 let placed_cnt = new_sheet.placed.len();
                                 let util = new_sheet.utilization_pct;
+                                let waste_str =
+                                    format!("{:.2}", new_sheet.waste_m2).replace('.', ",");
                                 // Usuń ze Schowka te pozycje, które były zaznaczone do wrzucenia,
                                 // a potem dopisz z powrotem ewentualne `leftover_ids` (nic nie ginie!)
                                 self.clipboard.retain(|c| !c.selected);
@@ -430,16 +566,23 @@ impl NestingUiState {
                                     String::new()
                                 } else {
                                     format!(
-                                        " · {} szt. wróciło do Schowka",
+                                        " · {} szt. → Schowek",
                                         leftover_ids.len()
                                     )
                                 };
                                 status_out = Some(format!(
-                                    "Przeliczono Płytę {sheet_num_1based}: {placed_cnt} szt. · Wyk. {util:.1}%{rem_note}"
+                                    "Przeliczono Płytę {sheet_num_1based}: {placed_cnt} szt. · odpad {waste_str} m² · wyk. {util:.1}%{rem_note}"
                                 ));
+                                finish_summary_label =
+                                    format!("Gotowe · Płyta {sheet_num_1based}");
+                                finish_summary_detail = format!(
+                                    "{placed_cnt} szt. · odpad {waste_str} m²{rem_note}"
+                                );
                             }
                             Err(err) => {
                                 status_out = Some(format!("Błąd dopakowania płyty: {err}"));
+                                finish_summary_label = "Błąd obliczeń".to_string();
+                                finish_summary_detail = err;
                             }
                         }
                     }
@@ -448,6 +591,22 @@ impl NestingUiState {
         }
 
         if finished {
+            let final_elapsed = self
+                .run_started_at
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
+            if !finish_summary_label.is_empty() {
+                Self::push_progress_step_to(
+                    &mut self.progress_log,
+                    &finish_summary_label,
+                    &finish_summary_detail,
+                    final_elapsed,
+                );
+            }
+            self.run_finish_elapsed_s = final_elapsed;
+            self.run_finish_ok = !self.run_was_cancelled;
+            self.run_finish_hold_until = Some(Instant::now() + Duration::from_millis(1500));
+            self.live_compression_width_mm = None;
             self.is_running = false;
             self.worker_rx = None;
             self.cancel_flag = None;
@@ -458,6 +617,7 @@ impl NestingUiState {
     }
 
     pub fn stop_worker(&mut self) {
+        self.run_was_cancelled = true;
         if let Some(ref flag) = self.cancel_flag {
             flag.store(true, Ordering::Relaxed);
         }
@@ -768,6 +928,14 @@ impl NestingUiState {
 
         self.is_running = true;
         self.run_started_at = Some(Instant::now());
+        self.run_time_limit_secs = cfg.nest_time_secs.clamp(2, 600);
+        self.run_was_cancelled = false;
+        self.progress_log.clear();
+        self.run_finish_hold_until = None;
+        self.live_compression_width_mm = None;
+        self.drawer_open = false;
+        self.sheet_popover_open = false;
+        self.params_popover_open = false;
         self.cancel_flag = Some(cancel_flag);
         self.worker_rx = Some(rx);
 
@@ -879,6 +1047,14 @@ impl NestingUiState {
 
         self.is_running = true;
         self.run_started_at = Some(Instant::now());
+        self.run_time_limit_secs = cfg.nest_time_secs.clamp(2, 20);
+        self.run_was_cancelled = false;
+        self.progress_log.clear();
+        self.run_finish_hold_until = None;
+        self.live_compression_width_mm = None;
+        self.drawer_open = false;
+        self.sheet_popover_open = false;
+        self.params_popover_open = false;
         self.cancel_flag = Some(cancel_flag);
         self.worker_rx = Some(rx);
         self.ctx_menu_part = None;
@@ -887,7 +1063,9 @@ impl NestingUiState {
         let frozen_cnt = frozen_instances.len();
         let mat_clone = material_group.clone();
         std::thread::spawn(move || {
-            let outcome = repack_single_sheet(
+            let tx_prog = tx.clone();
+            let ctx_prog = ctx_clone.clone();
+            let outcome = repack_single_sheet_with_progress(
                 sheet_index,
                 &mat_clone,
                 &frozen_instances,
@@ -895,6 +1073,13 @@ impl NestingUiState {
                 &parts_snapshot,
                 &nest_cfg,
                 cancel_for_thread,
+                move |progress| {
+                    let _ = tx_prog.send(WorkerMsg::SingleSheetProgress {
+                        target_sheet_idx,
+                        progress,
+                    });
+                    ctx_prog.request_repaint();
+                },
             )
             .map_err(|e| e.to_string());
 
@@ -1098,6 +1283,26 @@ impl NestingUiState {
                     export_split_csv_per_sheet_files(csv_path, folder, &sheet_stems, &res.sheets)?;
                 csv_note.push_str(&format!(" + {}× płytowe .csv", split.len()));
             }
+            if cfg.nest_export_biesse_labels {
+                let biesse_opts = BiesseLabelExportOptions {
+                    project_name: prefix.clone(),
+                    biesse_base_dir: cfg.nest_biesse_base_dir.clone(),
+                    label_name: cfg.nest_biesse_label_name.clone(),
+                    layout_name: cfg.nest_biesse_layout_name.clone(),
+                    ..BiesseLabelExportOptions::default()
+                };
+                let b_stats = export_biesse_labels_package(
+                    folder,
+                    csv_path,
+                    &res.sheets,
+                    &self.last_parts_snapshot,
+                    &biesse_opts,
+                )?;
+                csv_note.push_str(&format!(
+                    " + Biesse (.mno + {}×DrwP)",
+                    b_stats.unique_drwp_count
+                ));
+            }
         }
 
         let used_stock_ids: Vec<u64> = res
@@ -1123,6 +1328,62 @@ impl NestingUiState {
             "Zapisano {} płyt ({prefix}_01.dxf…){report_note}{csv_note} w {}",
             res.sheets.len(),
             folder.display()
+        ))
+    }
+
+    pub fn export_biesse_labels_only_dialog(
+        &mut self,
+        default_dir: &str,
+        cfg: &AppConfig,
+    ) -> Result<String, String> {
+        let Some(ref res) = self.result else {
+            return Err("Najpierw uruchom nesting, aby wygenerować płyty".to_string());
+        };
+        if res.sheets.is_empty() {
+            return Err("Brak ułożonych arkuszy do wygenerowania naklejek".to_string());
+        }
+        let Some(ref csv_path) = self.loaded_csv_path else {
+            return Err(
+                "Eksport naklejek BiessePrint wymaga wczytanego pliku CSV zamówienia".to_string(),
+            );
+        };
+
+        let start_dir = if !self.export_custom_dir.trim().is_empty() {
+            self.export_custom_dir.as_str()
+        } else {
+            default_dir
+        };
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Wybierz folder docelowy dla zestawu naklejek BiessePrint (.mno + DrwP)");
+        if !start_dir.trim().is_empty() && PathBuf::from(start_dir).exists() {
+            dlg = dlg.set_directory(start_dir);
+        }
+        let Some(folder) = dlg.pick_folder() else {
+            return Err(String::new());
+        };
+
+        let prefix = sanitize_export_prefix(&cfg.nest_export_prefix);
+        let biesse_opts = BiesseLabelExportOptions {
+            project_name: prefix,
+            biesse_base_dir: cfg.nest_biesse_base_dir.clone(),
+            label_name: cfg.nest_biesse_label_name.clone(),
+            layout_name: cfg.nest_biesse_layout_name.clone(),
+            ..BiesseLabelExportOptions::default()
+        };
+        let stats = export_biesse_labels_package(
+            &folder,
+            csv_path,
+            &res.sheets,
+            &self.last_parts_snapshot,
+            &biesse_opts,
+        )?;
+        Ok(format!(
+            "Zapisano naklejki BiessePrint: {} płyt, {}×DrwP.jpg (CSV {}/{}) w {}",
+            stats.sheets_count,
+            stats.unique_drwp_count,
+            stats.matched_csv_count,
+            stats.parts_count,
+            stats.out_dir.display()
         ))
     }
 
@@ -3678,161 +3939,31 @@ impl NestingUiState {
         let mut sheet_btn_rect = Rect::NOTHING;
         let mut params_btn_rect = Rect::NOTHING;
         let mut trigger_single_sheet_export = false;
+        let mut trigger_biesse_labels_export = false;
 
+        let show_progress_panel = self.is_running || self.is_in_finish_hold();
         let bottom_resp = egui::TopBottomPanel::bottom("nesting_bottom_controls")
             .exact_height(H_NEST_BAR)
             .frame(
                 Frame::NONE
                     .fill(BG_2)
                     .stroke(Stroke::new(1.0_f32, LINE_2))
-                    .inner_margin(Margin::symmetric(12, 10)),
+                    .inner_margin(Margin::symmetric(12, 6)),
             )
             .show_inside(ui, |ui| {
-                // Płynny pasek postępu (3 px) wzdłuż górnej krawędzi paska podczas liczenia
-                let bar_full = ui.max_rect().expand2(Vec2::new(12.0, 10.0));
-                if self.is_running {
-                    let elapsed_s = self
-                        .run_started_at
-                        .map(|t| t.elapsed().as_secs_f32())
-                        .unwrap_or(0.0);
-                    let target_pct = if cfg.nest_time_secs > 0 {
-                        (elapsed_s / cfg.nest_time_secs as f32).clamp(0.02, 1.0)
-                    } else {
-                        0.5
-                    };
-                    let anim_pct = ctx.animate_value_with_time(
-                        egui::Id::new("nest_bar_prog_val"),
-                        target_pct,
-                        0.20,
-                    );
-                    let prog_r = Rect::from_min_size(
-                        bar_full.left_top(),
-                        Vec2::new(bar_full.width() * anim_pct, 3.0),
-                    );
-                    ui.painter().rect_filled(prog_r, 0.0_f32, ACC_2);
-                }
-
                 let compact_mode = center_width < 980.0;
+                let shift_held = ctx.input(|i| i.modifiers.shift);
+                let can_single = !self.show_unplaced_tab
+                    && self
+                        .result
+                        .as_ref()
+                        .is_some_and(|r| self.active_sheet_idx < r.sheets.len());
 
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0_f32;
-
-                    // 1. Skonsolidowana kontrolka PŁYTA (otwiera popover z presetami + Dł/Sz)
-                    let preset_tag = sheet_preset_short_name(cfg.nest_sheet_length, cfg.nest_sheet_width);
-                    let sheet_lbl = if let Some(pn) = preset_tag {
-                        format!(
-                            "PŁYTA  {}×{} · {pn}",
-                            format_num(cfg.nest_sheet_length),
-                            format_num(cfg.nest_sheet_width)
-                        )
-                    } else {
-                        format!(
-                            "PŁYTA  {}×{} mm",
-                            format_num(cfg.nest_sheet_length),
-                            format_num(cfg.nest_sheet_width)
-                        )
-                    };
-                    let s_resp = btn(
-                        ui,
-                        BtnSpec::new("nest_sheet_pop_btn", &sheet_lbl)
-                            .icon(Icon::Sheet)
-                            .trailing_icon(Icon::ChevronDown)
-                            .height(H_BAR_CTRL)
-                            .active(self.sheet_popover_open)
-                            .enabled(!self.is_running)
-                            .disabled_reason("Parametry zablokowane podczas obliczeń")
-                            .hint("Kliknij, aby wybrać format płyty lub wpisać własny wymiar Dł × Sz"),
-                    );
-                    sheet_btn_rect = s_resp.rect;
-                    if s_resp.clicked() {
-                        self.sheet_popover_open = !self.sheet_popover_open;
-                        self.params_popover_open = false;
-                    }
-
-                    ui.separator();
-
-                    // 2. Pola parametrów: Margines, a przy szerokim oknie też Frez/Luz i Czas
-                    ui.label(RichText::new("Margines").size(FS_SM).color(TX_2));
-                    if num_field_f64(
-                        ui,
-                        "nest_bar_trim",
-                        &mut cfg.nest_trim_mm,
-                        0.0..=150.0,
-                        0.5,
-                        1,
-                        "mm",
-                        None,
-                        64.0,
-                        H_BAR_CTRL,
-                        !self.is_running,
-                    ) {
-                        cfg_changed = true;
-                    }
-
-                    if !compact_mode {
-                        ui.label(RichText::new("Frez/Luz").size(FS_SM).color(TX_2));
-                        if num_field_f64(
-                            ui,
-                            "nest_bar_kerf",
-                            &mut cfg.nest_kerf_mm,
-                            0.0..=80.0,
-                            0.5,
-                            1,
-                            "mm",
-                            None,
-                            64.0,
-                            H_BAR_CTRL,
-                            !self.is_running,
-                        ) {
-                            cfg_changed = true;
-                        }
-
-                        ui.label(RichText::new("Czas").size(FS_SM).color(TX_2));
-                        let mut secs_f = cfg.nest_time_secs as f64;
-                        if num_field_f64(
-                            ui,
-                            "nest_bar_time",
-                            &mut secs_f,
-                            2.0..=300.0,
-                            1.0,
-                            0,
-                            "s",
-                            None,
-                            56.0,
-                            H_BAR_CTRL,
-                            !self.is_running,
-                        ) {
-                            cfg.nest_time_secs = secs_f.round() as u64;
-                            cfg_changed = true;
-                        }
-                    } else {
-                        let p_resp = btn(
-                            ui,
-                            BtnSpec::new("nest_compact_params_btn", "Parametry")
-                                .trailing_icon(Icon::ChevronDown)
-                                .height(H_BAR_CTRL)
-                                .active(self.params_popover_open)
-                                .enabled(!self.is_running)
-                                .disabled_reason("Parametry zablokowane podczas obliczeń"),
-                        );
-                        params_btn_rect = p_resp.rect;
-                        if p_resp.clicked() {
-                            self.params_popover_open = !self.params_popover_open;
-                            self.sheet_popover_open = false;
-                        }
-                    }
-
-                    // 3. Prawa strona: Split-button Uruchom nesting + Split-button Eksport + status pracy
+                if show_progress_panel {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0_f32;
 
-                        let shift_held = ctx.input(|i| i.modifiers.shift);
-                        let can_single = !self.show_unplaced_tab
-                            && self
-                                .result
-                                .as_ref()
-                                .is_some_and(|r| self.active_sheet_idx < r.sheets.len());
-
+                        // Prawa strona: Zatrzymaj (w trakcie) lub Uruchom nesting (podczas 1,5 s podsumowania)
                         if self.is_running {
                             if btn(
                                 ui,
@@ -3840,7 +3971,7 @@ impl NestingUiState {
                                     .icon(Icon::Stop)
                                     .variant(BtnVariant::Danger)
                                     .height(H_BAR_CTRL)
-                                    .min_width(142.0)
+                                    .min_width(172.0)
                                     .hint("Zatrzymaj obliczenia i zachowaj najlepszy dotychczasowy wynik"),
                             )
                             .clicked()
@@ -3893,7 +4024,11 @@ impl NestingUiState {
                                 },
                             );
 
-                            if main_run_resp.clicked() || run_single_from_menu || run_new_seed_from_menu || run_unfreeze_all_from_menu {
+                            if main_run_resp.clicked()
+                                || run_single_from_menu
+                                || run_new_seed_from_menu
+                                || run_unfreeze_all_from_menu
+                            {
                                 if run_new_seed_from_menu {
                                     cfg.nest_rng_seed = cfg.nest_rng_seed.wrapping_add(1);
                                     cfg_changed = true;
@@ -3907,7 +4042,8 @@ impl NestingUiState {
                                         }
                                     }
                                 }
-                                let do_single = run_single_from_menu || (shift_held && can_single && main_run_resp.clicked());
+                                let do_single = run_single_from_menu
+                                    || (shift_held && can_single && main_run_resp.clicked());
                                 let outcome = if do_single {
                                     self.start_single_sheet_repack(
                                         ctx,
@@ -3927,6 +4063,7 @@ impl NestingUiState {
                             }
                         }
 
+                        // Przycisk Eksport (zablokowany podczas obliczeń)
                         let has_sheets = self
                             .result
                             .as_ref()
@@ -3937,18 +4074,11 @@ impl NestingUiState {
                         } else {
                             "Najpierw uruchom nesting, aby wygenerować płyty"
                         };
-
                         let exp_variant = if self.loaded_csv_path.is_some() {
                             BtnVariant::Violet
                         } else {
                             BtnVariant::Primary
                         };
-                        let exp_hint = if self.loaded_csv_path.is_some() {
-                            "Eksport płyt DXF, raportu HTML i aktualizacja CSV zamówienia (CSV wczytany)"
-                        } else {
-                            "Otwiera podgląd eksportu płyt DXF i raportu HTML (bez CSV)"
-                        };
-
                         let main_exp_resp = split_button(
                             ui,
                             "nest_exp_split",
@@ -3957,8 +4087,7 @@ impl NestingUiState {
                                 .icon(Icon::Export)
                                 .height(H_BAR_CTRL)
                                 .enabled(exp_enabled)
-                                .disabled_reason(exp_reason)
-                                .hint(exp_hint),
+                                .disabled_reason(exp_reason),
                             exp_enabled,
                             |m| {
                                 if m.item(Some(Icon::Export), "Eksportuj wszystkie płyty…", "", true) {
@@ -3972,26 +4101,13 @@ impl NestingUiState {
                                 ) {
                                     trigger_single_sheet_export = true;
                                 }
-                                m.separator();
-                                let html_ico = if cfg.nest_export_html_report {
-                                    Some(Icon::Check)
-                                } else {
-                                    None
-                                };
-                                if m.item(html_ico, "Generuj raport HTML (A4)", "", true) {
-                                    cfg.nest_export_html_report = !cfg.nest_export_html_report;
-                                    cfg_changed = true;
-                                }
-                                if self.loaded_csv_path.is_some() {
-                                    let csv_ico = if cfg.nest_split_csv_per_sheet {
-                                        Some(Icon::Check)
-                                    } else {
-                                        None
-                                    };
-                                    if m.item(csv_ico, "Tnij CSV per płyta", "", true) {
-                                        cfg.nest_split_csv_per_sheet = !cfg.nest_split_csv_per_sheet;
-                                        cfg_changed = true;
-                                    }
+                                if m.item(
+                                    Some(Icon::Export),
+                                    "Eksportuj same naklejki Biesse (.mno)…",
+                                    "",
+                                    self.loaded_csv_path.is_some(),
+                                ) {
+                                    trigger_biesse_labels_export = true;
                                 }
                             },
                         );
@@ -3999,29 +4115,470 @@ impl NestingUiState {
                             self.export_modal_open = true;
                         }
 
-                        // Podczas liczenia: zwięzła linia fazy, czasu i najlepszego wyniku
-                        if self.is_running {
-                            let elapsed_s = self
-                                .run_started_at
+                        // Lewa / środkowa strefa Panelu Postępu (czas + 2 wiersze dziennika + pasek 3 px)
+                        let trk_w = (ui.available_width() - 6.0).max(160.0);
+                        let trk_h = ui.available_height().max(40.0);
+                        let (trk_rect, trk_resp) =
+                            ui.allocate_exact_size(Vec2::new(trk_w, trk_h), Sense::click());
+                        if !self.is_running && trk_resp.clicked() {
+                            self.run_finish_hold_until = None;
+                        }
+
+                        let p = ui.painter_at(trk_rect);
+                        let elapsed_s = if self.is_running {
+                            self.run_started_at
                                 .map(|t| t.elapsed().as_secs_f32())
-                                .unwrap_or(0.0);
-                            let (phase, util) = self
-                                .result
-                                .as_ref()
-                                .map(|r| (r.phase_label.as_str(), r.total_utilization_pct))
-                                .unwrap_or(("Inicjalizacja", 0.0));
-                            ui.label(
-                                RichText::new(format!(
-                                    "{phase} · {elapsed_s:.1}s/{}s · {util:.1}%",
-                                    cfg.nest_time_secs
-                                ))
-                                .monospace()
-                                .size(FS_SM)
-                                .color(ACC_2),
+                                .unwrap_or(0.0)
+                        } else {
+                            self.run_finish_elapsed_s
+                        };
+                        let limit_s = self.run_time_limit_secs.max(1) as f32;
+                        let target_pct = if self.is_running {
+                            (elapsed_s / limit_s).clamp(0.02, 1.0)
+                        } else if self.run_finish_ok {
+                            1.0
+                        } else {
+                            (elapsed_s / limit_s).clamp(0.02, 1.0)
+                        };
+                        let anim_pct = ctx.animate_value_with_time(
+                            egui::Id::new("nest_bar_prog_val"),
+                            target_pct,
+                            0.18,
+                        );
+
+                        // Cienki pasek postępu (3 px) uniesiony 2 px nad dolną krawędzią strefy
+                        let bar_h = 3.0_f32;
+                        let bar_top = trk_rect.bottom() - bar_h - 1.0;
+                        let bar_bg = Rect::from_min_size(
+                            Pos2::new(trk_rect.left(), bar_top),
+                            Vec2::new(trk_rect.width(), bar_h),
+                        );
+                        p.rect_filled(bar_bg, 0.0_f32, BG_0);
+                        let bar_col = if self.is_running {
+                            PROG_BAR
+                        } else if self.run_finish_ok {
+                            OK
+                        } else {
+                            WARN
+                        };
+                        let bar_fg = Rect::from_min_size(
+                            bar_bg.min,
+                            Vec2::new(bar_bg.width() * anim_pct, bar_h),
+                        );
+                        p.rect_filled(bar_fg, 0.0_f32, bar_col);
+
+                        // Zegar po lewej (format 0:00 / 1:00)
+                        let fmt_mm_ss = |s: f32| -> String {
+                            let total = s.max(0.0).floor() as u64;
+                            format!("{}:{:02}", total / 60, total % 60)
+                        };
+                        let time_str = fmt_mm_ss(elapsed_s);
+                        let lim_str = format!(" / {}", fmt_mm_ss(limit_s));
+                        let clock_base_y = bar_top - 6.0;
+                        let g_big = p.layout_no_wrap(
+                            time_str,
+                            FontId::monospace(21.0),
+                            TX,
+                        );
+                        let g_lim = p.layout_no_wrap(
+                            lim_str,
+                            FontId::monospace(11.0),
+                            TX_3,
+                        );
+                        let big_pos = Pos2::new(trk_rect.left(), clock_base_y - g_big.size().y);
+                        let lim_pos = Pos2::new(
+                            big_pos.x + g_big.size().x,
+                            clock_base_y - g_lim.size().y - 2.0,
+                        );
+                        p.galley(big_pos, g_big, TX);
+                        p.galley(lim_pos, g_lim, TX_3);
+
+                        // Dziennik 2 ostatnich wierszy czynności (nowe od dołu, starszy wyżej przygaszony)
+                        let log_left = trk_rect.left() + 128.0;
+                        let log_right = trk_rect.right();
+                        if log_right - log_left > 60.0 {
+                            let log_clip = Rect::from_min_max(
+                                Pos2::new(log_left, trk_rect.top()),
+                                Pos2::new(log_right, bar_top - 3.0),
                             );
+                            let lp = ui.painter_at(log_clip);
+                            let total_entries = self.progress_log.len();
+                            let visible_slice: &[ProgressLogEntry] = if total_entries >= 2 {
+                                &self.progress_log[total_entries - 2..]
+                            } else {
+                                &self.progress_log[..]
+                            };
+                            let time_now = ctx.input(|i| i.time);
+                            let row_h = 15.0_f32;
+                            let bottom_row_cy = bar_top - 11.5;
+
+                            if visible_slice.is_empty() {
+                                let cy = bottom_row_cy;
+                                ui_kit::draw_spinner(
+                                    &lp,
+                                    Pos2::new(log_left + 6.0, cy),
+                                    4.5,
+                                    1.4,
+                                    WARN,
+                                    time_now,
+                                );
+                                lp.text(
+                                    Pos2::new(log_left + 18.0, cy),
+                                    Align2::LEFT_CENTER,
+                                    "0:00",
+                                    FontId::monospace(10.5),
+                                    TX_3,
+                                );
+                                lp.text(
+                                    Pos2::new(log_left + 52.0, cy),
+                                    Align2::LEFT_CENTER,
+                                    "Przygotowanie obliczeń…",
+                                    FontId::monospace(11.0),
+                                    TX,
+                                );
+                            } else {
+                                for (idx, entry) in visible_slice.iter().enumerate() {
+                                    let is_latest = idx + 1 == visible_slice.len();
+                                    let rows_above = (visible_slice.len() - 1 - idx) as f32;
+                                    let cy = bottom_row_cy - rows_above * (row_h + 2.0);
+                                    let alpha = if is_latest { 1.0 } else { 0.62 };
+
+                                    let ico_center = Pos2::new(log_left + 6.0, cy);
+                                    if is_latest && self.is_running {
+                                        ui_kit::draw_spinner(
+                                            &lp,
+                                            ico_center,
+                                            4.5,
+                                            1.4,
+                                            WARN,
+                                            time_now,
+                                        );
+                                    } else if is_latest && !self.run_finish_ok {
+                                        let r_ico = Rect::from_center_size(ico_center, Vec2::splat(10.0));
+                                        draw_icon(&lp, Icon::Stop, r_ico, WARN);
+                                    } else {
+                                        let r_ico = Rect::from_center_size(ico_center, Vec2::splat(10.5));
+                                        draw_icon(&lp, Icon::Check, r_ico, ui_kit::with_alpha(OK, alpha));
+                                    }
+
+                                    let ts = fmt_mm_ss(entry.elapsed_s);
+                                    lp.text(
+                                        Pos2::new(log_left + 18.0, cy),
+                                        Align2::LEFT_CENTER,
+                                        ts,
+                                        FontId::monospace(10.5),
+                                        ui_kit::with_alpha(TX_3, alpha),
+                                    );
+
+                                    let line_txt = if entry.detail.is_empty() {
+                                        entry.label.clone()
+                                    } else {
+                                        format!("{} · {}", entry.label, entry.detail)
+                                    };
+                                    let txt_col = if is_latest {
+                                        TX
+                                    } else {
+                                        ui_kit::with_alpha(TX_2, alpha)
+                                    };
+                                    lp.text(
+                                        Pos2::new(log_left + 52.0, cy),
+                                        Align2::LEFT_CENTER,
+                                        line_txt,
+                                        FontId::monospace(11.0),
+                                        txt_col,
+                                    );
+                                }
+                            }
                         }
                     });
-                });
+                } else {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+
+                        // 1. Skonsolidowana kontrolka PŁYTA (otwiera popover z presetami + Dł/Sz)
+                        let preset_tag =
+                            sheet_preset_short_name(cfg.nest_sheet_length, cfg.nest_sheet_width);
+                        let sheet_lbl = if let Some(pn) = preset_tag {
+                            format!(
+                                "PŁYTA  {}×{} · {pn}",
+                                format_num(cfg.nest_sheet_length),
+                                format_num(cfg.nest_sheet_width)
+                            )
+                        } else {
+                            format!(
+                                "PŁYTA  {}×{} mm",
+                                format_num(cfg.nest_sheet_length),
+                                format_num(cfg.nest_sheet_width)
+                            )
+                        };
+                        let s_resp = btn(
+                            ui,
+                            BtnSpec::new("nest_sheet_pop_btn", &sheet_lbl)
+                                .icon(Icon::Sheet)
+                                .trailing_icon(Icon::ChevronDown)
+                                .height(H_BAR_CTRL)
+                                .active(self.sheet_popover_open)
+                                .enabled(!self.is_running)
+                                .disabled_reason("Parametry zablokowane podczas obliczeń")
+                                .hint("Kliknij, aby wybrać format płyty lub wpisać własny wymiar Dł × Sz"),
+                        );
+                        sheet_btn_rect = s_resp.rect;
+                        if s_resp.clicked() {
+                            self.sheet_popover_open = !self.sheet_popover_open;
+                            self.params_popover_open = false;
+                        }
+
+                        ui.separator();
+
+                        // 2. Pola parametrów: Margines, a przy szerokim oknie też Frez/Luz i Czas
+                        ui.label(RichText::new("Margines").size(FS_SM).color(TX_2));
+                        if num_field_f64(
+                            ui,
+                            "nest_bar_trim",
+                            &mut cfg.nest_trim_mm,
+                            0.0..=150.0,
+                            0.5,
+                            1,
+                            "mm",
+                            None,
+                            64.0,
+                            H_BAR_CTRL,
+                            !self.is_running,
+                        ) {
+                            cfg_changed = true;
+                        }
+
+                        if !compact_mode {
+                            ui.label(RichText::new("Frez/Luz").size(FS_SM).color(TX_2));
+                            if num_field_f64(
+                                ui,
+                                "nest_bar_kerf",
+                                &mut cfg.nest_kerf_mm,
+                                0.0..=80.0,
+                                0.5,
+                                1,
+                                "mm",
+                                None,
+                                64.0,
+                                H_BAR_CTRL,
+                                !self.is_running,
+                            ) {
+                                cfg_changed = true;
+                            }
+
+                            ui.label(RichText::new("Czas").size(FS_SM).color(TX_2));
+                            let mut secs_f = cfg.nest_time_secs as f64;
+                            if num_field_f64(
+                                ui,
+                                "nest_bar_time",
+                                &mut secs_f,
+                                2.0..=300.0,
+                                1.0,
+                                0,
+                                "s",
+                                None,
+                                56.0,
+                                H_BAR_CTRL,
+                                !self.is_running,
+                            ) {
+                                cfg.nest_time_secs = secs_f.round() as u64;
+                                cfg_changed = true;
+                            }
+                        } else {
+                            let p_resp = btn(
+                                ui,
+                                BtnSpec::new("nest_compact_params_btn", "Parametry")
+                                    .trailing_icon(Icon::ChevronDown)
+                                    .height(H_BAR_CTRL)
+                                    .active(self.params_popover_open)
+                                    .enabled(!self.is_running)
+                                    .disabled_reason("Parametry zablokowane podczas obliczeń"),
+                            );
+                            params_btn_rect = p_resp.rect;
+                            if p_resp.clicked() {
+                                self.params_popover_open = !self.params_popover_open;
+                                self.sheet_popover_open = false;
+                            }
+                        }
+
+                        // 3. Prawa strona: Split-button Uruchom nesting + Split-button Eksport
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0_f32;
+
+                            let run_lbl = if shift_held && can_single {
+                                format!("Przelicz płytę {}", self.active_sheet_idx + 1)
+                            } else {
+                                "Uruchom nesting".to_string()
+                            };
+                            let mut run_single_from_menu = false;
+                            let mut run_new_seed_from_menu = false;
+                            let mut run_unfreeze_all_from_menu = false;
+
+                            let main_run_resp = split_button(
+                                ui,
+                                "nest_run_split",
+                                BtnSpec::new("nest_run_main", &run_lbl)
+                                    .icon(Icon::Play)
+                                    .variant(BtnVariant::Success)
+                                    .height(H_BAR_CTRL)
+                                    .min_width(148.0)
+                                    .hint("Uruchom pełny nesting lub wybierz wariant z menu obok"),
+                                true,
+                                |m| {
+                                    if m.item(
+                                        Some(Icon::Refresh),
+                                        "Przelicz otwartą płytę",
+                                        "",
+                                        can_single,
+                                    ) {
+                                        run_single_from_menu = true;
+                                    }
+                                    if m.item(Some(Icon::Play), "Nowy wariant (Seed +1)", "", true) {
+                                        run_new_seed_from_menu = true;
+                                    }
+                                    let any_frozen = !self.collect_frozen_placements().is_empty();
+                                    if m.item(
+                                        Some(Icon::Unfreeze),
+                                        "Odmróź wszystko i uruchom",
+                                        "",
+                                        any_frozen,
+                                    ) {
+                                        run_unfreeze_all_from_menu = true;
+                                    }
+                                },
+                            );
+
+                            if main_run_resp.clicked()
+                                || run_single_from_menu
+                                || run_new_seed_from_menu
+                                || run_unfreeze_all_from_menu
+                            {
+                                if run_new_seed_from_menu {
+                                    cfg.nest_rng_seed = cfg.nest_rng_seed.wrapping_add(1);
+                                    cfg_changed = true;
+                                }
+                                if run_unfreeze_all_from_menu {
+                                    if let Some(ref mut res) = self.result {
+                                        for s in &mut res.sheets {
+                                            for p in &mut s.placed {
+                                                p.frozen = false;
+                                            }
+                                        }
+                                    }
+                                }
+                                let do_single = run_single_from_menu
+                                    || (shift_held && can_single && main_run_resp.clicked());
+                                let outcome = if do_single {
+                                    self.start_single_sheet_repack(
+                                        ctx,
+                                        cfg,
+                                        Some(self.active_sheet_idx),
+                                    )
+                                } else {
+                                    self.start_nesting(ctx, step_panels, cfg)
+                                };
+                                match outcome {
+                                    Ok(msg) => status_msg = Some(msg),
+                                    Err(err) => {
+                                        ui_kit::push_toast(ctx, ToastKind::Warning, err.clone());
+                                        status_msg = Some(err);
+                                    }
+                                }
+                            }
+
+                            let has_sheets = self
+                                .result
+                                .as_ref()
+                                .is_some_and(|r| !r.sheets.is_empty());
+                            let exp_enabled = has_sheets && !self.is_running;
+                            let exp_reason = "Najpierw uruchom nesting, aby wygenerować płyty";
+
+                            let exp_variant = if self.loaded_csv_path.is_some() {
+                                BtnVariant::Violet
+                            } else {
+                                BtnVariant::Primary
+                            };
+                            let exp_hint = if self.loaded_csv_path.is_some() {
+                                "Eksport płyt DXF, raportu HTML i aktualizacja CSV zamówienia (CSV wczytany)"
+                            } else {
+                                "Otwiera podgląd eksportu płyt DXF i raportu HTML (bez CSV)"
+                            };
+
+                            let main_exp_resp = split_button(
+                                ui,
+                                "nest_exp_split",
+                                BtnSpec::new("nest_exp_main", "Eksport")
+                                    .variant(exp_variant)
+                                    .icon(Icon::Export)
+                                    .height(H_BAR_CTRL)
+                                    .enabled(exp_enabled)
+                                    .disabled_reason(exp_reason)
+                                    .hint(exp_hint),
+                                exp_enabled,
+                                |m| {
+                                    if m.item(Some(Icon::Export), "Eksportuj wszystkie płyty…", "", true) {
+                                        self.export_modal_open = true;
+                                    }
+                                    if m.item(
+                                        Some(Icon::File),
+                                        "Eksportuj tylko otwartą płytę…",
+                                        "",
+                                        can_single,
+                                    ) {
+                                        trigger_single_sheet_export = true;
+                                    }
+                                    if m.item(
+                                        Some(Icon::Export),
+                                        "Eksportuj same naklejki Biesse (.mno)…",
+                                        "",
+                                        self.loaded_csv_path.is_some(),
+                                    ) {
+                                        trigger_biesse_labels_export = true;
+                                    }
+                                    m.separator();
+                                    let html_ico = if cfg.nest_export_html_report {
+                                        Some(Icon::Check)
+                                    } else {
+                                        None
+                                    };
+                                    if m.item(html_ico, "Generuj raport HTML (A4)", "", true) {
+                                        cfg.nest_export_html_report = !cfg.nest_export_html_report;
+                                        cfg_changed = true;
+                                    }
+                                    if self.loaded_csv_path.is_some() {
+                                        let csv_ico = if cfg.nest_split_csv_per_sheet {
+                                            Some(Icon::Check)
+                                        } else {
+                                            None
+                                        };
+                                        if m.item(csv_ico, "Tnij CSV per płyta", "", true) {
+                                            cfg.nest_split_csv_per_sheet = !cfg.nest_split_csv_per_sheet;
+                                            cfg_changed = true;
+                                        }
+                                        let biesse_ico = if cfg.nest_export_biesse_labels {
+                                            Some(Icon::Check)
+                                        } else {
+                                            None
+                                        };
+                                        if m.item(
+                                            biesse_ico,
+                                            "Generuj naklejki Biesse (.mno + DrwP)",
+                                            "",
+                                            true,
+                                        ) {
+                                            cfg.nest_export_biesse_labels =
+                                                !cfg.nest_export_biesse_labels;
+                                            cfg_changed = true;
+                                        }
+                                    }
+                                },
+                            );
+                            if main_exp_resp.clicked() && exp_enabled {
+                                self.export_modal_open = true;
+                            }
+                        });
+                    });
+                }
             });
 
         if trigger_single_sheet_export {
@@ -4031,6 +4588,25 @@ impl NestingUiState {
                 &cfg.default_open_dir
             };
             match self.export_single_sheet_dialog(self.active_sheet_idx, def_dir, cfg) {
+                Ok(msg) => {
+                    ui_kit::push_toast(ctx, ToastKind::Success, msg.clone());
+                    status_msg = Some(msg);
+                }
+                Err(err) if !err.is_empty() => {
+                    ui_kit::push_toast(ctx, ToastKind::Error, err.clone());
+                    status_msg = Some(err);
+                }
+                _ => {}
+            }
+        }
+
+        if trigger_biesse_labels_export {
+            let def_dir = if !cfg.default_save_dir.trim().is_empty() {
+                &cfg.default_save_dir
+            } else {
+                &cfg.default_open_dir
+            };
+            match self.export_biesse_labels_only_dialog(def_dir, cfg) {
                 Ok(msg) => {
                     ui_kit::push_toast(ctx, ToastKind::Success, msg.clone());
                     status_msg = Some(msg);
@@ -4253,9 +4829,11 @@ impl NestingUiState {
                 Pos2::new(center_left_x + center_width, bottom_bar_top_y),
             )
         });
-        let occluded_for_canvas = match drawer_rect_opt {
-            Some(dr) => Some(dr.union(pull_rect)),
-            None => Some(pull_rect),
+        let occluded_for_canvas = match (drawer_rect_opt, show_progress_panel) {
+            (Some(dr), false) => Some(dr.union(pull_rect)),
+            (Some(dr), true) => Some(dr),
+            (None, false) => Some(pull_rect),
+            (None, true) => None,
         };
 
         // 3. Główne pole nestingowe
@@ -4281,68 +4859,70 @@ impl NestingUiState {
             }
         }
 
-        // 4b. Rysowanie uchwytu wysuwania wkomponowanego w górną krawędź dolnego paska (na wierzchu szwu)
-        egui::Area::new(egui::Id::new("nest_bottom_bar_top_edge_pull"))
-            .order(Order::Foreground)
-            .fixed_pos(pull_rect.min)
-            .show(ctx, |ui| {
-                let (r, resp) = ui.allocate_exact_size(pull_rect.size(), Sense::click());
-                let hov = resp.hovered();
-                let hov_t = ctx.animate_bool_with_time(
-                    egui::Id::new("nest_pull_hov"),
-                    hov || self.drawer_open,
-                    0.12,
-                );
-                let bg = lerp_color(BG_2, BG_PRI, hov_t * 0.85);
-                let bd = lerp_color(LINE_2, ACC_2, hov_t);
-                let fg = lerp_color(TX_2, PRI_TX, hov_t);
-
-                let p = ui.painter();
-                p.rect_filled(r, 0.0_f32, bg);
-                p.rect_stroke(r, 0.0_f32, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
-
-                let lbl = "Zaawansowane";
-                let font = FontId::proportional(FS_SM);
-                let txt_w = p.layout_no_wrap(lbl.to_string(), font.clone(), fg).size().x;
-                let content_w = 10.0 + 5.0 + txt_w;
-                let mut x = r.center().x - content_w * 0.5;
-                let cy = r.center().y;
-                let chev_r = Rect::from_min_size(Pos2::new(x, cy - 5.0), Vec2::new(10.0, 10.0));
-                draw_icon(
-                    p,
-                    if self.drawer_open {
-                        Icon::ChevronDown
-                    } else {
-                        Icon::ChevronUp
-                    },
-                    chev_r,
-                    fg,
-                );
-                x += 15.0;
-
-                p.text(
-                    Pos2::new(x, cy),
-                    Align2::LEFT_CENTER,
-                    lbl,
-                    font,
-                    fg,
-                );
-
-                if hov {
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    ui_kit::set_hint(
-                        ctx,
-                        if self.drawer_open {
-                            "Kliknij ponownie (lub Esc), aby schować zaawansowane parametry"
-                        } else {
-                            "Rozwiń zaawansowane parametry algorytmu nestingu"
-                        },
+        // 4b. Rysowanie uchwytu wysuwania wkomponowanego w górną krawędź dolnego paska (ukryty podczas panelu postępu)
+        if !show_progress_panel {
+            egui::Area::new(egui::Id::new("nest_bottom_bar_top_edge_pull"))
+                .order(Order::Foreground)
+                .fixed_pos(pull_rect.min)
+                .show(ctx, |ui| {
+                    let (r, resp) = ui.allocate_exact_size(pull_rect.size(), Sense::click());
+                    let hov = resp.hovered();
+                    let hov_t = ctx.animate_bool_with_time(
+                        egui::Id::new("nest_pull_hov"),
+                        hov || self.drawer_open,
+                        0.12,
                     );
-                }
-                if resp.clicked() {
-                    self.drawer_open = !self.drawer_open;
-                }
-            });
+                    let bg = lerp_color(BG_2, BG_PRI, hov_t * 0.85);
+                    let bd = lerp_color(LINE_2, ACC_2, hov_t);
+                    let fg = lerp_color(TX_2, PRI_TX, hov_t);
+
+                    let p = ui.painter();
+                    p.rect_filled(r, 0.0_f32, bg);
+                    p.rect_stroke(r, 0.0_f32, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
+
+                    let lbl = "Zaawansowane";
+                    let font = FontId::proportional(FS_SM);
+                    let txt_w = p.layout_no_wrap(lbl.to_string(), font.clone(), fg).size().x;
+                    let content_w = 10.0 + 5.0 + txt_w;
+                    let mut x = r.center().x - content_w * 0.5;
+                    let cy = r.center().y;
+                    let chev_r = Rect::from_min_size(Pos2::new(x, cy - 5.0), Vec2::new(10.0, 10.0));
+                    draw_icon(
+                        p,
+                        if self.drawer_open {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronUp
+                        },
+                        chev_r,
+                        fg,
+                    );
+                    x += 15.0;
+
+                    p.text(
+                        Pos2::new(x, cy),
+                        Align2::LEFT_CENTER,
+                        lbl,
+                        font,
+                        fg,
+                    );
+
+                    if hov {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        ui_kit::set_hint(
+                            ctx,
+                            if self.drawer_open {
+                                "Kliknij ponownie (lub Esc), aby schować zaawansowane parametry"
+                            } else {
+                                "Rozwiń zaawansowane parametry algorytmu nestingu"
+                            },
+                        );
+                    }
+                    if resp.clicked() {
+                        self.drawer_open = !self.drawer_open;
+                    }
+                });
+        }
 
         // 5. Wąskie menu kontekstowe PPM dla formatki na płótnie
         if let Some((sheet_idx, inst_idx, part_id, part_name, is_frozen, menu_pos)) =
@@ -5193,7 +5773,12 @@ impl NestingUiState {
         } else {
             0
         };
-        let total_files = sheet_count + extra_html + extra_csv;
+        let extra_biesse = if self.loaded_csv_path.is_some() && cfg.nest_export_biesse_labels {
+            2
+        } else {
+            0
+        };
+        let total_files = sheet_count + extra_html + extra_csv + extra_biesse;
 
         let closed = show_modal_dlg(
             ctx,
@@ -5355,6 +5940,32 @@ impl NestingUiState {
                                 ACC_2,
                             );
                         }
+                        if self.loaded_csv_path.is_some() && cfg.nest_export_biesse_labels {
+                            let rw = ui.available_width();
+                            let (rr, _) =
+                                ui.allocate_exact_size(Vec2::new(rw, 24.0), Sense::hover());
+                            ui.painter().text(
+                                Pos2::new(rr.left() + 6.0, rr.center().y),
+                                Align2::LEFT_CENTER,
+                                format!(r"{preview_pfx}\OUT\{preview_pfx}.mno"),
+                                FontId::monospace(11.0),
+                                TX_2,
+                            );
+                            ui.painter().text(
+                                Pos2::new(rr.left() + col_file_w + 6.0, rr.center().y),
+                                Align2::LEFT_CENTER,
+                                "—",
+                                FontId::monospace(11.0),
+                                TX_3,
+                            );
+                            ui.painter().text(
+                                Pos2::new(rr.left() + col_file_w + col_cnt_w + 6.0, rr.center().y),
+                                Align2::LEFT_CENTER,
+                                "Naklejki Biesse (.mno + .xml + DrwP)",
+                                FontId::monospace(11.0),
+                                ACC_2,
+                            );
+                        }
                     });
 
                 ui.add_space(6.0_f32);
@@ -5389,6 +6000,23 @@ impl NestingUiState {
                             *cfg_changed = true;
                         }
                         ui.label(RichText::new("Tnij CSV per płyta").size(FS_SM).color(TX_2));
+                    });
+                    ui.horizontal(|ui| {
+                        if switch(
+                            ui,
+                            "dlg_nest_biesse_labels",
+                            &mut cfg.nest_export_biesse_labels,
+                            true,
+                        ) {
+                            *cfg_changed = true;
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Zestaw naklejek BiessePrint (.mno + .xml + StdGrafic\\DrwP*.jpg)",
+                            )
+                            .size(FS_SM)
+                            .color(TX_2),
+                        );
                     });
                 }
 
@@ -6632,6 +7260,44 @@ impl NestingUiState {
                         );
                         painter.galley(c_pos - galley.size() * 0.5, galley, lbl_col);
                     }
+                }
+            }
+
+            // Pionowa przerywana linia kompresji Sparrow (podczas fazy Kompresji)
+            if self.is_running {
+                if let Some(comp_x_mm) = self.live_compression_width_mm {
+                    let cx_clamped = comp_x_mm.clamp(0.0, sheet.sheet_length);
+                    let p_top = to_screen(cx_clamped, sheet.sheet_width);
+                    let p_bot = to_screen(cx_clamped, 0.0);
+                    let y0 = p_top.y.min(p_bot.y);
+                    let y1 = p_top.y.max(p_bot.y);
+                    let dash = 8.0_f32;
+                    let gap = 5.0_f32;
+                    let mut y = y0;
+                    let line_stroke = Stroke::new(1.8_f32, ui_kit::with_alpha(ACC_2, 0.92));
+                    while y < y1 {
+                        let seg_end = (y + dash).min(y1);
+                        painter.line_segment(
+                            [Pos2::new(p_top.x, y), Pos2::new(p_top.x, seg_end)],
+                            line_stroke,
+                        );
+                        y += dash + gap;
+                    }
+                    let lbl = format!("{:.0} mm", cx_clamped);
+                    let galley = painter.layout_no_wrap(lbl, FontId::monospace(10.5_f32), PRI_TX);
+                    let badge_pos = Pos2::new(p_top.x, y0 - 11.0);
+                    let badge_r = Rect::from_center_size(
+                        badge_pos,
+                        galley.size() + Vec2::new(8.0, 4.0),
+                    );
+                    painter.rect_filled(badge_r, 0.0_f32, BG_PRI);
+                    painter.rect_stroke(
+                        badge_r,
+                        0.0_f32,
+                        Stroke::new(1.0_f32, ACC_2),
+                        StrokeKind::Inside,
+                    );
+                    painter.galley(badge_pos - galley.size() * 0.5, galley, PRI_TX);
                 }
             }
 

@@ -38,7 +38,7 @@ use crate::dxf_writer::{
     ACI_GABARYT, DxfEntity, DxfExportOptions, DxfLayerDef, DxfScene, DxfVertex, build_dxf_scene,
     serialize_dxf_scene, sync_scene_grain_arrow, tessellate_dxf_polyline, transform_dxf_entity_ex,
 };
-use crate::model::{GrainDirection, Operation};
+use crate::model::{EdgeBanding, GrainDirection, Operation};
 use crate::rect_nesting::{is_rect_pass_eligible, pack_rectangular_sheet_with_demands};
 use crate::stock_sheets::StockSheetEntry;
 
@@ -204,6 +204,7 @@ pub struct NestInputPart {
     pub mirror_override: Option<bool>,
     /// `None` = domyślnie wynika ze słoja i trybu obrotu; `Some(true)` = zezwól na obrót 90°; `Some(false)` = zablokuj obrót 90°.
     pub rotation_90_override: Option<bool>,
+    pub edges: EdgeBanding,
     pub scene: DxfScene,
 }
 
@@ -316,6 +317,7 @@ impl NestInputPart {
             has_asymmetric_ops,
             mirror_override: None,
             rotation_90_override: None,
+            edges: panel_copy.edges,
             scene,
         }
     }
@@ -371,6 +373,7 @@ impl NestInputPart {
             has_asymmetric_ops: has_asym,
             mirror_override: None,
             rotation_90_override: None,
+            edges: EdgeBanding::default(),
             scene: imp.scene,
         })
     }
@@ -472,6 +475,8 @@ pub struct NestResult {
     pub total_waste_m2: f64,
     pub elapsed_secs: f64,
     pub phase_label: String,
+    pub phase_detail: String,
+    pub compression_width_mm: Option<f64>,
     pub is_finished: bool,
 }
 
@@ -546,7 +551,10 @@ struct LiveSheetListener<'a, F: FnMut(NestResult)> {
 
 impl<F: FnMut(NestResult)> SolutionListener for LiveSheetListener<'_, F> {
     fn report_phase(&mut self, phase: OptimizationPhase) {
-        self.phase = phase;
+        if self.phase != phase {
+            self.phase = phase;
+            self.last_emit = Instant::now() - Duration::from_secs(1);
+        }
     }
 
     fn report(&mut self, report: ReportType, solution: &SPSolution) {
@@ -590,20 +598,30 @@ impl<F: FnMut(NestResult)> SolutionListener for LiveSheetListener<'_, F> {
             all_sheets.push(live_sheet);
         }
 
-        let phase_str = match self.phase {
-            OptimizationPhase::Exploration => {
-                format!("Eksploracja · Arkusz {}", all_sheets.len().max(1))
-            }
-            OptimizationPhase::Compression => {
-                format!("Kompresja · Arkusz {}", all_sheets.len().max(1))
-            }
+        let sheet_num = all_sheets.len().max(1);
+        let placed_cnt = all_sheets.last().map(|s| s.placed.len()).unwrap_or(0);
+        let width_mm = (f64::from(sw) + self.shift_x).clamp(0.0, self.cfg.sheet_length);
+
+        let (phase_str, phase_detail, comp_w) = match self.phase {
+            OptimizationPhase::Exploration => (
+                format!("Płyta {sheet_num} · Eksploracja"),
+                format!("szukam dopuszczalnego układu · {placed_cnt} form."),
+                None,
+            ),
+            OptimizationPhase::Compression => (
+                format!("Płyta {sheet_num} · Kompresja"),
+                format!("dociskanie do minimalnej szerokości: {width_mm:.0} mm"),
+                Some(width_mm),
+            ),
         };
 
-        let res = finalize_nest_result(
+        let res = finalize_nest_result_ex(
             all_sheets,
             self.unplaced.to_vec(),
             self.start_instant.elapsed().as_secs_f64(),
             phase_str,
+            phase_detail,
+            comp_w,
             false,
         );
         (self.on_progress)(res);
@@ -701,12 +719,27 @@ where
 
     let total_groups = groups.len().max(1);
     let total_budget_secs = cfg.time_limit_secs.clamp(2, 600) as f64;
+    let total_qty_all: usize = groups.values().flatten().map(|p| p.quantity).sum();
     let total_area_all: f64 = groups
         .values()
         .flatten()
         .map(|p| p.area_mm2 * p.quantity as f64)
         .sum::<f64>()
         .max(1.0);
+
+    on_progress(finalize_nest_result_ex(
+        Vec::new(),
+        Vec::new(),
+        start_instant.elapsed().as_secs_f64(),
+        "Przygotowanie danych".to_string(),
+        format!(
+            "{total_qty_all} szt. · grup {total_groups} · zamrożone {} · arkusze z bazy {}",
+            frozen.len(),
+            avail_stock.len()
+        ),
+        None,
+        false,
+    ));
 
     for (group_name, group_parts) in groups {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -744,7 +777,19 @@ where
         )?;
     }
 
-    if cfg.detect_remnants {
+    if cfg.detect_remnants && !completed_sheets.is_empty() {
+        on_progress(finalize_nest_result_ex(
+            completed_sheets.clone(),
+            unplaced.clone(),
+            start_instant.elapsed().as_secs_f64(),
+            "Wykrywanie resztek".to_string(),
+            format!(
+                "płyty 1–{} · prostokątne i L-kształtne",
+                completed_sheets.len()
+            ),
+            None,
+            false,
+        ));
         recompute_all_sheet_remnants(
             &mut completed_sheets,
             cfg.kerf_mm,
@@ -759,12 +804,18 @@ where
         "Zakończono optymalizację".to_string()
     };
 
-    let final_res = finalize_nest_result(
+    let mut final_res = finalize_nest_result(
         completed_sheets,
         unplaced,
         start_instant.elapsed().as_secs_f64(),
         final_msg,
         true,
+    );
+    final_res.phase_detail = format!(
+        "{} płyt · {:.1}% · odpad {:.2} m²",
+        final_res.sheets.len(),
+        final_res.total_utilization_pct,
+        final_res.total_waste_m2
     );
     on_progress(final_res.clone());
     Ok(final_res)
@@ -785,11 +836,52 @@ pub fn repack_single_sheet(
     cfg: &NestConfig,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<(NestedSheet, Vec<u64>)> {
+    repack_single_sheet_with_progress(
+        sheet_index,
+        material_group,
+        frozen_instances,
+        candidate_part_ids,
+        parts_map,
+        cfg,
+        cancel_flag,
+        |_| {},
+    )
+}
+
+/// Wariant `repack_single_sheet` raportujący postęp etapów przez `on_progress`.
+pub fn repack_single_sheet_with_progress<F>(
+    sheet_index: usize,
+    material_group: &str,
+    frozen_instances: &[NestedPartInstance],
+    candidate_part_ids: &[u64],
+    parts_map: &HashMap<u64, NestInputPart>,
+    cfg: &NestConfig,
+    cancel_flag: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<(NestedSheet, Vec<u64>)>
+where
+    F: FnMut(NestResult),
+{
+    let start_instant = Instant::now();
     let usable_len = cfg.sheet_length - 2.0 * cfg.trim_mm.max(0.0);
     let usable_wid = cfg.sheet_width - 2.0 * cfg.trim_mm.max(0.0);
     if usable_len <= 5.0 || usable_wid <= 5.0 {
         bail!("Wymiar użytkowy płyty po odjęciu marginesu jest zbyt mały");
     }
+
+    on_progress(finalize_nest_result_ex(
+        Vec::new(),
+        Vec::new(),
+        0.0,
+        "Zebranie formatek".to_string(),
+        format!(
+            "zamrożone {} · kandydaci {}",
+            frozen_instances.len(),
+            candidate_part_ids.len()
+        ),
+        None,
+        false,
+    ));
 
     // Zlicz ilości kandydatów per part_id
     let mut cand_counts: BTreeMap<u64, usize> = BTreeMap::new();
@@ -826,7 +918,25 @@ pub fn repack_single_sheet(
             &mut counters,
             cfg,
         ) {
+            on_progress(finalize_nest_result_ex(
+                vec![sheet.clone()],
+                Vec::new(),
+                start_instant.elapsed().as_secs_f64(),
+                format!("Szybka ścieżka: {}", cfg.engine_mode.label()),
+                format!("ułożono {} form. · {:.1}%", sheet.placed.len(), sheet.utilization_pct),
+                None,
+                false,
+            ));
             if cfg.detect_remnants {
+                on_progress(finalize_nest_result_ex(
+                    vec![sheet.clone()],
+                    Vec::new(),
+                    start_instant.elapsed().as_secs_f64(),
+                    "Wykrywanie resztek".to_string(),
+                    "szukam prostokątów i kształtów L".to_string(),
+                    None,
+                    false,
+                ));
                 detect_sheet_remnants_single(
                     &mut sheet,
                     cfg.kerf_mm,
@@ -893,7 +1003,13 @@ pub fn repack_single_sheet(
         single_cfg.group_by_material = false;
         single_cfg.time_limit_secs = cfg.time_limit_secs.clamp(2, 20);
 
-        let res = run_nesting_with_frozen(&single_parts, &single_cfg, &[], cancel_flag, |_| {})?;
+        let res = run_nesting_with_frozen(
+            &single_parts,
+            &single_cfg,
+            &[],
+            cancel_flag,
+            &mut on_progress,
+        )?;
         let mut sheet = res.sheets.into_iter().next().unwrap_or_else(|| {
             let sheet_area_mm2 = (cfg.sheet_length * cfg.sheet_width).max(1.0);
             NestedSheet {
@@ -1895,7 +2011,16 @@ fn pack_material_group<F: FnMut(NestResult)>(
     let mut next_unit_id: u64 = 1_000_000;
     let mut composite_units: Vec<CompositeUnit> = Vec::new();
 
-    if cfg.fill_frame_holes {
+    if cfg.fill_frame_holes && part_demands.values().any(|&q| q > 0) {
+        on_progress(finalize_nest_result_ex(
+            completed_sheets.clone(),
+            unplaced.clone(),
+            start_instant.elapsed().as_secs_f64(),
+            "Wypełnianie otworów w ramach".to_string(),
+            "szukam mniejszych formatek pasujących do wnętrza ram".to_string(),
+            None,
+            false,
+        ));
         pack_frame_holes_prepass(
             &fit_parts,
             &mut part_demands,
@@ -1907,7 +2032,17 @@ fn pack_material_group<F: FnMut(NestResult)>(
         );
     }
 
-    if cfg.pair_slanted_parts {
+    if cfg.pair_slanted_parts && part_demands.values().any(|&q| q > 0) {
+        let before_units = composite_units.len();
+        on_progress(finalize_nest_result_ex(
+            completed_sheets.clone(),
+            unplaced.clone(),
+            start_instant.elapsed().as_secs_f64(),
+            "Parowanie skosów wielokątnych".to_string(),
+            "analiza odbić lustrzanych i par".to_string(),
+            None,
+            false,
+        ));
         pair_slanted_parts_prepass(
             &fit_parts,
             &mut part_demands,
@@ -1919,6 +2054,22 @@ fn pack_material_group<F: FnMut(NestResult)>(
             &mut next_unit_id,
             &mut composite_units,
         );
+        let paired_now = composite_units
+            .iter()
+            .skip(before_units)
+            .filter(|u| u.is_paired_slant)
+            .count();
+        if paired_now > 0 {
+            on_progress(finalize_nest_result_ex(
+                completed_sheets.clone(),
+                unplaced.clone(),
+                start_instant.elapsed().as_secs_f64(),
+                "Parowanie skosów wielokątnych".to_string(),
+                format!("utworzono par: {paired_now}"),
+                None,
+                false,
+            ));
+        }
     }
 
     // Pozostałe pojedyncze sztuki jako standardowe jednostki 1-elementowe
@@ -3613,6 +3764,26 @@ fn finalize_nest_result(
     phase_label: String,
     is_finished: bool,
 ) -> NestResult {
+    finalize_nest_result_ex(
+        sheets,
+        unplaced,
+        elapsed_secs,
+        phase_label,
+        String::new(),
+        None,
+        is_finished,
+    )
+}
+
+fn finalize_nest_result_ex(
+    sheets: Vec<NestedSheet>,
+    unplaced: Vec<UnplacedPart>,
+    elapsed_secs: f64,
+    phase_label: String,
+    phase_detail: String,
+    compression_width_mm: Option<f64>,
+    is_finished: bool,
+) -> NestResult {
     let total_used_mm2: f64 = sheets.iter().map(|s| s.used_area_mm2).sum();
     let total_gross_mm2: f64 = sheets
         .iter()
@@ -3632,6 +3803,8 @@ fn finalize_nest_result(
         total_waste_m2,
         elapsed_secs,
         phase_label,
+        phase_detail,
+        compression_width_mm,
         is_finished,
     }
 }

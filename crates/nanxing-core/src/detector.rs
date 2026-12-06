@@ -228,15 +228,15 @@ pub fn detect_panel_program_raw(
     for op in &lamello_ops {
         if let Operation::LamelloP14 { face, x, y, z, .. } = *op {
             if (1..=4).contains(&face) {
-                let mut found_hole: Option<(f64, f64, f64, f64, bool)> = None;
+                let mut found_hole: Option<(u8, f64, f64, f64, f64, bool)> = None;
                 drill_ops.retain(|d| {
                     if let Operation::VerticalDrill {
+                        face: hface,
                         x: dx,
                         y: dy,
                         diameter,
                         depth,
                         is_through,
-                        ..
                     } = *d
                     {
                         if is_hole_in_edge_lamello_zone(
@@ -250,7 +250,7 @@ pub fn detect_panel_program_raw(
                             solid.width,
                         ) {
                             if found_hole.is_none() {
-                                found_hole = Some((dx, dy, diameter, depth, is_through));
+                                found_hole = Some((hface, dx, dy, diameter, depth, is_through));
                             }
                             return false;
                         }
@@ -258,15 +258,19 @@ pub fn detect_panel_program_raw(
                     true
                 });
 
-                if let Some((hx, hy, hdia, hdepth, is_through)) = found_hole {
-                    let min_clamex_depth = (solid.thickness - z).clamp(1.0, solid.thickness);
+                if let Some((hface, hx, hy, hdia, hdepth, is_through)) = found_hole {
+                    let min_clamex_depth = if hface == 6 {
+                        z.clamp(1.0, solid.thickness)
+                    } else {
+                        (solid.thickness - z).clamp(1.0, solid.thickness)
+                    };
                     let final_depth = if is_through {
                         solid.thickness
                     } else {
                         hdepth.max(min_clamex_depth).min(solid.thickness)
                     };
                     imbus_ops.push(Operation::VerticalDrill {
-                        face: 5,
+                        face: if is_through { 5 } else { hface },
                         x: hx,
                         y: hy,
                         diameter: hdia,
