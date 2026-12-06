@@ -103,6 +103,7 @@ pub struct AppConfig {
     pub nest_rng_seed: u64,
     pub nest_export_prefix: String,
     pub nest_export_html_report: bool,
+    pub nest_export_parts_list: bool,
     pub nest_open_html_report: bool,
     pub nest_split_csv_per_sheet: bool,
     pub nest_detect_remnants: bool,
@@ -205,6 +206,7 @@ impl Default for AppConfig {
             nest_rng_seed: 0,
             nest_export_prefix: "ARKUSZ".to_string(),
             nest_export_html_report: true,
+            nest_export_parts_list: true,
             nest_open_html_report: true,
             nest_split_csv_per_sheet: true,
             nest_detect_remnants: true,
@@ -400,6 +402,7 @@ impl AppConfig {
              nest_rng_seed = {}\r\n\
              nest_export_prefix = {}\r\n\
              nest_export_html_report = {}\r\n\
+             nest_export_parts_list = {}\r\n\
              nest_open_html_report = {}\r\n\
              nest_split_csv_per_sheet = {}\r\n\
              nest_detect_remnants = {}\r\n\
@@ -490,6 +493,7 @@ impl AppConfig {
             self.nest_rng_seed,
             self.nest_export_prefix,
             self.nest_export_html_report,
+            self.nest_export_parts_list,
             self.nest_open_html_report,
             self.nest_split_csv_per_sheet,
             self.nest_detect_remnants,
@@ -929,6 +933,11 @@ impl AppConfig {
                 "nest_export_html_report" => {
                     if let Ok(b) = val.parse() {
                         cfg.nest_export_html_report = b;
+                    }
+                }
+                "nest_export_parts_list" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.nest_export_parts_list = b;
                     }
                 }
                 "nest_open_html_report" => {

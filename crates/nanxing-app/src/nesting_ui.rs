@@ -23,6 +23,9 @@ use nanxing_core::model::GrainDirection;
 use nanxing_core::nest_report::{
     NEST_REPORT_FILENAME, NestReportOptions, render_nesting_html_report,
 };
+use nanxing_core::parts_list_report::{
+    PARTS_LIST_FILENAME, PartsListReportOptions, render_parts_list_html_report,
+};
 use nanxing_core::nesting::{
     DetectedRemnant, FrozenPlacement, ManualDragCollider, NestConfig, NestEngineMode, NestInputPart,
     NestResult, NestRotationMode, NestedSheet, detect_sheet_remnants_single,
@@ -1269,7 +1272,22 @@ impl NestingUiState {
             if cfg.nest_open_html_report {
                 open_in_default_browser(&report_path);
             }
-            report_note = format!(" + {NEST_REPORT_FILENAME}");
+            report_note.push_str(&format!(" + {NEST_REPORT_FILENAME}"));
+        }
+        if cfg.nest_export_parts_list {
+            let parts_html = render_parts_list_html_report(
+                &res.sheets,
+                &self.last_parts_snapshot,
+                self.loaded_csv_path.as_deref(),
+                &PartsListReportOptions {
+                    job_title: prefix.clone(),
+                    print_bw_default: true,
+                },
+            );
+            let parts_list_path = folder.join(PARTS_LIST_FILENAME);
+            fs::write(&parts_list_path, parts_html.as_bytes())
+                .map_err(|e| format!("Błąd zapisu {}: {e}", parts_list_path.display()))?;
+            report_note.push_str(&format!(" + {PARTS_LIST_FILENAME}"));
         }
 
         let mut csv_note = String::new();
@@ -1329,6 +1347,51 @@ impl NestingUiState {
             res.sheets.len(),
             folder.display()
         ))
+    }
+
+    pub fn export_parts_list_only_dialog(
+        &mut self,
+        default_dir: &str,
+        cfg: &AppConfig,
+    ) -> Result<String, String> {
+        let Some(ref res) = self.result else {
+            return Err("Najpierw uruchom nesting, aby wygenerować płyty".to_string());
+        };
+        if res.sheets.is_empty() {
+            return Err("Brak ułożonych formatek do wygenerowania spisu".to_string());
+        }
+
+        let prefix = sanitize_export_prefix(&cfg.nest_export_prefix);
+        let default_fname = format!("{prefix}_{PARTS_LIST_FILENAME}");
+        let start_dir = if !self.export_custom_dir.trim().is_empty() {
+            self.export_custom_dir.as_str()
+        } else {
+            default_dir
+        };
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Zapisz spis formatek do druku (HTML A4)")
+            .add_filter("Dokument HTML (*.html)", &["html", "htm"])
+            .set_file_name(&default_fname);
+        if !start_dir.trim().is_empty() && PathBuf::from(start_dir).exists() {
+            dlg = dlg.set_directory(start_dir);
+        }
+        let Some(out_path) = dlg.save_file() else {
+            return Err(String::new());
+        };
+
+        let html = render_parts_list_html_report(
+            &res.sheets,
+            &self.last_parts_snapshot,
+            self.loaded_csv_path.as_deref(),
+            &PartsListReportOptions {
+                job_title: prefix,
+                print_bw_default: true,
+            },
+        );
+        fs::write(&out_path, html.as_bytes())
+            .map_err(|e| format!("Błąd zapisu '{}': {e}", out_path.display()))?;
+        open_in_default_browser(&out_path);
+        Ok(format!("Zapisano spis formatek: {}", out_path.display()))
     }
 
     pub fn export_biesse_labels_only_dialog(
@@ -3940,6 +4003,7 @@ impl NestingUiState {
         let mut params_btn_rect = Rect::NOTHING;
         let mut trigger_single_sheet_export = false;
         let mut trigger_biesse_labels_export = false;
+        let mut trigger_parts_list_export = false;
 
         let show_progress_panel = self.is_running || self.is_in_finish_hold();
         let bottom_resp = egui::TopBottomPanel::bottom("nesting_bottom_controls")
@@ -4108,6 +4172,14 @@ impl NestingUiState {
                                     self.loaded_csv_path.is_some(),
                                 ) {
                                     trigger_biesse_labels_export = true;
+                                }
+                                if m.item(
+                                    Some(Icon::File),
+                                    "Eksportuj sam spis formatek (HTML A4)…",
+                                    "",
+                                    true,
+                                ) {
+                                    trigger_parts_list_export = true;
                                 }
                             },
                         );
@@ -4535,6 +4607,14 @@ impl NestingUiState {
                                     ) {
                                         trigger_biesse_labels_export = true;
                                     }
+                                    if m.item(
+                                        Some(Icon::File),
+                                        "Eksportuj sam spis formatek (HTML A4)…",
+                                        "",
+                                        true,
+                                    ) {
+                                        trigger_parts_list_export = true;
+                                    }
                                     m.separator();
                                     let html_ico = if cfg.nest_export_html_report {
                                         Some(Icon::Check)
@@ -4543,6 +4623,15 @@ impl NestingUiState {
                                     };
                                     if m.item(html_ico, "Generuj raport HTML (A4)", "", true) {
                                         cfg.nest_export_html_report = !cfg.nest_export_html_report;
+                                        cfg_changed = true;
+                                    }
+                                    let plist_ico = if cfg.nest_export_parts_list {
+                                        Some(Icon::Check)
+                                    } else {
+                                        None
+                                    };
+                                    if m.item(plist_ico, "Generuj spis formatek (HTML A4)", "", true) {
+                                        cfg.nest_export_parts_list = !cfg.nest_export_parts_list;
                                         cfg_changed = true;
                                     }
                                     if self.loaded_csv_path.is_some() {
@@ -4607,6 +4696,25 @@ impl NestingUiState {
                 &cfg.default_open_dir
             };
             match self.export_biesse_labels_only_dialog(def_dir, cfg) {
+                Ok(msg) => {
+                    ui_kit::push_toast(ctx, ToastKind::Success, msg.clone());
+                    status_msg = Some(msg);
+                }
+                Err(err) if !err.is_empty() => {
+                    ui_kit::push_toast(ctx, ToastKind::Error, err.clone());
+                    status_msg = Some(err);
+                }
+                _ => {}
+            }
+        }
+
+        if trigger_parts_list_export {
+            let def_dir = if !cfg.default_save_dir.trim().is_empty() {
+                &cfg.default_save_dir
+            } else {
+                &cfg.default_open_dir
+            };
+            match self.export_parts_list_only_dialog(def_dir, cfg) {
                 Ok(msg) => {
                     ui_kit::push_toast(ctx, ToastKind::Success, msg.clone());
                     status_msg = Some(msg);
@@ -5773,12 +5881,13 @@ impl NestingUiState {
         } else {
             0
         };
+        let extra_parts_list = usize::from(cfg.nest_export_parts_list);
         let extra_biesse = if self.loaded_csv_path.is_some() && cfg.nest_export_biesse_labels {
             2
         } else {
             0
         };
-        let total_files = sheet_count + extra_html + extra_csv + extra_biesse;
+        let total_files = sheet_count + extra_html + extra_parts_list + extra_csv + extra_biesse;
 
         let closed = show_modal_dlg(
             ctx,
@@ -5940,6 +6049,32 @@ impl NestingUiState {
                                 ACC_2,
                             );
                         }
+                        if cfg.nest_export_parts_list {
+                            let rw = ui.available_width();
+                            let (rr, _) =
+                                ui.allocate_exact_size(Vec2::new(rw, 24.0), Sense::hover());
+                            ui.painter().text(
+                                Pos2::new(rr.left() + 6.0, rr.center().y),
+                                Align2::LEFT_CENTER,
+                                PARTS_LIST_FILENAME,
+                                FontId::monospace(11.0),
+                                TX_2,
+                            );
+                            ui.painter().text(
+                                Pos2::new(rr.left() + col_file_w + 6.0, rr.center().y),
+                                Align2::LEFT_CENTER,
+                                "—",
+                                FontId::monospace(11.0),
+                                TX_3,
+                            );
+                            ui.painter().text(
+                                Pos2::new(rr.left() + col_file_w + col_cnt_w + 6.0, rr.center().y),
+                                Align2::LEFT_CENTER,
+                                "Spis formatek A4 (odznaczanie)",
+                                FontId::monospace(11.0),
+                                ACC_2,
+                            );
+                        }
                         if self.loaded_csv_path.is_some() && cfg.nest_export_biesse_labels {
                             let rw = ui.available_width();
                             let (rr, _) =
@@ -5981,6 +6116,16 @@ impl NestingUiState {
                         }
                         ui.label(RichText::new("Otwórz po zapisie").size(FS_SM).color(TX_2));
                     }
+                });
+                ui.horizontal(|ui| {
+                    if switch(ui, "dlg_nest_plist_sw", &mut cfg.nest_export_parts_list, true) {
+                        *cfg_changed = true;
+                    }
+                    ui.label(
+                        RichText::new("Generuj spis_formatek.html (A4 — odznaczanie Nesting / Pakowanie)")
+                            .size(FS_SM)
+                            .color(TX_2),
+                    );
                 });
 
                 if let Some(ref csv_path) = self.loaded_csv_path {
