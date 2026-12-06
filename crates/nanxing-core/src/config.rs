@@ -88,6 +88,7 @@ pub struct AppConfig {
     pub nest_trim_mm: f64,
     pub nest_kerf_mm: f64,
     pub nest_time_secs: u64,
+    pub nest_engine_mode: String,
     pub nest_rotation_mode: String,
     pub nest_group_by_material: bool,
     pub nest_allow_mirror: bool,
@@ -185,6 +186,7 @@ impl Default for AppConfig {
             nest_trim_mm: 10.0,
             nest_kerf_mm: 12.0,
             nest_time_secs: 15,
+            nest_engine_mode: "sparrow".to_string(),
             nest_rotation_mode: "grain".to_string(),
             nest_group_by_material: true,
             nest_allow_mirror: false,
@@ -375,6 +377,7 @@ impl AppConfig {
              nest_trim_mm = {}\r\n\
              nest_kerf_mm = {}\r\n\
              nest_time_secs = {}\r\n\
+             nest_engine_mode = {}\r\n\
              nest_rotation_mode = {}\r\n\
              nest_group_by_material = {}\r\n\
              nest_allow_mirror = {}\r\n\
@@ -460,6 +463,7 @@ impl AppConfig {
             self.nest_trim_mm,
             self.nest_kerf_mm,
             self.nest_time_secs,
+            self.nest_engine_mode,
             self.nest_rotation_mode,
             self.nest_group_by_material,
             self.nest_allow_mirror,
@@ -834,6 +838,11 @@ impl AppConfig {
                 "nest_time_secs" => {
                     if let Ok(n) = val.parse() {
                         cfg.nest_time_secs = n;
+                    }
+                }
+                "nest_engine_mode" => {
+                    if !val.is_empty() {
+                        cfg.nest_engine_mode = val.to_string();
                     }
                 }
                 "nest_rotation_mode" => {

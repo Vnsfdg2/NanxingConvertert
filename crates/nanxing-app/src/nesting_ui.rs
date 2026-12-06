@@ -15,17 +15,18 @@ use egui::{
 use nanxing_core::config::AppConfig;
 use nanxing_core::csv_edges::{export_split_csv_per_sheet_files, update_csv_with_nesting_file};
 use nanxing_core::dxf_writer::{
-    DxfEntity, aci_to_rgb, tessellate_dxf_open_polyline, tessellate_dxf_polyline,
-    transform_dxf_entity_ex,
+    DxfEntity, aci_to_rgb, sync_scene_grain_arrow, tessellate_dxf_open_polyline,
+    tessellate_dxf_polyline, transform_dxf_entity_ex,
 };
 use nanxing_core::model::GrainDirection;
 use nanxing_core::nest_report::{
     NEST_REPORT_FILENAME, NestReportOptions, render_nesting_html_report,
 };
 use nanxing_core::nesting::{
-    DetectedRemnant, FrozenPlacement, ManualDragCollider, NestConfig, NestInputPart, NestResult,
-    NestRotationMode, NestedSheet, detect_sheet_remnants_single, export_nested_sheet_dxf,
-    point_in_polygon, repack_single_sheet, run_nesting_with_stock_and_frozen,
+    DetectedRemnant, FrozenPlacement, ManualDragCollider, NestConfig, NestEngineMode, NestInputPart,
+    NestResult, NestRotationMode, NestedSheet, detect_sheet_remnants_single,
+    export_nested_sheet_dxf, point_in_polygon, repack_single_sheet,
+    run_nesting_with_stock_and_frozen,
 };
 use nanxing_core::stock_sheets::{
     StockSheetEntry, load_stock_sheets, next_remnant_code, save_stock_sheets,
@@ -49,19 +50,43 @@ pub enum NestLeftTab {
     StockSheets,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NestGroupMode {
+    Thickness,
+    Dimensions,
+    None,
+}
+
+#[derive(Debug, Clone)]
+pub struct PartSettingsClipboard {
+    pub grain: GrainDirection,
+    pub rotation_override: Option<bool>,
+    pub mirror_override: Option<bool>,
+    pub frozen_flag: bool,
+    pub thickness: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct StepNestOverride {
     pub quantity: usize,
     pub grain_override: Option<GrainDirection>,
+    pub rotation_override: Option<bool>,
     pub mirror_override: Option<bool>,
+    pub thickness_override: Option<f64>,
+    pub frozen_flag: bool,
+    pub status_reset: bool,
 }
 
 impl Default for StepNestOverride {
     fn default() -> Self {
         Self {
             quantity: 1,
-            grain_override: None,
-            mirror_override: None,
+            grain_override: Some(GrainDirection::None),
+            rotation_override: None,
+            mirror_override: Some(false),
+            thickness_override: None,
+            frozen_flag: false,
+            status_reset: false,
         }
     }
 }
@@ -72,6 +97,9 @@ pub struct StandaloneDxfEntry {
     #[allow(dead_code)]
     pub source_path: PathBuf,
     pub enabled: bool,
+    pub rotation_override: Option<bool>,
+    pub frozen_flag: bool,
+    pub status_reset: bool,
     pub part: NestInputPart,
 }
 
@@ -100,6 +128,18 @@ struct ActivePartDrag {
     grab_offset_mm: (f64, f64),
     collider: ManualDragCollider,
     blocked_last_frame: bool,
+    ghost_mode: bool,
+    ghost_colliding: bool,
+    ghost_outside: bool,
+}
+
+struct ClipboardCarry {
+    entry: ClipboardEntry,
+    sheet_idx: usize,
+    collider: ManualDragCollider,
+    instance: nanxing_core::nesting::NestedPartInstance,
+    colliding: bool,
+    outside_sheet: bool,
 }
 
 pub struct NestingUiState {
@@ -113,6 +153,7 @@ pub struct NestingUiState {
     pub clipboard_collapsed: bool,
     pub manual_move_mode: bool,
     active_drag: Option<ActivePartDrag>,
+    clipboard_carry: Option<ClipboardCarry>,
     was_dragging_part: bool,
 
     pub step_overrides: HashMap<String, StepNestOverride>,
@@ -157,8 +198,10 @@ pub struct NestingUiState {
     pub selected_part_ids: HashSet<u64>,
     pub parts_sort_mode: u8,
     pub parts_filter_mode: u8,
-    pub group_parts_by_mat: bool,
+    pub group_mode: NestGroupMode,
     pub collapsed_mat_groups: HashSet<String>,
+    pub settings_clipboard: Option<PartSettingsClipboard>,
+    pub custom_thk_buf: String,
     pub ctx_menu_canvas_empty: Option<Pos2>,
     pub ctx_menu_left_part: Option<(u64, Pos2)>,
     pub ctx_menu_left_sheet: Option<(usize, Pos2)>,
@@ -193,6 +236,7 @@ impl Default for NestingUiState {
             clipboard_collapsed: false,
             manual_move_mode: false,
             active_drag: None,
+            clipboard_carry: None,
             was_dragging_part: false,
             step_overrides: HashMap::new(),
             dxf_entries: Vec::new(),
@@ -229,8 +273,10 @@ impl Default for NestingUiState {
             selected_part_ids: HashSet::new(),
             parts_sort_mode: 0,
             parts_filter_mode: 0,
-            group_parts_by_mat: false,
+            group_mode: NestGroupMode::Thickness,
             collapsed_mat_groups: HashSet::new(),
+            settings_clipboard: None,
+            custom_thk_buf: String::new(),
             ctx_menu_canvas_empty: None,
             ctx_menu_left_part: None,
             ctx_menu_left_sheet: None,
@@ -274,9 +320,17 @@ impl NestingUiState {
         self.pan = Vec2::ZERO;
     }
 
+    pub fn cancel_clipboard_carry(&mut self) {
+        if let Some(carry) = self.clipboard_carry.take() {
+            self.clipboard.push(carry.entry);
+            self.clipboard_collapsed = false;
+        }
+    }
+
     pub fn exit_manual_move_mode(&mut self) {
         self.manual_move_mode = false;
         self.active_drag = None;
+        self.cancel_clipboard_carry();
     }
 
     pub fn poll_worker(&mut self) -> Option<String> {
@@ -558,13 +612,17 @@ impl NestingUiState {
         for path in paths {
             let id = self.next_dxf_id;
             self.next_dxf_id += 1;
-            match NestInputPart::from_dxf_path(id, path, 1, None) {
-                Ok(part) => {
+            match NestInputPart::from_dxf_path(id, path, 1, Some(GrainDirection::None)) {
+                Ok(mut part) => {
+                    part.mirror_override = Some(false);
                     self.selected_part_id = Some(id);
                     self.dxf_entries.push(StandaloneDxfEntry {
                         id,
                         source_path: path.clone(),
                         enabled: true,
+                        rotation_override: None,
+                        frozen_flag: false,
+                        status_reset: true,
                         part,
                     });
                     ok_cnt += 1;
@@ -602,17 +660,37 @@ impl NestingUiState {
             if qty == 0 {
                 continue;
             }
-            let grain_ov = ov.and_then(|o| o.grain_override);
+            let grain_ov = Some(
+                ov.and_then(|o| o.grain_override)
+                    .unwrap_or(GrainDirection::None),
+            );
             let part_id = STEP_PART_ID_BASE + idx as u64;
             let mut part =
                 NestInputPart::from_step_panel(part_id, loaded, &dxf_opts, qty, grain_ov);
-            part.mirror_override = ov.and_then(|o| o.mirror_override);
+            part.mirror_override = Some(ov.and_then(|o| o.mirror_override).unwrap_or(false));
+            part.rotation_90_override = ov.and_then(|o| o.rotation_override);
+            if let Some(thk) = ov.and_then(|o| o.thickness_override) {
+                part.thickness = thk;
+                let mat_str = loaded
+                    .dxf_program
+                    .material
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Płyta");
+                part.material_group = format!("{}mm · {}", format_num(thk), mat_str);
+            }
             out.push(part);
         }
 
+        let mut arrow_opts = cfg.to_dxf_options();
+        arrow_opts.hide_grain_arrow = false;
         for entry in &self.dxf_entries {
             if entry.enabled && entry.part.quantity > 0 {
-                out.push(entry.part.clone());
+                let mut part = entry.part.clone();
+                part.rotation_90_override = entry.rotation_override;
+                sync_scene_grain_arrow(&mut part.scene, part.grain, &arrow_opts);
+                out.push(part);
             }
         }
 
@@ -644,6 +722,12 @@ impl NestingUiState {
         self.ctx_menu_canvas_empty = None;
         self.exit_manual_move_mode();
         self.clipboard.clear();
+        for ov in self.step_overrides.values_mut() {
+            ov.status_reset = false;
+        }
+        for de in &mut self.dxf_entries {
+            de.status_reset = false;
+        }
 
         let frozen_placements = self.collect_frozen_placements();
         let stock_snapshot = self.stock_sheets.clone();
@@ -658,6 +742,7 @@ impl NestingUiState {
             sheet_width: cfg.nest_sheet_width.max(100.0),
             trim_mm: cfg.nest_trim_mm.clamp(0.0, 200.0),
             kerf_mm: cfg.nest_kerf_mm.clamp(0.0, 100.0),
+            engine_mode: NestEngineMode::from_ini_str(&cfg.nest_engine_mode),
             rotation_mode: NestRotationMode::from_ini_str(&cfg.nest_rotation_mode),
             time_limit_secs: cfg.nest_time_secs.clamp(2, 600),
             group_by_material: cfg.nest_group_by_material,
@@ -767,6 +852,7 @@ impl NestingUiState {
             sheet_width: cfg.nest_sheet_width.max(100.0),
             trim_mm: cfg.nest_trim_mm.clamp(0.0, 200.0),
             kerf_mm: cfg.nest_kerf_mm.clamp(0.0, 100.0),
+            engine_mode: NestEngineMode::from_ini_str(&cfg.nest_engine_mode),
             rotation_mode: NestRotationMode::from_ini_str(&cfg.nest_rotation_mode),
             time_limit_secs: cfg.nest_time_secs.clamp(2, 600),
             group_by_material: false,
@@ -879,6 +965,19 @@ impl NestingUiState {
         self.clipboard_collapsed = false;
         self.refresh_sheet_remnant(sheet_idx, cfg);
         Some(format!("Przeniesiono do Schowka: {name}"))
+    }
+
+    pub fn sync_csv_file_if_sheets_ready(
+        &self,
+        file: &std::path::Path,
+    ) -> Result<Option<(usize, usize)>, String> {
+        if let Some(ref res) = self.result {
+            if !res.sheets.is_empty() {
+                let stats = update_csv_with_nesting_file(file, &res.sheets)?;
+                return Ok(Some((stats.matched_rows, stats.total_rows)));
+            }
+        }
+        Ok(None)
     }
 
     pub fn open_or_update_csv_dialog(&mut self, default_dir: &str) -> Result<String, String> {
@@ -1184,15 +1283,25 @@ impl NestingUiState {
                 }
             }
             m.separator();
-            let grp_ico = if self.group_parts_by_mat {
-                Some(Icon::Check)
-            } else {
-                None
-            };
-            if m.item(grp_ico, "Grupuj wg grubości", "", true) {
-                self.group_parts_by_mat = !self.group_parts_by_mat;
+            m.header_label("GRUPOWANIE");
+            for (gm, lbl) in [
+                (NestGroupMode::Thickness, "Grubość"),
+                (NestGroupMode::Dimensions, "Wymiar"),
+                (NestGroupMode::None, "Brak"),
+            ] {
+                let ico = if self.group_mode == gm {
+                    Some(Icon::Dot)
+                } else {
+                    None
+                };
+                if m.item(ico, lbl, "", true) {
+                    self.group_mode = gm;
+                    self.collapsed_mat_groups.clear();
+                }
             }
-            if self.group_parts_by_mat && m.item(None, "Rozwiń wszystkie grupy", "", !self.collapsed_mat_groups.is_empty()) {
+            if self.group_mode != NestGroupMode::None
+                && m.item(None, "Rozwiń wszystkie grupy", "", !self.collapsed_mat_groups.is_empty())
+            {
                 self.collapsed_mat_groups.clear();
             }
             m.separator();
@@ -1347,14 +1456,27 @@ impl NestingUiState {
                                 status_msg = self.open_dxf_folder_dialog(&cfg.default_open_dir);
                             }
 
-                            draw_compact_search_box(ui, "nest_parts_q", search_query, "Szukaj…");
+                            if !search_query.trim().is_empty() {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("Filtr: {}", search_query.trim()))
+                                            .monospace()
+                                            .size(FS_XS)
+                                            .color(ACC_2),
+                                    );
+                                });
+                            }
                         }
                         NestLeftTab::Sheets => {
-                            draw_compact_search_box(
-                                ui,
-                                "nest_sheets_q",
-                                search_query,
-                                "Filtruj płyty / materiał…",
+                            let info = if search_query.trim().is_empty() {
+                                "Kliknij płytę, aby ją otworzyć · PPM: opcje".to_string()
+                            } else {
+                                format!("Filtr: {}", search_query.trim())
+                            };
+                            ui.label(
+                                RichText::new(info)
+                                    .size(FS_SM)
+                                    .color(if search_query.trim().is_empty() { TX_3 } else { ACC_2 }),
                             );
                         }
                         NestLeftTab::StockSheets => {
@@ -1493,41 +1615,50 @@ impl NestingUiState {
             status_msg = Some(msg);
         }
 
-        // ── PAS 4: Pasek listy — ZAWSZE stała wysokość 26 px ──
+        // ── PAS 4: Pasek listy — ZAWSZE stała wysokość 28 px ──
         Frame::NONE
-            .fill(BG_0)
+            .fill(BG_1)
             .stroke(Stroke::new(1.0_f32, LINE))
-            .inner_margin(Margin::symmetric(10, 3))
+            .inner_margin(Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 ui.set_width((left_w - 20.0_f32).max(80.0_f32));
                 ui.set_height(20.0_f32);
                 ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     match self.left_tab {
                         NestLeftTab::Parts => {
-                            let all_cnt = step_panels.len() + self.dxf_entries.len();
-                            let tri_state = if all_cnt == 0 || total_positions == 0 {
-                                Some(false)
-                            } else if total_positions == all_cnt {
-                                Some(true)
-                            } else {
-                                None
+                            ui.label(
+                                RichText::new("Grupuj:")
+                                    .size(FS_SM)
+                                    .color(TX_2),
+                            );
+                            let mut g_idx: usize = match self.group_mode {
+                                NestGroupMode::Thickness => 0,
+                                NestGroupMode::Dimensions => 1,
+                                NestGroupMode::None => 2,
                             };
-                            if tri_checkbox(ui, "nest_parts_all_cb", tri_state, "Wszystkie") && all_cnt > 0 {
-                                let turn_on = tri_state != Some(true);
-                                for sp in step_panels.iter_mut() {
-                                    sp.manual_skip = !turn_on;
-                                }
-                                for de in self.dxf_entries.iter_mut() {
-                                    de.enabled = turn_on;
-                                }
+                            if segmented(
+                                ui,
+                                "nest_group_mode_seg",
+                                &[(None, "Grubość"), (None, "Wymiar"), (None, "Brak")],
+                                &mut g_idx,
+                                20.0,
+                                None,
+                            ) {
+                                self.group_mode = match g_idx {
+                                    0 => NestGroupMode::Thickness,
+                                    1 => NestGroupMode::Dimensions,
+                                    _ => NestGroupMode::None,
+                                };
+                                self.collapsed_mat_groups.clear();
                             }
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let filter_lbl = match self.parts_filter_mode {
-                                    1 => "Filtr: Włączone",
-                                    2 => "Filtr: Niezmieszcz.",
-                                    3 => "Filtr: Z lustrem",
-                                    _ => "Filtr: Wszystkie",
+                                    1 => "Włączone",
+                                    2 => "Niezmieszcz.",
+                                    3 => "Z lustrem",
+                                    _ => "Filtr",
                                 };
                                 if btn(
                                     ui,
@@ -1660,7 +1791,7 @@ impl NestingUiState {
                                         self.apply_batch_qty_delta(step_panels, 1);
                                     }
                                     if btn(ui, BtnSpec::new("b_grn", "Słój").height(20.0)).clicked() {
-                                        self.apply_batch_cycle_grain(step_panels);
+                                        self.apply_batch_cycle_grain(step_panels, cfg);
                                     }
                                     if btn(ui, BtnSpec::new("b_mir", "Lustro").height(20.0)).clicked() {
                                         self.apply_batch_cycle_mirror(step_panels);
@@ -1671,29 +1802,70 @@ impl NestingUiState {
                 }
 
                 Frame::NONE
-                    .fill(BG_2)
-                    .stroke(Stroke::new(1.0_f32, LINE))
+                    .fill(BG_1)
+                    .stroke(Stroke::new(1.0_f32, LINE_2))
                     .inner_margin(Margin::symmetric(10, 4))
                     .show(ui, |ui| {
                         ui.set_width((left_w - 20.0_f32).max(80.0_f32));
-                        let footer_txt = if let Some(ref res) = self.result {
-                            format!(
-                                "Płyt: {} · Wyk.: {:.1}% · Odpad: {:.2} m²",
-                                res.sheets.len(),
-                                res.total_utilization_pct,
-                                res.total_waste_m2
-                            )
+                        ui.set_height(18.0_f32);
+                        if self.left_tab == NestLeftTab::Parts {
+                            let all_total = step_panels.len() + self.dxf_entries.len();
+                            let area_pl = format!("{total_area_m2:.2}").replace('.', ",");
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(RichText::new("Włączone").monospace().size(FS_SM).color(TX_2));
+                                ui.label(
+                                    RichText::new(format!("{total_positions}/{all_total}"))
+                                        .monospace()
+                                        .size(FS_SM)
+                                        .strong()
+                                        .color(TX),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!("{total_pcs}"))
+                                        .monospace()
+                                        .size(FS_SM)
+                                        .strong()
+                                        .color(TX),
+                                );
+                                ui.label(RichText::new("szt").monospace().size(FS_SM).color(TX_2));
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        ui.label(RichText::new("m²").monospace().size(FS_SM).color(TX_2));
+                                        ui.label(
+                                            RichText::new(area_pl)
+                                                .monospace()
+                                                .size(FS_SM)
+                                                .strong()
+                                                .color(TX),
+                                        );
+                                    },
+                                );
+                            });
                         } else {
-                            format!(
-                                "{total_positions} poz. · {total_pcs} szt. · {total_area_m2:.2} m²"
-                            )
-                        };
-                        ui.label(
-                            RichText::new(footer_txt)
-                                .monospace()
-                                .size(FS_SM)
-                                .color(TX_2),
-                        );
+                            let footer_txt = if let Some(ref res) = self.result {
+                                format!(
+                                    "Płyt: {} · Wyk.: {:.1}% · Odpad: {:.2} m²",
+                                    res.sheets.len(),
+                                    res.total_utilization_pct,
+                                    res.total_waste_m2
+                                )
+                            } else {
+                                format!(
+                                    "{total_positions} poz. · {total_pcs} szt. · {total_area_m2:.2} m²"
+                                )
+                            };
+                            ui.label(
+                                RichText::new(footer_txt)
+                                    .monospace()
+                                    .size(FS_SM)
+                                    .color(TX_2),
+                            );
+                        }
                     });
             });
 
@@ -1701,7 +1873,7 @@ impl NestingUiState {
         match self.left_tab {
             NestLeftTab::Parts => {
                 if let Some(m) =
-                    self.draw_left_parts_list(ui, left_w, step_panels, selected_step_idx, search_query)
+                    self.draw_left_parts_list(ui, left_w, step_panels, selected_step_idx, search_query, cfg)
                 {
                     status_msg = Some(m);
                 }
@@ -1736,19 +1908,38 @@ impl NestingUiState {
         }
     }
 
-    fn apply_batch_cycle_grain(&mut self, step_panels: &[LoadedStepPanel]) {
+    fn sync_snapshot_grain_arrow(&mut self, part_id: u64, grain: GrainDirection, cfg: &AppConfig) {
+        if let Some(snap) = self.last_parts_snapshot.get_mut(&part_id) {
+            snap.grain = grain;
+            let mut arrow_opts = cfg.to_dxf_options();
+            arrow_opts.hide_grain_arrow = false;
+            sync_scene_grain_arrow(&mut snap.scene, grain, &arrow_opts);
+        }
+    }
+
+    fn apply_batch_cycle_grain(&mut self, step_panels: &[LoadedStepPanel], cfg: &AppConfig) {
+        let mut arrow_opts = cfg.to_dxf_options();
+        arrow_opts.hide_grain_arrow = false;
+        let mut changed_ids: Vec<(u64, GrainDirection)> = Vec::new();
         for (i, sp) in step_panels.iter().enumerate() {
             let pid = STEP_PART_ID_BASE + i as u64;
             if self.selected_part_ids.contains(&pid) {
                 let ov = self.step_overrides.entry(sp.file_stem.clone()).or_default();
                 let g = ov.grain_override.unwrap_or(sp.dxf_program.grain);
-                ov.grain_override = Some(cycle_grain(g));
+                let next_g = cycle_grain(g);
+                ov.grain_override = Some(next_g);
+                changed_ids.push((pid, next_g));
             }
         }
         for de in &mut self.dxf_entries {
             if self.selected_part_ids.contains(&de.id) {
                 de.part.grain = cycle_grain(de.part.grain);
+                sync_scene_grain_arrow(&mut de.part.scene, de.part.grain, &arrow_opts);
+                changed_ids.push((de.id, de.part.grain));
             }
+        }
+        for (pid, g) in changed_ids {
+            self.sync_snapshot_grain_arrow(pid, g, cfg);
         }
     }
 
@@ -1771,28 +1962,45 @@ impl NestingUiState {
         &mut self,
         ui: &mut egui::Ui,
         left_w: f32,
-        step_panels: &mut [LoadedStepPanel],
+        step_panels: &mut Vec<LoadedStepPanel>,
         selected_step_idx: &mut usize,
         search_query: &str,
+        cfg: &AppConfig,
     ) -> Option<String> {
         let mut status_out: Option<String> = None;
         let ctx = ui.ctx().clone();
         let q = search_query.trim().to_lowercase();
 
-        // Obsługa klawisza Delete dla zaznaczonej zewnętrznej formatki DXF
-        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Delete)) {
-            if let Some(sel_id) = self.selected_part_id {
-                if sel_id >= DXF_PART_ID_BASE {
-                    if let Some(pos) = self.dxf_entries.iter().position(|e| e.id == sel_id) {
-                        self.record_undo("usunięcie formatki DXF");
-                        let removed = self.dxf_entries.remove(pos);
-                        self.selected_part_id = None;
-                        self.selected_part_ids.remove(&sel_id);
-                        let msg = format!("Usunięto formatkę DXF: {}", removed.part.name);
-                        ui_kit::push_toast_with_undo(&ctx, ToastKind::Info, msg.clone());
-                        status_out = Some(msg);
-                    }
-                }
+        // Globalne skróty klawiszowe w zakładce Formatki (Ctrl+D, Ctrl+Shift+C/V, Del)
+        let mut req_duplicate_id: Option<u64> = None;
+        let mut req_copy_settings_id: Option<u64> = None;
+        let mut req_paste_settings = false;
+        let mut req_delete_id: Option<u64> = None;
+        let mut req_replace_file_id: Option<u64> = None;
+        let mut req_set_thickness: Option<(u64, f64)> = None;
+
+        if !ctx.wants_keyboard_input() {
+            let (del_p, dup_p, cpy_p, pst_p) = ctx.input(|i| {
+                let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                let shift = i.modifiers.shift;
+                (
+                    i.key_pressed(Key::Delete),
+                    ctrl && !shift && i.key_pressed(Key::D),
+                    ctrl && shift && i.key_pressed(Key::C),
+                    ctrl && shift && i.key_pressed(Key::V),
+                )
+            });
+            if del_p {
+                req_delete_id = self.selected_part_id;
+            }
+            if dup_p {
+                req_duplicate_id = self.selected_part_id;
+            }
+            if cpy_p {
+                req_copy_settings_id = self.selected_part_id;
+            }
+            if pst_p && self.settings_clipboard.is_some() {
+                req_paste_settings = true;
             }
         }
 
@@ -1814,17 +2022,17 @@ impl NestingUiState {
             }
         }
 
-        // Zbuduj ujednoliconą listę indeksów do sortowania i filtrowania
-        // Kind: true = STEP(idx), false = DXF(dxf_idx)
         struct SortItem {
             is_step: bool,
             idx: usize,
             part_id: u64,
             name: String,
-            area: f64,
+            area_m2_one: f64,
             max_dim: f64,
             qty: usize,
-            thickness_key: String,
+            enabled: bool,
+            thickness: f64,
+            group_key: String,
         }
         let mut items: Vec<SortItem> = Vec::new();
 
@@ -1840,6 +2048,9 @@ impl NestingUiState {
             let ov = self.step_overrides.get(&loaded.file_stem);
             let qty = ov.map(|o| o.quantity).unwrap_or(1);
             let mir = ov.and_then(|o| o.mirror_override);
+            let thk = ov
+                .and_then(|o| o.thickness_override)
+                .unwrap_or(loaded.dxf_program.thickness);
             let placed = placement_map.get(&pid).map(|x| x.0).unwrap_or(0);
 
             match self.parts_filter_mode {
@@ -1848,15 +2059,24 @@ impl NestingUiState {
                 3 if mir.is_none() => continue,
                 _ => {}
             }
+            let l = loaded.dxf_program.length;
+            let w = loaded.dxf_program.width;
+            let group_key = match self.group_mode {
+                NestGroupMode::Thickness => format!("{} mm", format_num(thk)),
+                NestGroupMode::Dimensions => format!("{}×{}", format_num(l), format_num(w)),
+                NestGroupMode::None => String::new(),
+            };
             items.push(SortItem {
                 is_step: true,
                 idx,
                 part_id: pid,
                 name: loaded.program.name.clone(),
-                area: loaded.dxf_program.length * loaded.dxf_program.width,
-                max_dim: loaded.dxf_program.length.max(loaded.dxf_program.width),
+                area_m2_one: (l * w) * 1e-6,
+                max_dim: l.max(w),
                 qty,
-                thickness_key: format!("Płyta {} mm", format_num(loaded.dxf_program.thickness)),
+                enabled,
+                thickness: thk,
+                group_key,
             });
         }
 
@@ -1868,36 +2088,81 @@ impl NestingUiState {
             let placed = placement_map.get(&pid).map(|x| x.0).unwrap_or(0);
             match self.parts_filter_mode {
                 1 if !entry.enabled => continue,
-                2 if !(self.result.is_some() && entry.enabled && placed < entry.part.quantity) => continue,
+                2 if !(self.result.is_some() && entry.enabled && placed < entry.part.quantity) => {
+                    continue
+                }
                 3 if entry.part.mirror_override.is_none() => continue,
                 _ => {}
             }
+            let thk = entry.part.thickness;
+            let group_key = match self.group_mode {
+                NestGroupMode::Thickness => format!("{} mm", format_num(thk)),
+                NestGroupMode::Dimensions => format!(
+                    "{}×{}",
+                    format_num(entry.part.length),
+                    format_num(entry.part.width)
+                ),
+                NestGroupMode::None => String::new(),
+            };
             items.push(SortItem {
                 is_step: false,
                 idx: d_idx,
                 part_id: pid,
                 name: entry.part.name.clone(),
-                area: entry.part.area_mm2,
+                area_m2_one: entry.part.area_mm2 * 1e-6,
                 max_dim: entry.part.length.max(entry.part.width),
                 qty: entry.part.quantity,
-                thickness_key: format!("Płyta {} mm", format_num(entry.part.thickness)),
+                enabled: entry.enabled,
+                thickness: thk,
+                group_key,
             });
         }
 
         match self.parts_sort_mode {
-            1 => items.sort_by(|a, b| b.area.partial_cmp(&a.area).unwrap_or(std::cmp::Ordering::Equal)),
-            2 => items.sort_by(|a, b| b.max_dim.partial_cmp(&a.max_dim).unwrap_or(std::cmp::Ordering::Equal)),
+            1 => items.sort_by(|a, b| {
+                b.area_m2_one
+                    .partial_cmp(&a.area_m2_one)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            2 => items.sort_by(|a, b| {
+                b.max_dim
+                    .partial_cmp(&a.max_dim)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
             3 => items.sort_by(|a, b| b.qty.cmp(&a.qty).then_with(|| a.name.cmp(&b.name))),
             _ => items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
         }
-        if self.group_parts_by_mat {
-            items.sort_by(|a, b| a.thickness_key.cmp(&b.thickness_key));
+
+        // Podział na uporządkowane grupy
+        let mut group_order: Vec<(String, f64, Vec<usize>)> = Vec::new();
+        if self.group_mode == NestGroupMode::None {
+            if !items.is_empty() {
+                group_order.push((String::new(), 0.0, (0..items.len()).collect()));
+            }
+        } else {
+            let mut key_to_pos: HashMap<String, usize> = HashMap::new();
+            for (i, it) in items.iter().enumerate() {
+                if let Some(&pos) = key_to_pos.get(&it.group_key) {
+                    group_order[pos].2.push(i);
+                } else {
+                    let pos = group_order.len();
+                    key_to_pos.insert(it.group_key.clone(), pos);
+                    group_order.push((it.group_key.clone(), it.thickness, vec![i]));
+                }
+            }
+            if self.group_mode == NestGroupMode::Thickness {
+                group_order.sort_by(|a, b| {
+                    a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
         }
 
         let mut pending_select_part: Option<u64> = None;
-        let mut delete_dxf_id: Option<u64> = None;
+        let mut toggle_freeze_part: Option<(u64, bool)> = None;
+        let mut toggle_group_eye: Option<String> = None;
+        let mut toggle_group_collapse: Option<String> = None;
 
-        ScrollArea::vertical()
+        let scroll_out = ScrollArea::vertical()
             .id_salt("nesting_left_parts_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1917,249 +2182,466 @@ impl NestingUiState {
                         "Użyj + STEP / + DXF powyżej",
                         "lub upuść pliki .STEP / .DXF tutaj",
                     );
-                    return;
+                    return None::<(String, usize, usize, f64, usize, bool)>;
                 }
 
-                let mut last_grp = String::new();
-                for item in &items {
-                    if self.group_parts_by_mat && item.thickness_key != last_grp {
-                        last_grp = item.thickness_key.clone();
-                        let collapsed = self.collapsed_mat_groups.contains(&last_grp);
-                        let (gr, gresp) = ui.allocate_exact_size(
-                            Vec2::new(row_outer_w, 22.0),
-                            Sense::click(),
-                        );
-                        ui.painter().rect_filled(gr, 0.0_f32, BG_2);
-                        ui.painter().line_segment(
-                            [gr.left_bottom(), gr.right_bottom()],
-                            Stroke::new(1.0_f32, LINE),
-                        );
-                        draw_icon(
-                            ui.painter(),
-                            if collapsed { Icon::ChevronRight } else { Icon::ChevronDown },
-                            Rect::from_center_size(Pos2::new(gr.left() + 12.0, gr.center().y), Vec2::splat(10.0)),
-                            TX_2,
-                        );
-                        ui.painter().text(
-                            Pos2::new(gr.left() + 24.0, gr.center().y),
-                            Align2::LEFT_CENTER,
-                            &last_grp,
-                            FontId::monospace(FS_XS),
-                            ACC_2,
-                        );
-                        if gresp.clicked() {
-                            if collapsed {
-                                self.collapsed_mat_groups.remove(&last_grp);
-                            } else {
-                                self.collapsed_mat_groups.insert(last_grp.clone());
-                            }
-                        }
-                    }
-                    if self.group_parts_by_mat && self.collapsed_mat_groups.contains(&item.thickness_key) {
-                        continue;
-                    }
+                let clip_top = ui.clip_rect().top();
+                let mut sticky_info: Option<(String, usize, usize, f64, usize, bool)> = None;
 
-                    let part_id = item.part_id;
-                    let is_sel = self.selected_part_id == Some(part_id)
-                        || self.selected_part_ids.contains(&part_id);
-                    let placement_info = self.result.as_ref().map(|_| {
-                        placement_map
-                            .get(&part_id)
-                            .cloned()
-                            .unwrap_or((0, Vec::new()))
-                    });
+                for (grp_key, _grp_thk, grp_indices) in &group_order {
+                    let has_header = !grp_key.is_empty();
+                    let collapsed = has_header && self.collapsed_mat_groups.contains(grp_key);
 
-                    if item.is_step {
-                        let loaded = &mut step_panels[item.idx];
-                        let mut enabled = !loaded.manual_skip;
-                        let ov = self
-                            .step_overrides
-                            .entry(loaded.file_stem.clone())
-                            .or_default();
-                        let cur_grain = ov.grain_override.unwrap_or(loaded.dxf_program.grain);
-                        let mut clicked_row = false;
-                        let mut grain_cycled = false;
-                        let mut mirror_cycled = false;
-                        let mut open_ppm: Option<Pos2> = None;
-                        let mut del_req = false;
+                    let grp_cnt = grp_indices.len();
+                    let grp_pcs: usize = grp_indices.iter().map(|&i| items[i].qty).sum();
+                    let grp_area: f64 = grp_indices
+                        .iter()
+                        .map(|&i| items[i].area_m2_one * items[i].qty as f64)
+                        .sum();
+                    let grp_on: usize = grp_indices.iter().filter(|&&i| items[i].enabled).count();
 
-                        let thumb_pts: Vec<[f64; 2]> = if loaded.dxf_program.outline.len() >= 3 {
-                            loaded.dxf_program.outline.iter().map(|v| [v.x, v.y]).collect()
-                        } else {
-                            vec![
-                                [0.0, 0.0],
-                                [loaded.dxf_program.length, 0.0],
-                                [loaded.dxf_program.length, loaded.dxf_program.width],
-                                [0.0, loaded.dxf_program.width],
-                            ]
-                        };
-
-                        draw_nest_part_row_modern(
+                    let mut hdr_top = 0.0_f32;
+                    if has_header {
+                        let (gr, clicked_hdr, clicked_eye) = draw_group_header_row(
                             ui,
-                            ("step_nest_row", item.idx),
+                            grp_key,
                             row_outer_w,
-                            is_sel,
-                            frozen_ids.contains(&part_id),
-                            &mut enabled,
-                            &loaded.program.name,
-                            "STEP",
-                            ACC_2,
-                            false,
-                            loaded.dxf_program.length,
-                            loaded.dxf_program.width,
-                            loaded.dxf_program.thickness,
-                            &thumb_pts,
-                            &mut ov.quantity,
-                            cur_grain,
-                            ov.mirror_override,
-                            placement_info.as_ref(),
-                            &mut clicked_row,
-                            &mut grain_cycled,
-                            &mut mirror_cycled,
-                            &mut open_ppm,
-                            &mut del_req,
+                            grp_cnt,
+                            grp_pcs,
+                            grp_area,
+                            grp_on,
+                            collapsed,
                         );
-                        loaded.manual_skip = !enabled;
-                        if grain_cycled {
-                            ov.grain_override = Some(cycle_grain(cur_grain));
-                        }
-                        if mirror_cycled {
-                            ov.mirror_override = cycle_mirror_override(ov.mirror_override);
-                        }
-                        if let Some(pos) = open_ppm {
-                            self.ctx_menu_left_part = Some((part_id, pos));
-                        }
-                        if clicked_row {
-                            *selected_step_idx = item.idx;
-                            if ctx.input(|i| i.modifiers.ctrl) {
-                                if !self.selected_part_ids.remove(&part_id) {
-                                    self.selected_part_ids.insert(part_id);
-                                }
-                            } else {
-                                self.selected_part_ids.clear();
-                            }
-                            pending_select_part = Some(part_id);
-                        }
-                    } else if let Some(entry) = self.dxf_entries.get_mut(item.idx) {
-                        let cur_grain = entry.part.grain;
-                        let mut clicked_row = false;
-                        let mut grain_cycled = false;
-                        let mut mirror_cycled = false;
-                        let mut open_ppm: Option<Pos2> = None;
-                        let mut del_req = false;
-
-                        draw_nest_part_row_modern(
-                            ui,
-                            ("dxf_nest_row", part_id),
-                            row_outer_w,
-                            is_sel,
-                            frozen_ids.contains(&part_id),
-                            &mut entry.enabled,
-                            &entry.part.name,
-                            "DXF",
-                            OK,
-                            true,
-                            entry.part.length,
-                            entry.part.width,
-                            entry.part.thickness,
-                            &entry.part.outer_contour,
-                            &mut entry.part.quantity,
-                            cur_grain,
-                            entry.part.mirror_override,
-                            placement_info.as_ref(),
-                            &mut clicked_row,
-                            &mut grain_cycled,
-                            &mut mirror_cycled,
-                            &mut open_ppm,
-                            &mut del_req,
-                        );
-                        if grain_cycled {
-                            entry.part.grain = cycle_grain(cur_grain);
-                        }
-                        if mirror_cycled {
-                            entry.part.mirror_override =
-                                cycle_mirror_override(entry.part.mirror_override);
-                        }
-                        if del_req {
-                            delete_dxf_id = Some(part_id);
-                        }
-                        if let Some(pos) = open_ppm {
-                            self.ctx_menu_left_part = Some((part_id, pos));
-                        }
-                        if clicked_row {
-                            if ctx.input(|i| i.modifiers.ctrl) {
-                                if !self.selected_part_ids.remove(&part_id) {
-                                    self.selected_part_ids.insert(part_id);
-                                }
-                            } else {
-                                self.selected_part_ids.clear();
-                            }
-                            pending_select_part = Some(part_id);
+                        hdr_top = gr.top();
+                        if clicked_eye {
+                            toggle_group_eye = Some(grp_key.clone());
+                        } else if clicked_hdr {
+                            toggle_group_collapse = Some(grp_key.clone());
                         }
                     }
+
+                    let body_start_y = ui.cursor().min.y;
+                    if !collapsed {
+                        for &item_pos in grp_indices {
+                            let item = &items[item_pos];
+                            let part_id = item.part_id;
+                            let placement_info = self.result.as_ref().map(|_| {
+                                placement_map
+                                    .get(&part_id)
+                                    .cloned()
+                                    .unwrap_or((0, Vec::new()))
+                            });
+
+                            if item.is_step {
+                                let loaded = &mut step_panels[item.idx];
+                                let enabled = !loaded.manual_skip;
+                                let ov = self
+                                    .step_overrides
+                                    .entry(loaded.file_stem.clone())
+                                    .or_default();
+                                let cur_grain = ov
+                                    .grain_override
+                                    .unwrap_or(GrainDirection::None);
+                                let cur_thk = ov
+                                    .thickness_override
+                                    .unwrap_or(loaded.dxf_program.thickness);
+                                let rot_allowed = ov
+                                    .rotation_override
+                                    .unwrap_or(cur_grain == GrainDirection::None);
+                                let mir_allowed = ov.mirror_override.unwrap_or(false);
+                                let is_frozen =
+                                    ov.frozen_flag || frozen_ids.contains(&part_id);
+                                let effective_placement = if ov.status_reset {
+                                    None
+                                } else {
+                                    placement_info.as_ref()
+                                };
+
+                                let thumb_pts: Vec<[f64; 2]> =
+                                    if loaded.dxf_program.outline.len() >= 3 {
+                                        loaded
+                                            .dxf_program
+                                            .outline
+                                            .iter()
+                                            .map(|v| [v.x, v.y])
+                                            .collect()
+                                    } else {
+                                        vec![
+                                            [0.0, 0.0],
+                                            [loaded.dxf_program.length, 0.0],
+                                            [loaded.dxf_program.length, loaded.dxf_program.width],
+                                            [0.0, loaded.dxf_program.width],
+                                        ]
+                                    };
+
+                                let mut actions = TileActions::default();
+                                draw_nest_part_row_modern(
+                                    ui,
+                                    ("step_nest_row", item.idx),
+                                    part_id,
+                                    row_outer_w,
+                                    enabled,
+                                    &loaded.program.name,
+                                    "STEP",
+                                    false,
+                                    loaded.dxf_program.length,
+                                    loaded.dxf_program.width,
+                                    cur_thk,
+                                    item.area_m2_one,
+                                    &thumb_pts,
+                                    &[],
+                                    &mut ov.quantity,
+                                    cur_grain,
+                                    rot_allowed,
+                                    mir_allowed,
+                                    is_frozen,
+                                    effective_placement,
+                                    &mut actions,
+                                );
+
+                                if actions.cycle_grain {
+                                    let next_g = cycle_grain(cur_grain);
+                                    ov.grain_override = Some(next_g);
+                                    if let Some(snap) = self.last_parts_snapshot.get_mut(&part_id) {
+                                        snap.grain = next_g;
+                                        let mut arrow_opts = cfg.to_dxf_options();
+                                        arrow_opts.hide_grain_arrow = false;
+                                        sync_scene_grain_arrow(&mut snap.scene, next_g, &arrow_opts);
+                                    }
+                                }
+                                if actions.toggle_rot {
+                                    ov.rotation_override = Some(!rot_allowed);
+                                }
+                                if actions.toggle_mirror {
+                                    ov.mirror_override = Some(!mir_allowed);
+                                }
+                                if actions.toggle_freeze {
+                                    let next_f = !is_frozen;
+                                    ov.frozen_flag = next_f;
+                                    toggle_freeze_part = Some((part_id, next_f));
+                                }
+                                if let Some(pos) = actions.open_ppm {
+                                    self.selected_part_id = Some(part_id);
+                                    self.ctx_menu_left_part = Some((part_id, pos));
+                                }
+                                if actions.clicked_tile {
+                                    let ctrl = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                                    self.selected_part_id = Some(part_id);
+                                    *selected_step_idx = item.idx;
+                                    if ctrl {
+                                        if !self.selected_part_ids.remove(&part_id) {
+                                            self.selected_part_ids.insert(part_id);
+                                        }
+                                        pending_select_part = Some(part_id);
+                                    } else {
+                                        loaded.manual_skip = !loaded.manual_skip;
+                                        pending_select_part = Some(part_id);
+                                    }
+                                }
+                            } else if let Some(entry) = self.dxf_entries.get_mut(item.idx) {
+                                let cur_grain = entry.part.grain;
+                                let rot_allowed = entry
+                                    .rotation_override
+                                    .unwrap_or(cur_grain == GrainDirection::None);
+                                let mir_allowed = entry.part.mirror_override.unwrap_or(false);
+                                let is_frozen =
+                                    entry.frozen_flag || frozen_ids.contains(&part_id);
+                                let effective_placement = if entry.status_reset {
+                                    None
+                                } else {
+                                    placement_info.as_ref()
+                                };
+
+                                let mut actions = TileActions::default();
+                                draw_nest_part_row_modern(
+                                    ui,
+                                    ("dxf_nest_row", part_id),
+                                    part_id,
+                                    row_outer_w,
+                                    entry.enabled,
+                                    &entry.part.name,
+                                    "DXF",
+                                    true,
+                                    entry.part.length,
+                                    entry.part.width,
+                                    entry.part.thickness,
+                                    item.area_m2_one,
+                                    &entry.part.outer_contour,
+                                    &entry.part.inner_holes,
+                                    &mut entry.part.quantity,
+                                    cur_grain,
+                                    rot_allowed,
+                                    mir_allowed,
+                                    is_frozen,
+                                    effective_placement,
+                                    &mut actions,
+                                );
+
+                                if actions.cycle_grain {
+                                    let next_g = cycle_grain(cur_grain);
+                                    entry.part.grain = next_g;
+                                    let mut arrow_opts = cfg.to_dxf_options();
+                                    arrow_opts.hide_grain_arrow = false;
+                                    sync_scene_grain_arrow(&mut entry.part.scene, next_g, &arrow_opts);
+                                    if let Some(snap) = self.last_parts_snapshot.get_mut(&part_id) {
+                                        snap.grain = next_g;
+                                        sync_scene_grain_arrow(&mut snap.scene, next_g, &arrow_opts);
+                                    }
+                                }
+                                if actions.toggle_rot {
+                                    entry.rotation_override = Some(!rot_allowed);
+                                }
+                                if actions.toggle_mirror {
+                                    entry.part.mirror_override = Some(!mir_allowed);
+                                }
+                                if actions.toggle_freeze {
+                                    let next_f = !is_frozen;
+                                    entry.frozen_flag = next_f;
+                                    toggle_freeze_part = Some((part_id, next_f));
+                                }
+                                if let Some(pos) = actions.open_ppm {
+                                    self.selected_part_id = Some(part_id);
+                                    self.ctx_menu_left_part = Some((part_id, pos));
+                                }
+                                if actions.clicked_tile {
+                                    let ctrl = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                                    self.selected_part_id = Some(part_id);
+                                    if ctrl {
+                                        if !self.selected_part_ids.remove(&part_id) {
+                                            self.selected_part_ids.insert(part_id);
+                                        }
+                                        pending_select_part = Some(part_id);
+                                    } else {
+                                        entry.enabled = !entry.enabled;
+                                        pending_select_part = Some(part_id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let body_end_y = ui.cursor().min.y;
+                    if has_header && !collapsed && hdr_top < clip_top && body_end_y > clip_top + 26.0
+                    {
+                        sticky_info =
+                            Some((grp_key.clone(), grp_cnt, grp_pcs, grp_area, grp_on, collapsed));
+                    }
+                    let _ = body_start_y;
                 }
+
+                sticky_info
             });
+
+        // Przyklejony nagłówek aktywnej grupy (sticky header na wierzchu ScrollArea)
+        if let Some((sk, scnt, spcs, sarea, son, scoll)) = scroll_out.inner {
+            let sr = Rect::from_min_size(
+                scroll_out.inner_rect.left_top(),
+                Vec2::new(scroll_out.inner_rect.width(), 26.0),
+            );
+            let (clicked_hdr, clicked_eye) = paint_sticky_group_header(
+                ui,
+                sr,
+                &sk,
+                scnt,
+                spcs,
+                sarea,
+                son,
+                scoll,
+            );
+            if clicked_eye {
+                toggle_group_eye = Some(sk);
+            } else if clicked_hdr {
+                toggle_group_collapse = Some(sk);
+            }
+        }
+
+        if let Some(gk) = toggle_group_collapse {
+            if !self.collapsed_mat_groups.remove(&gk) {
+                self.collapsed_mat_groups.insert(gk);
+            }
+        }
+
+        if let Some(gk) = toggle_group_eye {
+            let all_on = items
+                .iter()
+                .filter(|it| it.group_key == gk)
+                .all(|it| it.enabled);
+            let target_en = !all_on;
+            for it in &items {
+                if it.group_key == gk {
+                    if it.is_step {
+                        if let Some(sp) = step_panels.get_mut(it.idx) {
+                            sp.manual_skip = !target_en;
+                        }
+                    } else if let Some(de) = self.dxf_entries.get_mut(it.idx) {
+                        de.enabled = target_en;
+                    }
+                }
+            }
+        }
+
+        if let Some((pid, freeze_val)) = toggle_freeze_part {
+            if let Some(ref mut res) = self.result {
+                for sh in &mut res.sheets {
+                    for inst in &mut sh.placed {
+                        if inst.part_id == pid {
+                            inst.frozen = freeze_val;
+                        }
+                    }
+                }
+            }
+        }
 
         if let Some(pid) = pending_select_part {
             self.select_part_and_jump_to_sheet(pid);
         }
 
-        // Wąskie menu kontekstowe PPM dla wiersza formatki
+        // Menu kontekstowe PPM / ⋯ (szerokość 236 px, z kaskadowym podmenu `Zmień grubość ▸`)
         if let Some((pid, pos)) = self.ctx_menu_left_part {
             let mut open_pos = Some(pos);
             let is_dxf = pid >= DXF_PART_ID_BASE;
-            show_context_menu(&ctx, "nest_left_part_ppm", &mut open_pos, |m| {
-                if m.item(Some(Icon::Search), "Pokaż na płycie", "", self.result.is_some()) {
-                    self.select_part_and_jump_to_sheet(pid);
+            let cur_thk = if is_dxf {
+                self.dxf_entries
+                    .iter()
+                    .find(|x| x.id == pid)
+                    .map(|e| e.part.thickness)
+                    .unwrap_or(18.0)
+            } else {
+                step_panels
+                    .get((pid - STEP_PART_ID_BASE) as usize)
+                    .map(|sp| {
+                        self.step_overrides
+                            .get(&sp.file_stem)
+                            .and_then(|o| o.thickness_override)
+                            .unwrap_or(sp.dxf_program.thickness)
+                    })
+                    .unwrap_or(18.0)
+            };
+            let thk_right = format!("{} mm", format_num(cur_thk));
+            let has_clip = self.settings_clipboard.is_some();
+
+            ui_kit::show_context_menu_with_width(&ctx, "nest_left_part_ppm", &mut open_pos, 272.0, |m| {
+                if m.item_with_hint(
+                    Some(Icon::Duplicate),
+                    "Duplikuj",
+                    "Ctrl+D",
+                    true,
+                    "Kopia formatki zaraz pod oryginałem (ten sam plik, własne ustawienia)",
+                ) {
+                    req_duplicate_id = Some(pid);
+                }
+
+                m.submenu_item(
+                    "thk_sub",
+                    Some(Icon::Thickness),
+                    "Zmień grubość",
+                    &thk_right,
+                    "Przenosi formatkę do innej grupy grubości",
+                    178.0,
+                    |sub| {
+                        sub.header_label("GRUBOŚĆ FORMATKI");
+                        for &t in &[12.0_f64, 16.0, 18.0, 19.0, 25.0, 28.0, 36.0, 38.0] {
+                            let is_cur = (t - cur_thk).abs() < 0.05;
+                            let lbl = format!("{} mm", format_num(t));
+                            let ht = format!(
+                                "Ustaw grubość {} mm: formatka przejdzie do grupy {} mm",
+                                format_num(t),
+                                format_num(t)
+                            );
+                            if sub.item_with_hint(
+                                if is_cur { Some(Icon::Check) } else { None },
+                                &lbl,
+                                "",
+                                true,
+                                &ht,
+                            ) {
+                                req_set_thickness = Some((pid, t));
+                            }
+                        }
+                        sub.separator();
+                        // Pole inline `Inna [___] Enter`
+                        let row_w = sub.ui.available_width().max(168.0);
+                        sub.ui.allocate_ui_with_layout(
+                            Vec2::new(row_w, 26.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add_space(10.0);
+                                ui.label(RichText::new("Inna").size(FS_MD).color(TX));
+                                ui.add_space(6.0);
+                                let te = ui.add_sized(
+                                    [58.0, 20.0],
+                                    egui::TextEdit::singleline(&mut self.custom_thk_buf)
+                                        .font(FontId::monospace(FS_SM))
+                                        .hint_text("mm"),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("Enter")
+                                                .monospace()
+                                                .size(FS_XS)
+                                                .color(TX_3),
+                                        );
+                                    },
+                                );
+                                if te.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    let parsed = self
+                                        .custom_thk_buf
+                                        .trim()
+                                        .replace(',', ".")
+                                        .parse::<f64>();
+                                    if let Ok(v) = parsed {
+                                        if (3.0..=80.0).contains(&v) {
+                                            req_set_thickness = Some((pid, v));
+                                            self.custom_thk_buf.clear();
+                                            sub.clicked_any = true;
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                    },
+                );
+
+                m.separator();
+                if m.item_with_hint(
+                    Some(Icon::File),
+                    "Podmień plik…",
+                    "",
+                    true,
+                    "Wczytaj inny STEP/DXF, zachowując ustawienia",
+                ) {
+                    req_replace_file_id = Some(pid);
+                }
+                if m.item_with_hint(
+                    Some(Icon::CopySettings),
+                    "Kopiuj ustawienia",
+                    "Ctrl+Shift+C",
+                    true,
+                    "Słój, obrót, lustro, zamrożenie, grubość",
+                ) {
+                    req_copy_settings_id = Some(pid);
+                }
+                if m.item_with_hint(
+                    Some(Icon::CopySettings),
+                    "Wklej ustawienia na zaznaczone",
+                    "Ctrl+Shift+V",
+                    has_clip,
+                    "Zastosuj skopiowane ustawienia do zaznaczonych lub włączonych formatek",
+                ) {
+                    req_paste_settings = true;
                 }
                 m.separator();
-                if m.item(Some(Icon::FlipH), "Zmień kierunek słoja", "", true) {
-                    if is_dxf {
-                        if let Some(e) = self.dxf_entries.iter_mut().find(|x| x.id == pid) {
-                            e.part.grain = cycle_grain(e.part.grain);
-                        }
-                    } else if let Some(sp) = step_panels.get((pid - STEP_PART_ID_BASE) as usize) {
-                        let ov = self.step_overrides.entry(sp.file_stem.clone()).or_default();
-                        let g = ov.grain_override.unwrap_or(sp.dxf_program.grain);
-                        ov.grain_override = Some(cycle_grain(g));
-                    }
-                }
-                if m.item(Some(Icon::Mirror), "Przełącz odbicie lustrzane", "", true) {
-                    if is_dxf {
-                        if let Some(e) = self.dxf_entries.iter_mut().find(|x| x.id == pid) {
-                            e.part.mirror_override = cycle_mirror_override(e.part.mirror_override);
-                        }
-                    } else if let Some(sp) = step_panels.get((pid - STEP_PART_ID_BASE) as usize) {
-                        let ov = self.step_overrides.entry(sp.file_stem.clone()).or_default();
-                        ov.mirror_override = cycle_mirror_override(ov.mirror_override);
-                    }
-                }
-                if m.item(Some(Icon::Reset), "Resetuj nadpisania", "", true) {
-                    if is_dxf {
-                        if let Some(e) = self.dxf_entries.iter_mut().find(|x| x.id == pid) {
-                            e.part.mirror_override = None;
-                            e.part.quantity = 1;
-                        }
-                    } else if let Some(sp) = step_panels.get((pid - STEP_PART_ID_BASE) as usize) {
-                        self.step_overrides.remove(&sp.file_stem);
-                    }
-                }
-                if is_dxf {
-                    m.separator();
-                    if m.item(Some(Icon::Duplicate), "Duplikuj pozycję DXF", "", true) {
-                        if let Some(orig) = self.dxf_entries.iter().find(|x| x.id == pid).cloned() {
-                            let new_id = self.next_dxf_id;
-                            self.next_dxf_id += 1;
-                            let mut cloned = orig;
-                            cloned.id = new_id;
-                            cloned.part.part_id = new_id;
-                            cloned.part.name = format!("{}_kopia", cloned.part.name);
-                            self.dxf_entries.push(cloned);
-                        }
-                    }
-                    if m.danger_item(Some(Icon::Trash), "Usuń z listy", "Del", true) {
-                        delete_dxf_id = Some(pid);
-                    }
+                if m.danger_item_with_hint(
+                    Some(Icon::Trash),
+                    "Usuń z listy",
+                    "Del",
+                    true,
+                    "Usuwa wpis z listy (plik na dysku zostaje)",
+                ) {
+                    req_delete_id = Some(pid);
                 }
             });
             if open_pos.is_none() {
@@ -2167,17 +2649,252 @@ impl NestingUiState {
             }
         }
 
-        if let Some(did) = delete_dxf_id {
-            if let Some(pos) = self.dxf_entries.iter().position(|e| e.id == did) {
-                self.record_undo("usunięcie formatki DXF");
-                let removed = self.dxf_entries.remove(pos);
-                if self.selected_part_id == Some(did) {
-                    self.selected_part_id = None;
+        // Wykonanie akcji z menu PPM / skrótów klawiszowych
+        if let Some((pid, new_thk)) = req_set_thickness {
+            if pid >= DXF_PART_ID_BASE {
+                if let Some(e) = self.dxf_entries.iter_mut().find(|x| x.id == pid) {
+                    e.part.thickness = new_thk;
+                    e.part.material_group = format!("{}mm · DXF", format_num(new_thk));
+                    e.status_reset = true;
                 }
-                self.selected_part_ids.remove(&did);
-                let msg = format!("Usunięto formatkę DXF: {}", removed.part.name);
-                ui_kit::push_toast_with_undo(&ctx, ToastKind::Info, msg.clone());
+            } else if let Some(sp) = step_panels.get((pid - STEP_PART_ID_BASE) as usize) {
+                let ov = self.step_overrides.entry(sp.file_stem.clone()).or_default();
+                ov.thickness_override = Some(new_thk);
+                ov.status_reset = true;
+            }
+            let msg = format!("Zmieniono grubość formatki na {} mm", format_num(new_thk));
+            ui_kit::push_toast(&ctx, ToastKind::Info, msg.clone());
+            status_out = Some(msg);
+        }
+
+        if let Some(pid) = req_duplicate_id {
+            if pid >= DXF_PART_ID_BASE {
+                if let Some(pos) = self.dxf_entries.iter().position(|x| x.id == pid) {
+                    let orig = self.dxf_entries[pos].clone();
+                    let new_id = self.next_dxf_id;
+                    self.next_dxf_id += 1;
+                    let mut cloned = orig;
+                    cloned.id = new_id;
+                    cloned.part.part_id = new_id;
+                    cloned.part.name = format!("{}_kopia", cloned.part.name);
+                    cloned.status_reset = true;
+                    let nm = cloned.part.name.clone();
+                    self.dxf_entries.insert(pos + 1, cloned);
+                    self.selected_part_id = Some(new_id);
+                    let msg = format!("Zduplikowano formatkę: {nm}");
+                    ui_kit::push_toast(&ctx, ToastKind::Info, msg.clone());
+                    status_out = Some(msg);
+                }
+            } else {
+                let idx = (pid - STEP_PART_ID_BASE) as usize;
+                if let Some(orig) = step_panels.get(idx).cloned() {
+                    let orig_ov = self.step_overrides.get(&orig.file_stem).cloned().unwrap_or_default();
+                    let mut cloned = orig;
+                    let mut suffix = 1usize;
+                    let base_stem = cloned.file_stem.clone();
+                    loop {
+                        let cand = if suffix == 1 {
+                            format!("{base_stem}_kopia")
+                        } else {
+                            format!("{base_stem}_kopia_{suffix}")
+                        };
+                        if !step_panels.iter().any(|p| p.file_stem == cand) {
+                            cloned.file_stem = cand;
+                            break;
+                        }
+                        suffix += 1;
+                    }
+                    cloned.program.name = format!("{}_kopia", cloned.program.name);
+                    let nm = cloned.program.name.clone();
+                    let mut new_ov = orig_ov;
+                    new_ov.status_reset = true;
+                    self.step_overrides.insert(cloned.file_stem.clone(), new_ov);
+                    step_panels.insert(idx + 1, cloned);
+                    let msg = format!("Zduplikowano formatkę: {nm}");
+                    ui_kit::push_toast(&ctx, ToastKind::Info, msg.clone());
+                    status_out = Some(msg);
+                }
+            }
+        }
+
+        if let Some(pid) = req_copy_settings_id {
+            let copied = if pid >= DXF_PART_ID_BASE {
+                self.dxf_entries.iter().find(|e| e.id == pid).map(|e| PartSettingsClipboard {
+                    grain: e.part.grain,
+                    rotation_override: e.rotation_override,
+                    mirror_override: e.part.mirror_override,
+                    frozen_flag: e.frozen_flag,
+                    thickness: e.part.thickness,
+                })
+            } else {
+                step_panels.get((pid - STEP_PART_ID_BASE) as usize).map(|sp| {
+                    let ov = self.step_overrides.get(&sp.file_stem);
+                    PartSettingsClipboard {
+                        grain: ov.and_then(|o| o.grain_override).unwrap_or(sp.dxf_program.grain),
+                        rotation_override: ov.and_then(|o| o.rotation_override),
+                        mirror_override: ov.and_then(|o| o.mirror_override),
+                        frozen_flag: ov.is_some_and(|o| o.frozen_flag),
+                        thickness: ov
+                            .and_then(|o| o.thickness_override)
+                            .unwrap_or(sp.dxf_program.thickness),
+                    }
+                })
+            };
+            if let Some(clip) = copied {
+                self.settings_clipboard = Some(clip);
+                let msg = "Skopiowano ustawienia formatki (słój, obrót, lustro, zamrożenie, grubość)".to_string();
+                ui_kit::push_toast(&ctx, ToastKind::Info, msg.clone());
                 status_out = Some(msg);
+            }
+        }
+
+        if req_paste_settings {
+            if let Some(clip) = self.settings_clipboard.clone() {
+                let mut arrow_opts = cfg.to_dxf_options();
+                arrow_opts.hide_grain_arrow = false;
+                let mut synced_ids: Vec<u64> = Vec::new();
+                let use_sel = !self.selected_part_ids.is_empty();
+                let mut applied = 0usize;
+                for (idx, sp) in step_panels.iter().enumerate() {
+                    let pid = STEP_PART_ID_BASE + idx as u64;
+                    let matches = if use_sel {
+                        self.selected_part_ids.contains(&pid)
+                    } else {
+                        !sp.manual_skip
+                    };
+                    if matches {
+                        let ov = self.step_overrides.entry(sp.file_stem.clone()).or_default();
+                        ov.grain_override = Some(clip.grain);
+                        ov.rotation_override = clip.rotation_override;
+                        ov.mirror_override = clip.mirror_override;
+                        ov.frozen_flag = clip.frozen_flag;
+                        ov.thickness_override = Some(clip.thickness);
+                        synced_ids.push(pid);
+                        applied += 1;
+                    }
+                }
+                for de in &mut self.dxf_entries {
+                    let matches = if use_sel {
+                        self.selected_part_ids.contains(&de.id)
+                    } else {
+                        de.enabled
+                    };
+                    if matches {
+                        de.part.grain = clip.grain;
+                        sync_scene_grain_arrow(&mut de.part.scene, clip.grain, &arrow_opts);
+                        de.rotation_override = clip.rotation_override;
+                        de.part.mirror_override = clip.mirror_override;
+                        de.frozen_flag = clip.frozen_flag;
+                        de.part.thickness = clip.thickness;
+                        de.part.material_group = format!("{}mm · DXF", format_num(clip.thickness));
+                        synced_ids.push(de.id);
+                        applied += 1;
+                    }
+                }
+                for pid in synced_ids {
+                    self.sync_snapshot_grain_arrow(pid, clip.grain, cfg);
+                }
+                let msg = format!("Wklejono ustawienia do {applied} formatek");
+                ui_kit::push_toast(&ctx, ToastKind::Success, msg.clone());
+                status_out = Some(msg);
+            }
+        }
+
+        if let Some(pid) = req_replace_file_id {
+            if pid >= DXF_PART_ID_BASE {
+                let mut dlg = rfd::FileDialog::new()
+                    .set_title("Wybierz nowy plik DXF do podmiany")
+                    .add_filter("Rysunki CAD 2D (*.dxf)", &["dxf", "DXF"]);
+                if let Some(dir) = existing_dir(&cfg.default_open_dir) {
+                    dlg = dlg.set_directory(dir);
+                }
+                if let Some(path) = dlg.pick_file() {
+                    if let Some(entry) = self.dxf_entries.iter_mut().find(|e| e.id == pid) {
+                        let keep_qty = entry.part.quantity;
+                        let keep_grain = entry.part.grain;
+                        let keep_mir = entry.part.mirror_override;
+                        let keep_thk = entry.part.thickness;
+                        match NestInputPart::from_dxf_path(pid, &path, keep_qty, Some(keep_grain)) {
+                            Ok(mut new_part) => {
+                                new_part.mirror_override = keep_mir;
+                                new_part.thickness = keep_thk;
+                                entry.source_path = path;
+                                entry.part = new_part;
+                                entry.status_reset = true;
+                                let msg = format!("Podmieniono plik DXF: {}", entry.part.name);
+                                ui_kit::push_toast(&ctx, ToastKind::Success, msg.clone());
+                                status_out = Some(msg);
+                            }
+                            Err(err) => {
+                                status_out = Some(format!("Błąd podmiany DXF: {err}"));
+                            }
+                        }
+                    }
+                }
+            } else {
+                let idx = (pid - STEP_PART_ID_BASE) as usize;
+                let mut dlg = rfd::FileDialog::new()
+                    .set_title("Wybierz nowy plik STEP do podmiany")
+                    .add_filter("STEP 3D CAD (*.step, *.stp)", &["step", "stp", "STEP", "STP"]);
+                if let Some(dir) = existing_dir(&cfg.default_open_dir) {
+                    dlg = dlg.set_directory(dir);
+                }
+                if let Some(path) = dlg.pick_file() {
+                    let opts = cfg.to_convert_options();
+                    match nanxing_core::load_step_panel(&path, &opts) {
+                        Ok(mut new_panel) => {
+                            if let Some(slot) = step_panels.get_mut(idx) {
+                                let old_stem = slot.file_stem.clone();
+                                let old_skip = slot.manual_skip;
+                                new_panel.manual_skip = old_skip;
+                                if let Some(mut ov) = self.step_overrides.remove(&old_stem) {
+                                    ov.status_reset = true;
+                                    self.step_overrides.insert(new_panel.file_stem.clone(), ov);
+                                }
+                                let nm = new_panel.program.name.clone();
+                                *slot = new_panel;
+                                let msg = format!("Podmieniono plik STEP: {nm}");
+                                ui_kit::push_toast(&ctx, ToastKind::Success, msg.clone());
+                                status_out = Some(msg);
+                            }
+                        }
+                        Err(err) => {
+                            status_out = Some(format!("Błąd podmiany STEP: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(did) = req_delete_id {
+            if did >= DXF_PART_ID_BASE {
+                if let Some(pos) = self.dxf_entries.iter().position(|e| e.id == did) {
+                    self.record_undo("usunięcie formatki DXF");
+                    let removed = self.dxf_entries.remove(pos);
+                    if self.selected_part_id == Some(did) {
+                        self.selected_part_id = None;
+                    }
+                    self.selected_part_ids.remove(&did);
+                    let msg = format!("Usunięto z listy: {}", removed.part.name);
+                    ui_kit::push_toast_with_undo(&ctx, ToastKind::Info, msg.clone());
+                    status_out = Some(msg);
+                }
+            } else {
+                let idx = (did - STEP_PART_ID_BASE) as usize;
+                if idx < step_panels.len() {
+                    let removed = step_panels.remove(idx);
+                    self.step_overrides.remove(&removed.file_stem);
+                    if *selected_step_idx >= step_panels.len() && !step_panels.is_empty() {
+                        *selected_step_idx = step_panels.len() - 1;
+                    }
+                    if self.selected_part_id == Some(did) {
+                        self.selected_part_id = None;
+                    }
+                    self.selected_part_ids.remove(&did);
+                    let msg = format!("Usunięto z listy: {}", removed.program.name);
+                    ui_kit::push_toast(&ctx, ToastKind::Info, msg.clone());
+                    status_out = Some(msg);
+                }
             }
         }
 
@@ -2249,7 +2966,15 @@ impl NestingUiState {
                     }
 
                     let is_active = !self.show_unplaced_tab && self.active_sheet_idx == s_i;
-                    let bg = if is_active { BG_SEL } else { BG_1 };
+                    let sh_id = egui::Id::new(("nest_sheet_row", s_i));
+                    let prev_hov = ctx
+                        .data_mut(|d| d.get_temp::<bool>(sh_id.with("hov")).unwrap_or(false));
+                    let hov_t = ctx.animate_bool_with_time(sh_id.with("hova"), prev_hov, 0.10);
+                    let bg = if is_active {
+                        lerp_color(BG_SEL, Color32::from_rgb(24, 54, 68), hov_t)
+                    } else {
+                        lerp_color(BG_1, Color32::from_rgb(30, 36, 42), hov_t)
+                    };
                     let util_col = if sheet.utilization_pct >= 75.0 {
                         OK
                     } else if sheet.utilization_pct >= 50.0 {
@@ -2305,42 +3030,38 @@ impl NestingUiState {
                                 );
                             });
 
-                            // Miniatura układu płyty + opis wymiaru i odpadu obok
-                            ui.horizontal(|ui| {
-                                draw_mini_sheet_thumbnail(ui, sheet, Vec2::new(42.0, 26.0));
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format!(
-                                                "{} · {}×{}",
-                                                sheet.material_group,
-                                                format_num(sheet.sheet_length),
-                                                format_num(sheet.sheet_width)
-                                            ))
-                                            .monospace()
-                                            .size(FS_XS)
-                                            .color(TX_2),
-                                        )
-                                        .truncate(),
-                                    );
-                                    let rem_suffix = sheet
-                                        .remnants
-                                        .iter()
-                                        .find(|r| !r.hidden)
-                                        .map(|r| format!(" · {} ({}×{})", r.code, format_num(r.bbox_w), format_num(r.bbox_h)))
-                                        .unwrap_or_default();
-                                    ui.label(
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.add(
+                                    egui::Label::new(
                                         RichText::new(format!(
-                                            "{} szt. · odpad {:.2} m²{rem_suffix}",
-                                            sheet.placed.len(),
-                                            sheet.waste_m2
+                                            "{} · {}×{}",
+                                            sheet.material_group,
+                                            format_num(sheet.sheet_length),
+                                            format_num(sheet.sheet_width)
                                         ))
                                         .monospace()
                                         .size(FS_XS)
-                                        .color(TX_3),
-                                    );
-                                });
+                                        .color(TX_2),
+                                    )
+                                    .truncate(),
+                                );
+                                let rem_suffix = sheet
+                                    .remnants
+                                    .iter()
+                                    .find(|r| !r.hidden)
+                                    .map(|r| format!(" · {} ({}×{})", r.code, format_num(r.bbox_w), format_num(r.bbox_h)))
+                                    .unwrap_or_default();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} szt. · odpad {:.2} m²{rem_suffix}",
+                                        sheet.placed.len(),
+                                        sheet.waste_m2
+                                    ))
+                                    .monospace()
+                                    .size(FS_XS)
+                                    .color(TX_3),
+                                );
                             });
 
                             let (bar_rect, _) = ui.allocate_exact_size(
@@ -2362,6 +3083,8 @@ impl NestingUiState {
                         .response;
 
                     let r = resp.rect;
+                    let is_sh_hov = ui.rect_contains_pointer(r);
+                    ctx.data_mut(|d| d.insert_temp(sh_id.with("hov"), is_sh_hov));
                     if is_active {
                         ui.painter().line_segment(
                             [r.left_top(), r.left_bottom()],
@@ -2415,7 +3138,7 @@ impl NestingUiState {
                 .unwrap_or((false, false));
 
             show_context_menu(&ctx, "nest_left_sheet_ppm", &mut open_pos, |m| {
-                if m.item(Some(Icon::Refresh), "Przelicz tę płytę", "Shift+klik", !self.is_running) {
+                if m.item(Some(Icon::Refresh), "Przelicz tę płytę", "", !self.is_running) {
                     do_repack = true;
                 }
                 if m.item(Some(Icon::Export), "Eksportuj tę płytę DXF…", "", !self.is_running) {
@@ -2552,12 +3275,16 @@ impl NestingUiState {
                     let is_used = entry.used;
                     let is_renaming = self.renaming_stock_id == Some(entry.id);
                     let is_editing_dims = self.editing_stock_dims_id == Some(entry.id);
+                    let stk_id = egui::Id::new(("nest_stock_row", entry.id));
+                    let prev_hov = ctx
+                        .data_mut(|d| d.get_temp::<bool>(stk_id.with("hov")).unwrap_or(false));
+                    let hov_t = ctx.animate_bool_with_time(stk_id.with("hova"), prev_hov, 0.10);
                     let bg = if is_used {
-                        BG_0
+                        lerp_color(BG_0, Color32::from_rgb(24, 26, 29), hov_t)
                     } else if entry.selected {
-                        BG_SEL
+                        lerp_color(BG_SEL, Color32::from_rgb(24, 54, 68), hov_t)
                     } else {
-                        BG_1
+                        lerp_color(BG_1, Color32::from_rgb(30, 36, 42), hov_t)
                     };
                     let mut open_ppm: Option<Pos2> = None;
 
@@ -2768,6 +3495,8 @@ impl NestingUiState {
                         .response;
 
                     let r = resp.rect;
+                    let is_stk_hov = ui.rect_contains_pointer(r);
+                    ctx.data_mut(|d| d.insert_temp(stk_id.with("hov"), is_stk_hov));
                     if !is_used && entry.selected {
                         ui.painter().line_segment(
                             [r.left_top(), r.left_bottom()],
@@ -2777,9 +3506,23 @@ impl NestingUiState {
                     ui.painter()
                         .line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0_f32, LINE));
 
-                    let inter = resp.interact(Sense::click());
+                    let inter = resp
+                        .interact(Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     if inter.hovered() {
-                        ui_kit::set_hint(&ctx, "PPM menu arkusza · F2 / dwuklik nazwy: zmień nazwę");
+                        ui_kit::set_hint(
+                            &ctx,
+                            "Ctrl+klik: aktywuj / dezaktywuj · PPM: menu arkusza · F2 / dwuklik: zmień nazwę",
+                        );
+                    }
+                    if inter.clicked() && ctx.input(|i| i.modifiers.ctrl) {
+                        if entry.used {
+                            entry.used = false;
+                            entry.selected = true;
+                        } else {
+                            entry.selected = !entry.selected;
+                        }
+                        persist_needed = true;
                     }
                     if inter.secondary_clicked() {
                         open_ppm = inter.interact_pointer_pos();
@@ -2911,7 +3654,9 @@ impl NestingUiState {
         let mut status_msg: Option<String> = None;
 
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.ctx_menu_part.is_some() {
+            if self.clipboard_carry.is_some() {
+                self.cancel_clipboard_carry();
+            } else if self.ctx_menu_part.is_some() {
                 self.ctx_menu_part = None;
             } else if self.ctx_menu_remnant.is_some() {
                 self.ctx_menu_remnant = None;
@@ -3122,13 +3867,13 @@ impl NestingUiState {
                                     .variant(BtnVariant::Success)
                                     .height(H_BAR_CTRL)
                                     .min_width(148.0)
-                                    .hint("Shift+klik: przelicz tylko otwartą płytę (zamrożone zostają)"),
+                                    .hint("Uruchom pełny nesting lub wybierz wariant z menu obok"),
                                 true,
                                 |m| {
                                     if m.item(
                                         Some(Icon::Refresh),
                                         "Przelicz otwartą płytę",
-                                        "Shift+klik",
+                                        "",
                                         can_single,
                                     ) {
                                         run_single_from_menu = true;
@@ -3193,15 +3938,27 @@ impl NestingUiState {
                             "Najpierw uruchom nesting, aby wygenerować płyty"
                         };
 
+                        let exp_variant = if self.loaded_csv_path.is_some() {
+                            BtnVariant::Violet
+                        } else {
+                            BtnVariant::Primary
+                        };
+                        let exp_hint = if self.loaded_csv_path.is_some() {
+                            "Eksport płyt DXF, raportu HTML i aktualizacja CSV zamówienia (CSV wczytany)"
+                        } else {
+                            "Otwiera podgląd eksportu płyt DXF i raportu HTML (bez CSV)"
+                        };
+
                         let main_exp_resp = split_button(
                             ui,
                             "nest_exp_split",
-                            BtnSpec::primary("nest_exp_main", "Eksport")
+                            BtnSpec::new("nest_exp_main", "Eksport")
+                                .variant(exp_variant)
                                 .icon(Icon::Export)
                                 .height(H_BAR_CTRL)
                                 .enabled(exp_enabled)
                                 .disabled_reason(exp_reason)
-                                .hint("Otwiera podgląd eksportu płyt DXF, raportu HTML i CSV"),
+                                .hint(exp_hint),
                             exp_enabled,
                             |m| {
                                 if m.item(Some(Icon::Export), "Eksportuj wszystkie płyty…", "", true) {
@@ -3592,11 +4349,17 @@ impl NestingUiState {
             self.ctx_menu_part.clone()
         {
             let mut open_pos = Some(menu_pos);
-            let sheet_has_frozen = self
+            let (sheet_has_frozen, sheet_has_unfrozen) = self
                 .result
                 .as_ref()
                 .and_then(|r| r.sheets.get(sheet_idx))
-                .is_some_and(|s| s.placed.iter().any(|p| p.frozen));
+                .map(|s| {
+                    (
+                        s.placed.iter().any(|p| p.frozen),
+                        s.placed.iter().any(|p| !p.frozen),
+                    )
+                })
+                .unwrap_or((false, false));
 
             show_context_menu(ctx, "nest_part_ppm", &mut open_pos, |m| {
                 let freeze_lbl = if is_frozen { "Odmróź formatkę" } else { "Zamróź formatkę" };
@@ -3629,9 +4392,20 @@ impl NestingUiState {
                         status_msg = Some(format!("Odznaczono: {part_name}"));
                     }
                 }
-                if sheet_has_frozen {
+                if sheet_has_unfrozen || sheet_has_frozen {
                     m.separator();
-                    if m.item(Some(Icon::Unfreeze), "Odmróź całą płytę", "", true) {
+                    if sheet_has_unfrozen
+                        && m.item(Some(Icon::Freeze), "Zamróź całą płytę", "", true)
+                    {
+                        let cnt = self.freeze_sheet(sheet_idx);
+                        status_msg = Some(format!(
+                            "Zamrożono {cnt} formatek na płycie {}",
+                            sheet_idx + 1
+                        ));
+                    }
+                    if sheet_has_frozen
+                        && m.item(Some(Icon::Unfreeze), "Odmróź całą płytę", "", true)
+                    {
                         let cnt = self.unfreeze_sheet(sheet_idx);
                         status_msg = Some(format!(
                             "Odmrożono {cnt} formatek na płycie {}",
@@ -3814,6 +4588,24 @@ impl NestingUiState {
         Some(inst.frozen)
     }
 
+    fn freeze_sheet(&mut self, sheet_idx: usize) -> usize {
+        self.record_undo("zamrożenie płyty");
+        let Some(ref mut res) = self.result else {
+            return 0;
+        };
+        let Some(sheet) = res.sheets.get_mut(sheet_idx) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for inst in &mut sheet.placed {
+            if !inst.frozen {
+                inst.frozen = true;
+                count += 1;
+            }
+        }
+        count
+    }
+
     fn unfreeze_sheet(&mut self, sheet_idx: usize) -> usize {
         self.record_undo("odmrożenie płyty");
         let Some(ref mut res) = self.result else {
@@ -3985,9 +4777,9 @@ impl NestingUiState {
                                     draw_adv_card(
                                         &mut cols[0],
                                         "OBRÓT I LUSTRO",
-                                        Some(("nest_sw_mirror", &mut cfg.nest_allow_mirror, enabled)),
+                                        None,
                                         &mut changed,
-                                        |ui, chg, mirror_on| {
+                                        |ui, chg, _| {
                                             let cur_rot =
                                                 NestRotationMode::from_ini_str(&cfg.nest_rotation_mode);
                                             let modes = [
@@ -4001,7 +4793,7 @@ impl NestingUiState {
                                                 .position(|&m| m == cur_rot)
                                                 .unwrap_or(0);
                                             let seg_opts = [
-                                                (None, "Słój"),
+                                                (None, "0°"),
                                                 (None, "90°"),
                                                 (None, "5°"),
                                                 (None, "Dowolny"),
@@ -4021,14 +4813,29 @@ impl NestingUiState {
                                                 }
                                             });
 
-                                            ui.add_space(4.0_f32);
+                                            ui.separator();
+
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new("Odbicia lustrzane (Mirror)")
                                                         .size(FS_SM)
-                                                        .color(if mirror_on { TX } else { TX_3 }),
+                                                        .color(if cfg.nest_allow_mirror { TX } else { TX_2 }),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        if switch(
+                                                            ui,
+                                                            "nest_sw_mirror",
+                                                            &mut cfg.nest_allow_mirror,
+                                                            enabled,
+                                                        ) {
+                                                            *chg = true;
+                                                        }
+                                                    },
                                                 );
                                             });
+                                            let mirror_on = cfg.nest_allow_mirror;
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new("Chroń obróbki jednostronne")
@@ -4123,6 +4930,83 @@ impl NestingUiState {
                                         None,
                                         &mut changed,
                                         |ui, chg, _| {
+                                            let cur_eng =
+                                                NestEngineMode::from_ini_str(&cfg.nest_engine_mode);
+                                            let guil_variant = if cur_eng == NestEngineMode::GuillotineY {
+                                                NestEngineMode::GuillotineY
+                                            } else {
+                                                NestEngineMode::GuillotineX
+                                            };
+                                            let eng_modes = [
+                                                NestEngineMode::Sparrow,
+                                                NestEngineMode::MaxRects,
+                                                guil_variant,
+                                            ];
+                                            let mut eng_idx = eng_modes
+                                                .iter()
+                                                .position(|&m| m == cur_eng)
+                                                .unwrap_or(0);
+                                            let guil_lbl = if cur_eng == NestEngineMode::GuillotineY {
+                                                "Gilotyna Y"
+                                            } else {
+                                                "Gilotyna X"
+                                            };
+                                            let eng_opts = [
+                                                (None, "Kształty"),
+                                                (None, "Prostokąty"),
+                                                (None, guil_lbl),
+                                            ];
+                                            let mut seg_switched = false;
+                                            let seg_resp = ui.add_enabled_ui(enabled, |ui| {
+                                                if segmented(
+                                                    ui,
+                                                    "nest_eng_seg",
+                                                    &eng_opts,
+                                                    &mut eng_idx,
+                                                    24.0,
+                                                    Some(ui.available_width()),
+                                                ) {
+                                                    cfg.nest_engine_mode =
+                                                        eng_modes[eng_idx].as_ini_str().to_string();
+                                                    *chg = true;
+                                                    seg_switched = true;
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(
+                                                "Kształty = Sparrow · Prostokąty = MaxRects · Gilotyna X / Y (kliknij ponownie, aby przełączyć X ↔ Y)",
+                                            );
+                                            if enabled
+                                                && !seg_switched
+                                                && (cur_eng == NestEngineMode::GuillotineX
+                                                    || cur_eng == NestEngineMode::GuillotineY)
+                                                && ui.input(|i| i.pointer.primary_clicked())
+                                            {
+                                                if let Some(pos) =
+                                                    ui.input(|i| i.pointer.interact_pos())
+                                                {
+                                                    let third_x = seg_resp.rect.left()
+                                                        + seg_resp.rect.width() * (2.0 / 3.0);
+                                                    if seg_resp.rect.contains(pos)
+                                                        && pos.x >= third_x
+                                                    {
+                                                        let next_g =
+                                                            if cur_eng == NestEngineMode::GuillotineX {
+                                                                NestEngineMode::GuillotineY
+                                                            } else {
+                                                                NestEngineMode::GuillotineX
+                                                            };
+                                                        cfg.nest_engine_mode =
+                                                            next_g.as_ini_str().to_string();
+                                                        *chg = true;
+                                                    }
+                                                }
+                                            }
+                                            ui.add_space(4.0_f32);
+
+                                            let sparrow_en =
+                                                enabled && cur_eng == NestEngineMode::Sparrow;
+
                                             let mut workers_f = cfg.nest_workers as f64;
                                             let mut w_chg = false;
                                             draw_adv_num_row(
@@ -4135,7 +5019,7 @@ impl NestingUiState {
                                                 0,
                                                 "",
                                                 def.nest_workers as f64,
-                                                enabled,
+                                                sparrow_en,
                                                 &mut w_chg,
                                             );
                                             if w_chg {
@@ -4153,7 +5037,7 @@ impl NestingUiState {
                                                 4,
                                                 "",
                                                 def.nest_simplify_tol,
-                                                enabled,
+                                                sparrow_en,
                                                 chg,
                                             );
 
@@ -4169,7 +5053,7 @@ impl NestingUiState {
                                                 0,
                                                 "%",
                                                 def.nest_explore_pct as f64,
-                                                enabled,
+                                                sparrow_en,
                                                 &mut e_chg,
                                             );
                                             if e_chg {
@@ -4189,7 +5073,7 @@ impl NestingUiState {
                                                 0,
                                                 "",
                                                 def.nest_rng_seed as f64,
-                                                enabled,
+                                                sparrow_en,
                                                 &mut s_chg,
                                             );
                                             if s_chg {
@@ -4586,6 +5470,7 @@ impl NestingUiState {
 
         let mut trigger_repack_active = false;
         let mut trigger_new_sheet = false;
+        let mut trigger_pick_idx: Option<usize> = None;
 
         if self.clipboard_collapsed {
             let pill_w = 132.0_f32;
@@ -4629,7 +5514,7 @@ impl NestingUiState {
             return None;
         }
 
-        let box_w = 264.0_f32;
+        let box_w = 286.0_f32;
         let selected_cnt = self.clipboard.iter().filter(|c| c.selected).count();
 
         egui::Area::new(egui::Id::new("nest_schowek_overlay"))
@@ -4678,7 +5563,7 @@ impl NestingUiState {
                                             &mut item.selected,
                                         );
                                         ui.add_sized(
-                                            [134.0_f32, 16.0_f32],
+                                            [130.0_f32, 16.0_f32],
                                             egui::Label::new(
                                                 RichText::new(&item.name)
                                                     .monospace()
@@ -4690,6 +5575,42 @@ impl NestingUiState {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
+                                                let (pick_rect, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(18.0_f32),
+                                                    Sense::hover(),
+                                                );
+                                                let pick_resp = ui
+                                                    .interact(
+                                                        pick_rect,
+                                                        egui::Id::new(("schowek_pick_btn", idx)),
+                                                        Sense::click(),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(
+                                                        "Chwyć pod kursor i umieść ręcznie na płycie (R = obrót 90°, Esc = anuluj)",
+                                                    );
+                                                if pick_resp.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        pick_rect,
+                                                        2.0_f32,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            235, 138, 36, 56,
+                                                        ),
+                                                    );
+                                                }
+                                                draw_cursor_pick_icon(
+                                                    ui.painter(),
+                                                    pick_rect.center(),
+                                                    if pick_resp.hovered() {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        orange_soft
+                                                    },
+                                                );
+                                                if pick_resp.clicked() && !self.is_running {
+                                                    trigger_pick_idx = Some(idx);
+                                                }
+
                                                 ui.label(
                                                     RichText::new(format!(
                                                         "{}×{}",
@@ -4748,7 +5669,11 @@ impl NestingUiState {
                     });
             });
 
-        if trigger_repack_active {
+        if let Some(pick_idx) = trigger_pick_idx {
+            if let Some(msg) = self.start_clipboard_carry_from_idx(pick_idx, cfg) {
+                status_out = Some(msg);
+            }
+        } else if trigger_repack_active {
             match self.start_single_sheet_repack(ctx, cfg, Some(self.active_sheet_idx)) {
                 Ok(m) => status_out = Some(m),
                 Err(e) => status_out = Some(e),
@@ -4761,6 +5686,112 @@ impl NestingUiState {
         }
 
         status_out
+    }
+
+    fn start_clipboard_carry_from_idx(&mut self, idx: usize, cfg: &AppConfig) -> Option<String> {
+        if idx >= self.clipboard.len() {
+            return None;
+        }
+        // Jeśli już niesiemy inną formatkę ze Schowka, odłóż ją najpierw bezpiecznie z powrotem
+        self.cancel_clipboard_carry();
+        let Some(sheet_ref) = self
+            .result
+            .as_ref()
+            .and_then(|r| r.sheets.get(self.active_sheet_idx))
+        else {
+            return Some("Najpierw otwórz płytę, na której chcesz położyć formatkę".to_string());
+        };
+
+        let part_id = self.clipboard[idx].part_id;
+        let Some(part) = self.last_parts_snapshot.get(&part_id).cloned() else {
+            return Some("Brak geometrii formatki w pamięci bieżącego nestingu".to_string());
+        };
+        let Ok(collider) = ManualDragCollider::for_new_part(
+            sheet_ref,
+            &part,
+            &self.last_parts_snapshot,
+            cfg.nest_kerf_mm,
+        ) else {
+            return Some("Nie udało się zainicjować kolizji dla wybranej formatki".to_string());
+        };
+
+        let entry = self.clipboard.remove(idx);
+        let next_copy = self
+            .result
+            .as_ref()
+            .map(|r| {
+                r.sheets
+                    .iter()
+                    .flat_map(|s| s.placed.iter())
+                    .filter(|p| p.part_id == part_id)
+                    .map(|p| p.copy_index)
+                    .max()
+                    .unwrap_or(0)
+                    + 1
+            })
+            .unwrap_or(1);
+
+        let init_center = self
+            .cursor_mm
+            .unwrap_or((sheet_ref.sheet_length * 0.5, sheet_ref.sheet_width * 0.5));
+        let inst = collider.build_instance_centered_at(&part, next_copy, init_center, 0.0);
+        let outside = is_center_outside_sheet(inst.label_center, sheet_ref);
+        let colliding = collider.collides(inst.tx, inst.ty, inst.rotation_deg, inst.reflected);
+        let name = entry.name.clone();
+
+        self.active_drag = None;
+        self.ctx_menu_part = None;
+        self.ctx_menu_remnant = None;
+        self.ctx_menu_canvas_empty = None;
+        self.show_unplaced_tab = false;
+        self.clipboard_carry = Some(ClipboardCarry {
+            entry,
+            sheet_idx: self.active_sheet_idx,
+            collider,
+            instance: inst,
+            colliding,
+            outside_sheet: outside,
+        });
+
+        Some(format!(
+            "Wstawianie ze Schowka: {name} (LPM = połóż, R = obrót 90°, Esc/PPM = wróć do Schowka)"
+        ))
+    }
+
+    fn commit_clipboard_carry_to_sheet(&mut self, cfg: &AppConfig) {
+        let Some(carry) = self.clipboard_carry.take() else {
+            return;
+        };
+        if carry.colliding || carry.outside_sheet {
+            self.clipboard.push(carry.entry);
+            self.clipboard_collapsed = false;
+            return;
+        }
+        self.record_undo("wstawienie formatki ze Schowka");
+        let sheet_idx = carry.sheet_idx;
+        if let Some(ref mut res) = self.result {
+            if let Some(sheet) = res.sheets.get_mut(sheet_idx) {
+                sheet.placed.push(carry.instance);
+                sheet.used_area_mm2 = sheet.placed.iter().map(|p| p.area_mm2).sum();
+                let sheet_area_mm2 = (sheet.sheet_length * sheet.sheet_width).max(1.0);
+                sheet.utilization_pct = (sheet.used_area_mm2 / sheet_area_mm2 * 100.0).min(100.0);
+                sheet.waste_m2 = ((sheet_area_mm2 - sheet.used_area_mm2).max(0.0)) * 1e-6;
+                sheet.mirrored_instances = sheet.placed.iter().filter(|p| p.reflected).count();
+                sheet.paired_instances = sheet.placed.iter().filter(|p| p.paired_slant).count();
+                sheet.frame_nested_instances =
+                    sheet.placed.iter().filter(|p| p.inside_frame).count();
+            }
+            let total_sheet_area: f64 = res
+                .sheets
+                .iter()
+                .map(|s| s.sheet_length * s.sheet_width)
+                .sum::<f64>()
+                .max(1.0);
+            let total_used: f64 = res.sheets.iter().map(|s| s.used_area_mm2).sum();
+            res.total_utilization_pct = (total_used / total_sheet_area * 100.0).min(100.0);
+            res.total_waste_m2 = ((total_sheet_area - total_used).max(0.0)) * 1e-6;
+        }
+        self.refresh_sheet_remnant(sheet_idx, cfg);
     }
 
     fn draw_unplaced_list(&self, ui: &mut egui::Ui) {
@@ -4912,8 +5943,11 @@ impl NestingUiState {
             || (ui.input(|i| i.key_down(Key::Space)) && response.dragged());
         if !ptr_in_drawer
             && (mmb_drag
-                || (!self.manual_move_mode && response.dragged_by(egui::PointerButton::Primary))
-                || (self.manual_move_mode
+                || (self.clipboard_carry.is_none()
+                    && !self.manual_move_mode
+                    && response.dragged_by(egui::PointerButton::Primary))
+                || (self.clipboard_carry.is_none()
+                    && self.manual_move_mode
                     && self.active_drag.is_none()
                     && self.hovered_instance_idx.is_none()
                     && response.dragged_by(egui::PointerButton::Primary)))
@@ -4962,12 +5996,144 @@ impl NestingUiState {
             }
         }
 
-        if self.manual_move_mode && !self.is_running {
+        // Przesuwanie i wstawianie formatki chwyconej ze Schowka (ikona kursora)
+        let mut carry_handled_click = false;
+        if self.clipboard_carry.is_some() && !self.is_running {
+            // Jeśli użytkownik przełączył płytę podczas niesienia formatki, przebuduj kolider pod nową płytę
+            let need_rebuild = self
+                .clipboard_carry
+                .as_ref()
+                .is_some_and(|c| c.sheet_idx != self.active_sheet_idx);
+            if need_rebuild {
+                let mut rebuilt_ok = false;
+                if let (Some(carry), Some(sheet_ref)) = (
+                    self.clipboard_carry.as_mut(),
+                    self.result
+                        .as_ref()
+                        .and_then(|r| r.sheets.get(self.active_sheet_idx)),
+                ) {
+                    if let Some(part) = self.last_parts_snapshot.get(&carry.entry.part_id) {
+                        if let Ok(col) = ManualDragCollider::for_new_part(
+                            sheet_ref,
+                            part,
+                            &self.last_parts_snapshot,
+                            cfg.nest_kerf_mm,
+                        ) {
+                            carry.sheet_idx = self.active_sheet_idx;
+                            carry.collider = col;
+                            rebuilt_ok = true;
+                        }
+                    }
+                }
+                if !rebuilt_ok {
+                    self.cancel_clipboard_carry();
+                }
+            }
+
+            let shift_down = ui.input(|i| i.modifiers.shift);
+            if let Some(ref mut carry) = self.clipboard_carry {
+                if let Some((mx, my)) = pointer_mm {
+                    let dx = mx - carry.instance.label_center[0];
+                    let dy = my - carry.instance.label_center[1];
+                    let mut ntx = carry.instance.tx + dx;
+                    let mut nty = carry.instance.ty + dy;
+                    let cur_rot = carry.instance.rotation_deg;
+                    carry.collider.apply_pose_to_instance(
+                        &mut carry.instance,
+                        ntx,
+                        nty,
+                        cur_rot,
+                    );
+                    if shift_down {
+                        if let Some(sheet_ref) = self
+                            .result
+                            .as_ref()
+                            .and_then(|r| r.sheets.get(carry.sheet_idx))
+                        {
+                            let (sx, sy) = compute_shift_snap_delta(
+                                &carry.instance.transformed_contour,
+                                sheet_ref,
+                                None,
+                                cfg.nest_kerf_mm,
+                                20.0,
+                            );
+                            if (sx.abs() > 1e-4 || sy.abs() > 1e-4)
+                                && !carry.collider.collides(
+                                    ntx + sx,
+                                    nty + sy,
+                                    cur_rot,
+                                    carry.instance.reflected,
+                                )
+                            {
+                                ntx += sx;
+                                nty += sy;
+                                carry.collider.apply_pose_to_instance(
+                                    &mut carry.instance,
+                                    ntx,
+                                    nty,
+                                    cur_rot,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if ui.input(|i| i.key_pressed(Key::R)) && !ptr_in_drawer {
+                    let (ntx, nty, nrot) = carry
+                        .collider
+                        .rotate_90_ccw_unconstrained(&carry.instance);
+                    carry
+                        .collider
+                        .apply_pose_to_instance(&mut carry.instance, ntx, nty, nrot);
+                }
+
+                if let Some(sheet_ref) = self
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.sheets.get(carry.sheet_idx))
+                {
+                    carry.outside_sheet =
+                        is_center_outside_sheet(carry.instance.label_center, sheet_ref);
+                } else {
+                    carry.outside_sheet = true;
+                }
+                carry.colliding = carry.collider.collides(
+                    carry.instance.tx,
+                    carry.instance.ty,
+                    carry.instance.rotation_deg,
+                    carry.instance.reflected,
+                );
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+
+            if response.secondary_clicked() && !ptr_in_drawer {
+                self.cancel_clipboard_carry();
+                carry_handled_click = true;
+            } else if response.clicked() && !ptr_in_drawer {
+                self.commit_clipboard_carry_to_sheet(cfg);
+                carry_handled_click = true;
+            }
+        }
+
+        if self.manual_move_mode && !self.is_running && self.clipboard_carry.is_none() {
             let mut remnant_dirty_sheet: Option<usize> = None;
             let primary_down = ui.input(|i| i.pointer.primary_down());
+            let ctrl_down = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+            let shift_down = ui.input(|i| i.modifiers.shift);
+
             if !primary_down {
                 if let Some(prev_drag) = self.active_drag.take() {
-                    remnant_dirty_sheet = Some(prev_drag.sheet_idx);
+                    if prev_drag.ghost_mode
+                        && (prev_drag.ghost_outside || prev_drag.ghost_colliding)
+                    {
+                        let _ = self.move_instance_to_clipboard(
+                            prev_drag.sheet_idx,
+                            prev_drag.inst_idx,
+                            cfg,
+                        );
+                    } else {
+                        remnant_dirty_sheet = Some(prev_drag.sheet_idx);
+                    }
                 }
                 self.was_dragging_part = false;
             } else if self.active_drag.is_none()
@@ -5002,33 +6168,92 @@ impl NestingUiState {
                             grab_offset_mm: grab_off,
                             collider,
                             blocked_last_frame: false,
+                            ghost_mode: ctrl_down,
+                            ghost_colliding: false,
+                            ghost_outside: false,
                         });
                         self.was_dragging_part = true;
                     }
                 }
             }
 
-            // Aktualizacja pozycji w trakcie przeciągania (detekcja kolizji + ślizganie w jagua-rs)
+            // Aktualizacja pozycji w trakcie przeciągania (normalnie jagua-rs, z Ctrl = tryb ducha)
             if let (Some(ref mut drag), Some((mx, my))) = (&mut self.active_drag, pointer_mm) {
+                if ctrl_down {
+                    drag.ghost_mode = true;
+                } else if drag.ghost_mode && !drag.ghost_colliding && !drag.ghost_outside {
+                    drag.ghost_mode = false;
+                }
+
                 if let Some(sheet_mut) = self
                     .result
                     .as_mut()
                     .and_then(|r| r.sheets.get_mut(drag.sheet_idx))
                 {
-                    if let Some(inst) = sheet_mut.placed.get_mut(drag.inst_idx) {
-                        let target_tx = mx - drag.grab_offset_mm.0;
-                        let target_ty = my - drag.grab_offset_mm.1;
+                    let target_tx = mx - drag.grab_offset_mm.0;
+                    let target_ty = my - drag.grab_offset_mm.1;
+                    if drag.ghost_mode {
+                        let (tx_now, ty_now, rot_now, refl_now, center_now) = {
+                            if let Some(inst) = sheet_mut.placed.get_mut(drag.inst_idx) {
+                                drag.collider.apply_pose_to_instance(
+                                    inst,
+                                    target_tx,
+                                    target_ty,
+                                    inst.rotation_deg,
+                                );
+                                (
+                                    inst.tx,
+                                    inst.ty,
+                                    inst.rotation_deg,
+                                    inst.reflected,
+                                    inst.label_center,
+                                )
+                            } else {
+                                (0.0, 0.0, 0.0, false, [0.0, 0.0])
+                            }
+                        };
+                        drag.ghost_outside = is_center_outside_sheet(center_now, sheet_mut);
+                        drag.ghost_colliding =
+                            drag.collider.collides(tx_now, ty_now, rot_now, refl_now);
+                        drag.blocked_last_frame = drag.ghost_colliding;
+                        self.hovered_instance_idx = Some(drag.inst_idx);
+                    } else if let Some(inst) = sheet_mut.placed.get(drag.inst_idx).cloned() {
+                        let (mut snap_dx, mut snap_dy) = (0.0, 0.0);
+                        if shift_down {
+                            let shift_x = target_tx - inst.tx;
+                            let shift_y = target_ty - inst.ty;
+                            let cand_contour: Vec<[f64; 2]> = inst
+                                .transformed_contour
+                                .iter()
+                                .map(|p| [p[0] + shift_x, p[1] + shift_y])
+                                .collect();
+                            (snap_dx, snap_dy) = compute_shift_snap_delta(
+                                &cand_contour,
+                                sheet_mut,
+                                Some(drag.inst_idx),
+                                cfg.nest_kerf_mm,
+                                20.0,
+                            );
+                        }
                         let (new_tx, new_ty, blocked) = drag.collider.resolve_move(
                             inst.tx,
                             inst.ty,
-                            target_tx,
-                            target_ty,
+                            target_tx + snap_dx,
+                            target_ty + snap_dy,
                             inst.rotation_deg,
                             inst.reflected,
                         );
-                        drag.collider
-                            .apply_pose_to_instance(inst, new_tx, new_ty, inst.rotation_deg);
+                        if let Some(inst_mut) = sheet_mut.placed.get_mut(drag.inst_idx) {
+                            drag.collider.apply_pose_to_instance(
+                                inst_mut,
+                                new_tx,
+                                new_ty,
+                                inst_mut.rotation_deg,
+                            );
+                        }
                         drag.blocked_last_frame = blocked;
+                        drag.ghost_colliding = false;
+                        drag.ghost_outside = false;
                         self.hovered_instance_idx = Some(drag.inst_idx);
                     }
                 }
@@ -5045,7 +6270,7 @@ impl NestingUiState {
                 }
             }
 
-            // Klawisz R obraca przeciąganą lub najechaną niezamrożoną formatkę o +90° CCW bez kolizji
+            // Klawisz R obraca formatkę o +90° CCW (z Ctrl / w trybie ducha obraca zawsze swobodnie!)
             if ui.input(|i| i.key_pressed(Key::R)) && !ptr_in_drawer {
                 let target_idx = self
                     .active_drag
@@ -5055,6 +6280,10 @@ impl NestingUiState {
                 if let Some(t_idx) = target_idx {
                     let pre_rot_snap = self.snapshot_for_undo();
                     let mut rotated_ok = false;
+                    let allow_ghost_rot = self
+                        .active_drag
+                        .as_ref()
+                        .is_some_and(|d| ctrl_down || d.ghost_mode);
                     if let Some(sheet_mut) = self
                         .result
                         .as_mut()
@@ -5069,9 +6298,12 @@ impl NestingUiState {
                                 &self.last_parts_snapshot,
                                 cfg.nest_kerf_mm,
                             ) {
-                                if let Some((ntx, nty, nrot)) =
+                                let rot_pose = if allow_ghost_rot {
+                                    Some(col.rotate_90_ccw_unconstrained(&sheet_mut.placed[t_idx]))
+                                } else {
                                     col.try_rotate_90_ccw(&sheet_mut.placed[t_idx])
-                                {
+                                };
+                                if let Some((ntx, nty, nrot)) = rot_pose {
                                     col.apply_pose_to_instance(
                                         &mut sheet_mut.placed[t_idx],
                                         ntx,
@@ -5079,11 +6311,21 @@ impl NestingUiState {
                                         nrot,
                                     );
                                     rotated_ok = true;
+                                    let c_now = sheet_mut.placed[t_idx].label_center;
+                                    let refl_now = sheet_mut.placed[t_idx].reflected;
+                                    let out_now = is_center_outside_sheet(c_now, sheet_mut);
+                                    let col_now = col.collides(ntx, nty, nrot, refl_now);
                                     if let (Some(ref mut drag), Some((mx, my))) =
                                         (&mut self.active_drag, pointer_mm)
                                     {
                                         drag.grab_offset_mm = (mx - ntx, my - nty);
                                         drag.collider = col;
+                                        if allow_ghost_rot {
+                                            drag.ghost_mode = true;
+                                            drag.ghost_outside = out_now;
+                                            drag.ghost_colliding = col_now;
+                                            drag.blocked_last_frame = col_now;
+                                        }
                                     }
                                 }
                             }
@@ -5210,6 +6452,11 @@ impl NestingUiState {
                 let is_hov = self.hovered_instance_idx == Some(inst_idx);
                 let is_sel = self.selected_part_id == Some(inst.part_id);
                 let is_enabled = self.is_part_enabled(inst.part_id, step_panels);
+                let ghost_drag_state = self
+                    .active_drag
+                    .as_ref()
+                    .filter(|d| d.inst_idx == inst_idx && d.ghost_mode)
+                    .map(|d| d.ghost_colliding || d.ghost_outside);
 
                 let pts: Vec<Pos2> = inst
                     .transformed_contour
@@ -5219,7 +6466,18 @@ impl NestingUiState {
 
                 if pts.len() >= 3 {
                     let base_tint = part_color_tint(inst.part_id);
-                    let fill_col = if !is_enabled {
+                    let fill_col = if let Some(is_red) = ghost_drag_state {
+                        if is_red {
+                            Color32::from_rgba_unmultiplied(235, 52, 52, 118)
+                        } else {
+                            Color32::from_rgba_unmultiplied(
+                                base_tint.r(),
+                                base_tint.g(),
+                                base_tint.b(),
+                                24,
+                            )
+                        }
+                    } else if !is_enabled {
                         Color32::from_rgba_unmultiplied(40, 44, 48, 36)
                     } else if is_hov {
                         Color32::from_rgba_unmultiplied(36, 152, 196, 72)
@@ -5236,12 +6494,12 @@ impl NestingUiState {
                         painter.add(Shape::closed_line(
                             pts.clone(),
                             Stroke::new(
-                                3.2_f32,
+                                if ghost_drag_state == Some(true) { 4.2_f32 } else { 3.2_f32 },
                                 Color32::from_rgba_unmultiplied(
                                     fill_col.r(),
                                     fill_col.g(),
                                     fill_col.b(),
-                                    38,
+                                    if ghost_drag_state == Some(true) { 120 } else { 38 },
                                 ),
                             ),
                         ));
@@ -5250,6 +6508,7 @@ impl NestingUiState {
 
                 // Warstwy wewnętrzne (z pełnym wsparciem odbicia lustrzanego `inst.reflected`!)
                 if self.show_inner_layers {
+                    let inner_alpha: u8 = if ghost_drag_state.is_some() { 105 } else { 205 };
                     if let Some(part) = self.last_parts_snapshot.get(&inst.part_id) {
                         let rot_rad = inst.rotation_deg.to_radians();
                         for ent in &part.scene.entities {
@@ -5268,7 +6527,7 @@ impl NestingUiState {
                                     .unwrap_or(7)
                             });
                             let [r, g, b] = aci_to_rgb(aci);
-                            let col = Color32::from_rgba_unmultiplied(r, g, b, 205);
+                            let col = Color32::from_rgba_unmultiplied(r, g, b, inner_alpha);
                             let xf_ent = transform_dxf_entity_ex(
                                 ent,
                                 inst.reflected,
@@ -5318,22 +6577,31 @@ impl NestingUiState {
                     .is_some_and(|d| d.inst_idx == inst_idx);
 
                 if pts.len() >= 2 {
-                    let stroke = if drag_blocked_here {
-                        Stroke::new(2.4_f32, Color32::from_rgb(255, 146, 48))
-                    } else if is_dragging_here {
-                        Stroke::new(2.2_f32, ACC_2)
-                    } else if is_hov {
-                        Stroke::new(2.0_f32, Color32::WHITE)
-                    } else if inst.frozen {
-                        Stroke::new(1.9_f32, Color32::from_rgb(74, 212, 128))
-                    } else if is_sel {
-                        Stroke::new(1.8_f32, ACC_2)
-                    } else if inst.inside_frame {
-                        Stroke::new(1.45_f32, Color32::from_rgb(82, 224, 152))
+                    if let Some(is_red) = ghost_drag_state {
+                        let dash_col = if is_red {
+                            Color32::from_rgb(255, 76, 76)
+                        } else {
+                            Color32::from_rgb(255, 162, 48)
+                        };
+                        draw_dashed_polygon(&painter, &pts, Stroke::new(2.2_f32, dash_col));
                     } else {
-                        Stroke::new(1.3_f32, Color32::from_rgb(242, 88, 88))
-                    };
-                    painter.add(Shape::closed_line(pts, stroke));
+                        let stroke = if drag_blocked_here {
+                            Stroke::new(2.4_f32, Color32::from_rgb(255, 146, 48))
+                        } else if is_dragging_here {
+                            Stroke::new(2.2_f32, ACC_2)
+                        } else if is_hov {
+                            Stroke::new(2.0_f32, Color32::WHITE)
+                        } else if inst.frozen {
+                            Stroke::new(1.9_f32, Color32::from_rgb(74, 212, 128))
+                        } else if is_sel {
+                            Stroke::new(1.8_f32, ACC_2)
+                        } else if inst.inside_frame {
+                            Stroke::new(1.45_f32, Color32::from_rgb(82, 224, 152))
+                        } else {
+                            Stroke::new(1.3_f32, Color32::from_rgb(242, 88, 88))
+                        };
+                        painter.add(Shape::closed_line(pts, stroke));
+                    }
                 }
 
                 // Etykieta nazwy + #kopia + symbol ⇋ przy odbiciu lustrzanym
@@ -5367,7 +6635,63 @@ impl NestingUiState {
                 }
             }
 
-            if response.clicked() && !ptr_in_drawer {
+            // Rysowanie ducha formatki niesionej pod kursorem ze Schowka
+            if let Some(ref carry) = self.clipboard_carry {
+                let inst = &carry.instance;
+                let pts: Vec<Pos2> = inst
+                    .transformed_contour
+                    .iter()
+                    .map(|p| to_screen(p[0], p[1]))
+                    .collect();
+                let is_red = carry.colliding || carry.outside_sheet;
+                if pts.len() >= 3 {
+                    let base_tint = part_color_tint(inst.part_id);
+                    let fill_col = if is_red {
+                        Color32::from_rgba_unmultiplied(235, 52, 52, 118)
+                    } else {
+                        Color32::from_rgba_unmultiplied(
+                            base_tint.r(),
+                            base_tint.g(),
+                            base_tint.b(),
+                            26,
+                        )
+                    };
+                    if pts.len() == 4 {
+                        painter.add(Shape::convex_polygon(pts.clone(), fill_col, Stroke::NONE));
+                    } else {
+                        painter.add(Shape::closed_line(
+                            pts.clone(),
+                            Stroke::new(if is_red { 4.2_f32 } else { 3.0_f32 }, fill_col),
+                        ));
+                    }
+                    let dash_col = if is_red {
+                        Color32::from_rgb(255, 76, 76)
+                    } else {
+                        Color32::from_rgb(255, 162, 48)
+                    };
+                    draw_dashed_polygon(&painter, &pts, Stroke::new(2.2_f32, dash_col));
+                }
+                let c_pos = to_screen(inst.label_center[0], inst.label_center[1]);
+                let hint = if is_red {
+                    format!("{} (kolizja → Schowek)", inst.name)
+                } else {
+                    format!("{} (LPM = połóż · R = obrót)", inst.name)
+                };
+                let galley = painter.layout_no_wrap(
+                    hint,
+                    FontId::monospace(10.5_f32),
+                    if is_red {
+                        Color32::from_rgb(255, 190, 190)
+                    } else {
+                        Color32::from_rgb(255, 212, 150)
+                    },
+                );
+                let bg_r = Rect::from_center_size(c_pos, galley.size() + Vec2::new(8.0, 4.0));
+                painter.rect_filled(bg_r, 2.0_f32, Color32::from_rgba_unmultiplied(12, 14, 16, 210));
+                painter.galley(c_pos - galley.size() * 0.5, galley, TX);
+            }
+
+            if !carry_handled_click && response.clicked() && !ptr_in_drawer {
                 self.ctx_menu_part = None;
                 self.ctx_menu_remnant = None;
                 if let Some(h_idx) = self.hovered_instance_idx {
@@ -5377,7 +6701,7 @@ impl NestingUiState {
                 }
             }
 
-            if response.secondary_clicked() && !ptr_in_drawer {
+            if !carry_handled_click && response.secondary_clicked() && !ptr_in_drawer {
                 self.exit_manual_move_mode();
                 if let (Some(h_idx), Some(pos)) = (self.hovered_instance_idx, pointer_pos) {
                     let inst = &sheet.placed[h_idx];
@@ -5972,10 +7296,191 @@ fn load_step_into_vec_dialog(
     Some(format!("Dodano {added} formatek STEP do rozkroju"))
 }
 
-fn draw_mini_part_outline(ui: &mut egui::Ui, pts: &[[f64; 2]], color: Color32) {
-    let sz = Vec2::new(26.0, 18.0);
-    let (r, _) = ui.allocate_exact_size(sz, Sense::hover());
-    if !ui.is_rect_visible(r) || pts.len() < 3 {
+#[derive(Default)]
+struct TileActions {
+    clicked_tile: bool,
+    cycle_grain: bool,
+    toggle_rot: bool,
+    toggle_mirror: bool,
+    toggle_freeze: bool,
+    open_ppm: Option<Pos2>,
+}
+
+fn fmt_pl_2(val: f64) -> String {
+    let v = if val.abs() < 1e-6 { 0.0 } else { val };
+    format!("{v:.2}").replace('.', ",")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_group_header_row(
+    ui: &mut egui::Ui,
+    grp_key: &str,
+    row_outer_w: f32,
+    cnt: usize,
+    pcs: usize,
+    area_m2: f64,
+    on_cnt: usize,
+    collapsed: bool,
+) -> (Rect, bool, bool) {
+    let (gr, _) = ui.allocate_exact_size(Vec2::new(row_outer_w, 26.0), Sense::hover());
+    let (clicked_hdr, clicked_eye) =
+        paint_group_header_in_rect(ui, gr, grp_key, cnt, pcs, area_m2, on_cnt, collapsed, false);
+    (gr, clicked_hdr, clicked_eye)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_sticky_group_header(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    grp_key: &str,
+    cnt: usize,
+    pcs: usize,
+    area_m2: f64,
+    on_cnt: usize,
+    collapsed: bool,
+) -> (bool, bool) {
+    paint_group_header_in_rect(ui, rect, grp_key, cnt, pcs, area_m2, on_cnt, collapsed, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_group_header_in_rect(
+    ui: &mut egui::Ui,
+    gr: Rect,
+    grp_key: &str,
+    cnt: usize,
+    pcs: usize,
+    area_m2: f64,
+    on_cnt: usize,
+    collapsed: bool,
+    is_sticky: bool,
+) -> (bool, bool) {
+    let id_base = egui::Id::new(("nest_gh", grp_key, is_sticky));
+    let eye_r = Rect::from_center_size(Pos2::new(gr.right() - 18.0, gr.center().y), Vec2::new(24.0, 22.0));
+    let hdr_r = Rect::from_min_max(gr.left_top(), Pos2::new(eye_r.left() - 2.0, gr.bottom()));
+
+    let hdr_resp = ui.interact(hdr_r, id_base.with("hdr"), Sense::click());
+    let eye_resp = ui.interact(eye_r, id_base.with("eye"), Sense::click());
+
+    if ui.is_rect_visible(gr) {
+        let p = ui.painter();
+        p.rect_filled(gr, 0.0_f32, BG_3);
+        p.line_segment(
+            [gr.left_bottom(), gr.right_bottom()],
+            Stroke::new(1.0_f32, LINE_2),
+        );
+
+        // Chevron (obrót -90° przy zwinięciu)
+        let ch_center = Pos2::new(gr.left() + 14.0, gr.center().y);
+        let ch_r = Rect::from_center_size(ch_center, Vec2::splat(13.0));
+        draw_icon(
+            p,
+            if collapsed {
+                Icon::ChevronRight
+            } else {
+                Icon::ChevronDown
+            },
+            ch_r,
+            TX_3,
+        );
+
+        let title_gal = p.layout_no_wrap(
+            grp_key.to_string(),
+            FontId::monospace(12.0_f32),
+            TX,
+        );
+        let tx_x = gr.left() + 26.0;
+        p.galley(
+            Pos2::new(tx_x, gr.center().y - title_gal.size().y * 0.5),
+            title_gal.clone(),
+            TX,
+        );
+
+        let meta_txt = format!(
+            "{cnt} form. · {pcs} szt · {} m² · {on_cnt}/{cnt} wł.",
+            fmt_pl_2(area_m2)
+        );
+        let meta_x = tx_x + title_gal.size().x + 8.0;
+        let max_meta_w = (eye_r.left() - meta_x - 4.0).max(0.0);
+        if max_meta_w > 12.0 {
+            let clip_p = p.with_clip_rect(Rect::from_min_max(
+                Pos2::new(meta_x, gr.top()),
+                Pos2::new(eye_r.left() - 4.0, gr.bottom()),
+            ));
+            clip_p.text(
+                Pos2::new(meta_x, gr.center().y),
+                Align2::LEFT_CENTER,
+                meta_txt,
+                FontId::monospace(FS_SM),
+                TX_2,
+            );
+        }
+
+        // Ikona oka w prawym rogu nagłówka
+        if eye_resp.hovered() {
+            p.rect_filled(eye_r, 0.0_f32, Color32::from_rgb(38, 40, 44));
+        }
+        let eye_col = if eye_resp.hovered() {
+            TX
+        } else if on_cnt > 0 {
+            ACC_2
+        } else {
+            TX_3
+        };
+        draw_icon(
+            p,
+            Icon::Eye,
+            Rect::from_center_size(eye_r.center(), Vec2::splat(14.0)),
+            eye_col,
+        );
+    }
+
+    if hdr_resp.hovered() || eye_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui_kit::set_hint(
+            ui.ctx(),
+            "Klik: zwiń/rozwiń grupę · oko: włącz/wyłącz całą grupę",
+        );
+    }
+
+    (hdr_resp.clicked(), eye_resp.clicked())
+}
+
+fn draw_dashed_closed_poly(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke, dash: f32, gap: f32) {
+    if pts.len() < 2 {
+        return;
+    }
+    let period = (dash + gap).max(1.0);
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let dir = b - a;
+        let len = dir.length();
+        if len < 0.5 {
+            continue;
+        }
+        let u = dir / len;
+        let mut t = 0.0_f32;
+        while t < len {
+            let t_end = (t + dash).min(len);
+            painter.line_segment([a + u * t, a + u * t_end], stroke);
+            t += period;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_kafelek_d_preview(
+    painter: &egui::Painter,
+    rect: Rect,
+    part_id: u64,
+    pts: &[[f64; 2]],
+    inner_holes: &[Vec<[f64; 2]>],
+    grain: GrainDirection,
+    enabled: bool,
+    opacity: f32,
+    cutout_bg: Color32,
+) {
+    if pts.len() < 3 {
         return;
     }
     let mut min_x = f64::INFINITY;
@@ -5990,46 +7495,294 @@ fn draw_mini_part_outline(ui: &mut egui::Ui, pts: &[[f64; 2]], color: Color32) {
     }
     let dx = (max_x - min_x).max(1.0);
     let dy = (max_y - min_y).max(1.0);
-    let inner = r.shrink(2.0);
-    let sc = (inner.width() / dx as f32).min(inner.height() / dy as f32);
-    let ox = inner.center().x - (dx as f32 * sc) * 0.5;
-    let oy = inner.center().y + (dy as f32 * sc) * 0.5;
-    let screen_pts: Vec<Pos2> = pts
-        .iter()
-        .map(|p| Pos2::new(ox + ((p[0] - min_x) as f32) * sc, oy - ((p[1] - min_y) as f32) * sc))
-        .collect();
-    ui.painter().add(Shape::closed_line(
-        screen_pts,
-        Stroke::new(1.1_f32, color),
-    ));
+    let s = rect.width().min(rect.height());
+    let sc = ((0.84 * s) / dx as f32).min((0.84 * s) / dy as f32);
+    let w = dx as f32 * sc;
+    let h = dy as f32 * sc;
+    let ox = rect.center().x - w * 0.5;
+    let oy_top = rect.center().y - h * 0.5;
+    let oy_bot = rect.center().y + h * 0.5;
+
+    let map_pt = |p: &[f64; 2]| -> Pos2 {
+        Pos2::new(
+            ox + ((p[0] - min_x) as f32) * sc,
+            oy_bot - ((p[1] - min_y) as f32) * sc,
+        )
+    };
+
+    let screen_pts: Vec<Pos2> = pts.iter().map(map_pt).collect();
+    let (fill_col, stroke_col) = if enabled {
+        let col = part_color_solid(part_id);
+        (
+            ui_kit::with_alpha(col, 0.34 * opacity),
+            ui_kit::with_alpha(col, opacity),
+        )
+    } else {
+        let gray = Color32::from_rgb(86, 90, 96);
+        (
+            ui_kit::with_alpha(gray, 0.22 * opacity.max(0.35)),
+            ui_kit::with_alpha(gray, 0.72 * opacity.max(0.35)),
+        )
+    };
+
+    // Wypełnienie kształtu (wielokąt wypukły lub triangulacja wachlarzowa od środka ciężkości)
+    if screen_pts.len() >= 3 {
+        painter.add(Shape::convex_polygon(
+            screen_pts.clone(),
+            fill_col,
+            Stroke::NONE,
+        ));
+    }
+
+    // Strzałka usłojenia w kolorze tła kafelka — wygląda jak wycięcie w podglądzie kształtu
+    if grain != GrainDirection::None && w > 8.0 && h > 8.0 {
+        let cx = ox + w * 0.5;
+        let cy = oy_top + h * 0.5;
+        let (along, cross) = match grain {
+            GrainDirection::Length => (w, h),
+            GrainDirection::Width => (h, w),
+            GrainDirection::None => (0.0, 0.0),
+        };
+        let arrow_len = (along * 0.62).min((cross * 1.5).max(10.0)).min((along - 4.0).max(4.0));
+        let head_w = (cross * 0.48).min(arrow_len * 0.72).max(4.0).min((cross - 3.0).max(3.0));
+        let shaft_w = (head_w * 0.38).max(1.8);
+        let head_len = (arrow_len * 0.40).max(3.0);
+
+        let a_start = -arrow_len * 0.5;
+        let a_end = arrow_len * 0.5;
+        let a_neck = a_end - head_len;
+        let b_shaft = shaft_w * 0.5;
+        let b_head = head_w * 0.5;
+
+        let map_arrow = |a: f32, b: f32| -> Pos2 {
+            match grain {
+                GrainDirection::Length => Pos2::new(cx + a, cy + b),
+                GrainDirection::Width => Pos2::new(cx + b, cy - a),
+                GrainDirection::None => Pos2::new(cx, cy),
+            }
+        };
+
+        let shaft = vec![
+            map_arrow(a_start, -b_shaft),
+            map_arrow(a_neck, -b_shaft),
+            map_arrow(a_neck, b_shaft),
+            map_arrow(a_start, b_shaft),
+        ];
+        let head = vec![
+            map_arrow(a_neck, -b_head),
+            map_arrow(a_end, 0.0),
+            map_arrow(a_neck, b_head),
+        ];
+        painter.add(Shape::convex_polygon(shaft, cutout_bg, Stroke::NONE));
+        painter.add(Shape::convex_polygon(head, cutout_bg, Stroke::NONE));
+    }
+
+    // Obrys główny: 2.2 px ciągły (wygaszony przez opacity dla wyłączonych)
+    let main_stroke = Stroke::new(2.2_f32, stroke_col);
+    painter.add(Shape::closed_line(screen_pts, main_stroke));
+
+    // Otwory wewnętrzne (fill = kolor tła kafelka, stroke 1.5 px w kolorze formatki)
+    for hole in inner_holes {
+        if hole.len() >= 3 {
+            let h_pts: Vec<Pos2> = hole.iter().map(map_pt).collect();
+            painter.add(Shape::convex_polygon(
+                h_pts.clone(),
+                cutout_bg,
+                Stroke::NONE,
+            ));
+            painter.add(Shape::closed_line(h_pts, Stroke::new(1.5_f32, stroke_col)));
+        }
+    }
 }
 
-fn draw_mini_sheet_thumbnail(ui: &mut egui::Ui, sheet: &NestedSheet, sz: Vec2) {
-    let (r, _) = ui.allocate_exact_size(sz, Sense::hover());
-    if !ui.is_rect_visible(r) {
+#[allow(clippy::too_many_arguments)]
+fn draw_rail_slot(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    rect: Rect,
+    icon: Icon,
+    active_col: Option<Color32>,
+    enabled: bool,
+    opacity: f32,
+    hint: &str,
+) -> bool {
+    if !enabled {
+        if ui.is_rect_visible(rect) {
+            draw_icon(
+                ui.painter(),
+                icon,
+                Rect::from_center_size(rect.center(), Vec2::splat(13.5)),
+                Color32::from_rgb(48, 52, 56),
+            );
+        }
+        return false;
+    }
+
+    let resp = ui.interact(rect, id, Sense::click());
+    let hov = resp.hovered();
+    if hov {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui_kit::set_hint(ui.ctx(), hint);
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if hov {
+            p.rect_filled(rect, 0.0_f32, BG_3);
+        }
+        let col = if hov {
+            ui_kit::with_alpha(TX, opacity.max(0.85))
+        } else if let Some(ac) = active_col {
+            ui_kit::with_alpha(ac, opacity)
+        } else {
+            ui_kit::with_alpha(TX_3, opacity)
+        };
+        draw_icon(
+            p,
+            icon,
+            Rect::from_center_size(rect.center(), Vec2::splat(13.5)),
+            col,
+        );
+    }
+    resp.clicked()
+}
+
+fn draw_qty_badge(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    pvw_rect: Rect,
+    quantity: &mut usize,
+    enabled: bool,
+    opacity: f32,
+) {
+    let txt = format!("×{}", *quantity);
+    let font = FontId::monospace(11.0_f32);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(txt.clone(), font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let bw = (text_w + 12.0).max(28.0);
+    let bh = 20.0_f32;
+    let br = Rect::from_min_size(
+        Pos2::new(pvw_rect.right() - bw - 5.0, pvw_rect.bottom() - bh - 5.0),
+        Vec2::new(bw, bh),
+    );
+
+    if !enabled {
+        if ui.is_rect_visible(br) {
+            let p = ui.painter();
+            p.rect_filled(br, 0.0_f32, Color32::from_rgb(28, 30, 34));
+            p.text(
+                br.center(),
+                Align2::CENTER_CENTER,
+                txt,
+                font,
+                Color32::from_rgb(82, 86, 92),
+            );
+        }
         return;
     }
-    let p = ui.painter();
-    p.rect_filled(r, 0.0_f32, BG_0);
-    p.rect_stroke(r, 0.0_f32, Stroke::new(1.0_f32, LINE_2), StrokeKind::Inside);
-    let inner = r.shrink(2.0);
-    let sl = sheet.sheet_length.max(1.0) as f32;
-    let sw = sheet.sheet_width.max(1.0) as f32;
-    let sc = (inner.width() / sl).min(inner.height() / sw);
-    let ox = inner.center().x - sl * sc * 0.5;
-    let oy_b = inner.center().y + sw * sc * 0.5;
-    for inst in &sheet.placed {
-        if inst.transformed_contour.len() >= 3 {
-            let pts: Vec<Pos2> = inst
-                .transformed_contour
-                .iter()
-                .map(|q| Pos2::new(ox + q[0] as f32 * sc, oy_b - q[1] as f32 * sc))
-                .collect();
-            p.add(Shape::closed_line(
-                pts,
-                Stroke::new(0.9_f32, ACC_2),
-            ));
+
+    let edit_id = id.with("q_edit");
+    let buf_id = id.with("q_buf");
+    let drag_start_id = id.with("q_drag_start");
+    let is_editing = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<bool>(edit_id).unwrap_or(false));
+
+    if is_editing {
+        let mut buf = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<String>(buf_id).unwrap_or_else(|| quantity.to_string()));
+        let edit_r = Rect::from_min_size(
+            Pos2::new(pvw_rect.right() - 44.0 - 5.0, pvw_rect.bottom() - bh - 5.0),
+            Vec2::new(44.0, bh),
+        );
+        let mut close_edit = false;
+        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(edit_r));
+        let te = child_ui.add_sized(
+            edit_r.size(),
+            egui::TextEdit::singleline(&mut buf)
+                .id(id.with("q_te"))
+                .font(FontId::monospace(11.0)),
+        );
+        if !te.has_focus() && !child_ui.input(|i| i.pointer.any_pressed()) {
+            te.request_focus();
         }
+        if child_ui.input(|i| i.key_pressed(Key::Enter)) {
+            if let Ok(v) = buf.trim().parse::<usize>() {
+                *quantity = v.clamp(1, 999);
+            }
+            close_edit = true;
+        } else if child_ui.input(|i| i.key_pressed(Key::Escape)) || te.lost_focus() {
+            if !child_ui.input(|i| i.key_pressed(Key::Escape)) {
+                if let Ok(v) = buf.trim().parse::<usize>() {
+                    *quantity = v.clamp(1, 999);
+                }
+            }
+            close_edit = true;
+        }
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(buf_id, buf);
+            if close_edit {
+                d.insert_temp(edit_id, false);
+            }
+        });
+        return;
+    }
+
+    let resp = ui.interact(br, id.with("q_badge"), Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        ui_kit::set_hint(ui.ctx(), "Ilość: przeciągnij w bok lub kółko (dwuklik = wpisz)");
+    }
+
+    if resp.double_clicked() {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(edit_id, true);
+            d.insert_temp(buf_id, quantity.to_string());
+        });
+    } else if resp.drag_started() {
+        let px = ui.input(|i| i.pointer.interact_pos().map(|p| p.x).unwrap_or(0.0));
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(drag_start_id, (px, *quantity)));
+    } else if resp.dragged() {
+        if let Some((sx, sv)) = ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<(f32, usize)>(drag_start_id))
+        {
+            if let Some(cx) = ui.input(|i| i.pointer.interact_pos().map(|p| p.x)) {
+                let delta = ((cx - sx) / 6.0).round() as isize;
+                *quantity = (sv as isize + delta).clamp(1, 999) as usize;
+            }
+        }
+    } else if resp.hovered() {
+        let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
+        if scroll_y.abs() > 0.1 {
+            let delta: isize = if scroll_y > 0.0 { 1 } else { -1 };
+            *quantity = (*quantity as isize + delta).clamp(1, 999) as usize;
+        }
+    }
+
+    if ui.is_rect_visible(br) {
+        let p = ui.painter();
+        let bg = if enabled {
+            if resp.hovered() || resp.dragged() {
+                ACC_2
+            } else {
+                ACC
+            }
+        } else {
+            ui_kit::with_alpha(LINE_2, opacity.max(0.75))
+        };
+        p.rect_filled(br, 0.0_f32, bg);
+        p.text(
+            br.center(),
+            Align2::CENTER_CENTER,
+            txt,
+            font,
+            ui_kit::with_alpha(Color32::WHITE, opacity.max(0.75)),
+        );
     }
 }
 
@@ -6037,258 +7790,359 @@ fn draw_mini_sheet_thumbnail(ui: &mut egui::Ui, sheet: &NestedSheet, sz: Vec2) {
 fn draw_nest_part_row_modern(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
+    part_id: u64,
     row_outer_w: f32,
-    selected: bool,
-    is_frozen: bool,
-    enabled: &mut bool,
+    enabled: bool,
     name: &str,
     source_tag: &str,
-    tag_col: Color32,
-    can_delete_dxf: bool,
+    is_dxf: bool,
     length: f64,
     width: f64,
     thickness: f64,
+    area_m2_one: f64,
     outline_pts: &[[f64; 2]],
+    inner_holes: &[Vec<[f64; 2]>],
     quantity: &mut usize,
     grain: GrainDirection,
-    mirror_override: Option<bool>,
+    rot_allowed: bool,
+    mirror_allowed: bool,
+    is_frozen: bool,
     placement_info: Option<&(usize, Vec<usize>)>,
-    clicked_row: &mut bool,
-    grain_cycled: &mut bool,
-    mirror_cycled: &mut bool,
-    open_ppm: &mut Option<Pos2>,
-    delete_requested: &mut bool,
+    actions: &mut TileActions,
 ) {
     let row_id = ui.make_persistent_id(id_salt);
-    let row_bg = if is_frozen && selected {
-        Color32::from_rgb(24, 52, 38)
-    } else if is_frozen {
-        Color32::from_rgb(19, 38, 28)
-    } else if selected {
-        BG_SEL
+    let row_h = 112.0_f32;
+    let (r, bg_resp) = ui.allocate_exact_size(Vec2::new(row_outer_w, row_h), Sense::click());
+
+    let is_row_hovered = ui.rect_contains_pointer(r);
+    let hov_t = ui
+        .ctx()
+        .animate_bool_with_time(row_id.with("rhov_a"), is_row_hovered, 0.12);
+    let target_op = if enabled {
+        1.0_f32
+    } else if is_row_hovered {
+        0.44_f32
     } else {
-        BG_1
+        0.26_f32
     };
-    let inner_w = (row_outer_w - 20.0_f32).max(150.0_f32);
-
-    let prev_hov = ui
+    let opacity = ui
         .ctx()
-        .data_mut(|d| d.get_temp::<bool>(row_id.with("rhov")).unwrap_or(false));
-    let act_alpha = ui
-        .ctx()
-        .animate_bool_with_time(row_id.with("act_a"), prev_hov, 0.10);
+        .animate_value_with_time(row_id.with("op_a"), target_op, 0.15);
 
-    let resp = Frame::NONE
-        .fill(row_bg)
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.set_width(inner_w);
-            ui.set_max_width(inner_w);
-            ui.spacing_mut().item_spacing.y = 3.0_f32;
+    let row_bg = if enabled {
+        lerp_color(BG_1, BG_2, hov_t)
+    } else {
+        lerp_color(BG_0, Color32::from_rgb(19, 20, 22), hov_t)
+    };
 
-            // Wiersz 1: checkbox + nazwa + tag STEP/DXF + akcje hover (⋯ i ✕)
-            ui.horizontal(|ui| {
-                draw_square_checkbox(ui, row_id.with("chk"), enabled);
+    // 3-kolumnowy układ: 1fr (tekst) | 30 px (szyna) | 100 px (podgląd)
+    let pvw_w = 100.0_f32;
+    let rail_w = 30.0_f32;
+    let pvw_rect = Rect::from_min_max(
+        Pos2::new((r.right() - pvw_w).max(r.left() + 120.0), r.top()),
+        r.right_bottom(),
+    );
+    let rail_rect = Rect::from_min_max(
+        Pos2::new((pvw_rect.left() - rail_w).max(r.left() + 90.0), r.top()),
+        Pos2::new(pvw_rect.left(), r.bottom()),
+    );
+    let tx_rect = Rect::from_min_max(
+        Pos2::new(r.left() + 12.0, r.top() + 8.0),
+        Pos2::new((rail_rect.left() - 4.0).max(r.left() + 60.0), r.bottom() - 8.0),
+    );
 
-                let mut title_rt = RichText::new(name)
-                    .monospace()
-                    .size(FS_MD)
-                    .color(if *enabled { TX } else { TX_3 });
-                if !*enabled {
-                    title_rt = title_rt.strikethrough();
-                }
-                let reserve_r = if can_delete_dxf { 78.0 } else { 58.0 };
-                let max_lbl_w = (inner_w - reserve_r).max(52.0_f32);
-                let lbl_resp = ui.add_sized(
-                    [max_lbl_w, 18.0_f32],
-                    egui::Label::new(title_rt).truncate().sense(Sense::click()),
-                );
-                if lbl_resp.clicked() {
-                    *clicked_row = true;
-                }
+    if ui.is_rect_visible(r) {
+        let p = ui.painter();
+        p.rect_filled(r, 0.0_f32, row_bg);
+        // Wyraźna linia separująca (1.5 px, jaśniejsza od tła) między kolejnymi kafelkami
+        p.line_segment(
+            [
+                Pos2::new(r.left(), r.bottom() - 0.75),
+                Pos2::new(r.right(), r.bottom() - 0.75),
+            ],
+            Stroke::new(1.5_f32, Color32::from_rgb(50, 54, 58)),
+        );
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    if act_alpha > 0.05 {
-                        if can_delete_dxf {
-                            let del_r = icon_btn(
-                                ui,
-                                &format!("r_del_{:?}", row_id),
-                                Icon::Close,
-                                18.0,
-                                false,
-                                true,
-                                Some("Usuń formatkę DXF (Del)"),
-                            );
-                            if del_r.clicked() {
-                                *delete_requested = true;
-                            }
-                        }
-                        let more_r = icon_btn(
-                            ui,
-                            &format!("r_more_{:?}", row_id),
-                            Icon::More,
-                            18.0,
-                            false,
-                            true,
-                            Some("Menu formatki (PPM)"),
-                        );
-                        if more_r.clicked() {
-                            *open_ppm = Some(more_r.rect.left_bottom());
-                        }
-                    }
-                    ui.label(
-                        RichText::new(source_tag)
-                            .monospace()
-                            .size(FS_XS)
-                            .color(tag_col),
-                    );
-                });
-            });
+        // Tło i pionowe linie szyny (30 px)
+        p.rect_filled(
+            rail_rect,
+            0.0_f32,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 46),
+        );
+        p.line_segment(
+            [rail_rect.left_top(), rail_rect.left_bottom()],
+            Stroke::new(1.0_f32, LINE),
+        );
+        p.line_segment(
+            [rail_rect.right_top(), rail_rect.right_bottom()],
+            Stroke::new(1.0_f32, LINE),
+        );
+    }
 
-            // Wiersz 2: miniatura konturu + wymiary + ilość (przeciąganie/kółko) + Słój / Lustro
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                draw_mini_part_outline(
-                    ui,
-                    outline_pts,
-                    if *enabled { ACC_2 } else { TX_3 },
-                );
+    // ── KOLUMNA 1: Tekst (.tx) — malowana bezpośrednio na painterze (bez modyfikacji kursora listy!) ──
+    if ui.is_rect_visible(tx_rect) {
+        let clip_p = ui.painter().with_clip_rect(tx_rect);
+        let x0 = tx_rect.left();
 
-                let dim_resp = ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "{}×{}×{}",
-                            format_num(length),
-                            format_num(width),
-                            format_num(thickness),
-                        ))
-                        .monospace()
-                        .size(FS_XS)
-                        .color(TX_2),
-                    )
-                    .sense(Sense::click()),
-                );
-                if dim_resp.clicked() {
-                    *clicked_row = true;
-                }
+        // 1. Nazwa (lewy górny róg, 11.5 px mono, przekreślona gdy wyłączona)
+        let nm_y = tx_rect.top() + 8.0;
+        let nm_col = ui_kit::with_alpha(TX, opacity);
+        let nm_gal = clip_p.layout_no_wrap(name.to_string(), FontId::monospace(FS_MD), nm_col);
+        let nm_w = nm_gal.size().x.min(tx_rect.width());
+        clip_p.galley(
+            Pos2::new(x0, nm_y - nm_gal.size().y * 0.5),
+            nm_gal,
+            nm_col,
+        );
+        if !enabled {
+            clip_p.line_segment(
+                [Pos2::new(x0, nm_y), Pos2::new(x0 + nm_w, nm_y)],
+                Stroke::new(1.0_f32, ui_kit::with_alpha(TX_3, opacity.max(0.75))),
+            );
+        }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
+        // 2. Wymiar (11 px mono, tx2)
+        let dm_y = tx_rect.top() + 27.0;
+        clip_p.text(
+            Pos2::new(x0, dm_y),
+            Align2::LEFT_CENTER,
+            format!(
+                "{}×{}×{} mm",
+                format_num(length),
+                format_num(width),
+                format_num(thickness),
+            ),
+            FontId::monospace(11.0_f32),
+            ui_kit::with_alpha(TX_2, opacity),
+        );
 
-                    let (g_ico, g_txt, _g_col) = match grain {
-                        GrainDirection::Length => (Icon::FlipH, "X", ACC_2),
-                        GrainDirection::Width => (Icon::FlipV, "Y", WARN),
-                        GrainDirection::None => (Icon::Refresh, "—", TX_3),
-                    };
-                    if btn(
-                        ui,
-                        BtnSpec::ghost(&format!("r_grn_{:?}", row_id), g_txt)
-                            .icon(g_ico)
-                            .height(20.0)
-                            .tooltip("Kierunek słoja — kliknij, aby przełączyć"),
-                    )
-                    .clicked()
-                    {
-                        *grain_cycled = true;
-                    }
+        // 3. Powierzchnia sztuki i razem (10 px mono)
+        let mt_y = tx_rect.top() + 45.0;
+        let total_area = area_m2_one * (*quantity as f64);
+        let prefix_col = ui_kit::with_alpha(TX_2, opacity);
+        let pref_gal = clip_p.layout_no_wrap(
+            format!("{} m² · razem ", fmt_pl_2(area_m2_one)),
+            FontId::monospace(10.0_f32),
+            prefix_col,
+        );
+        let pref_w = pref_gal.size().x;
+        clip_p.galley(
+            Pos2::new(x0, mt_y - pref_gal.size().y * 0.5),
+            pref_gal,
+            prefix_col,
+        );
+        clip_p.text(
+            Pos2::new(x0 + pref_w, mt_y),
+            Align2::LEFT_CENTER,
+            format!("{} m²", fmt_pl_2(total_area)),
+            FontId::monospace(10.0_f32),
+            ui_kit::with_alpha(TX, opacity),
+        );
 
-                    if let Some(m_val) = mirror_override {
-                        let m_lbl = if m_val { "TAK" } else { "NIE" };
-                        if btn(
-                            ui,
-                            BtnSpec::ghost(&format!("r_mir_{:?}", row_id), m_lbl)
-                                .icon(Icon::Mirror)
-                                .active(m_val)
-                                .height(20.0)
-                                .tooltip("Nadpisanie lustra — kliknij, aby zmienić"),
-                        )
-                        .clicked()
-                        {
-                            *mirror_cycled = true;
-                        }
-                    }
+        // 4. Stopka tekstu (.fo) przypięta do dołu kolumny 1
+        let fo_y = tx_rect.bottom() - 7.0;
+        let src_col = ui_kit::with_alpha(if is_dxf { OK } else { ACC_2 }, opacity);
+        let src_gal = clip_p.layout_no_wrap(
+            source_tag.to_string(),
+            FontId::monospace(10.0_f32),
+            src_col,
+        );
+        clip_p.galley(
+            Pos2::new(x0, fo_y - src_gal.size().y * 0.5),
+            src_gal.clone(),
+            src_col,
+        );
 
-                    // Pole ilości `xN` ze zmianą przeciąganiem, kółkiem myszy i dwuklikiem
-                    let mut q_f = *quantity as f64;
-                    if num_field_f64(
-                        ui,
-                        row_id.with("qty_nf"),
-                        &mut q_f,
-                        1.0..=999.0,
-                        1.0,
-                        0,
-                        "szt",
-                        None,
-                        52.0,
-                        20.0,
-                        true,
-                    ) {
-                        *quantity = q_f.round().clamp(1.0, 999.0) as usize;
-                    }
-                });
-            });
-
-            // Wiersz 3 (tylko po wyliczeniu nestingu): czytelny stan rozmieszczenia np. "2/2 · P1, P2" lub ostrzeżenie
-            if let Some((placed_cnt, sheet_nums)) = placement_info {
-                if *enabled {
-                    let needed = *quantity;
-                    let missing = *placed_cnt < needed;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if missing {
-                            icon_widget(ui, Icon::Warning, 11.0, WARN);
-                        }
-                        let sh_list = if sheet_nums.is_empty() {
-                            String::new()
-                        } else {
-                            let tags: Vec<String> =
-                                sheet_nums.iter().take(4).map(|n| format!("P{n}")).collect();
-                            format!(" · {}", tags.join(", "))
-                        };
-                        let st_txt = if missing {
-                            format!("Ułożono {placed_cnt}/{needed}{sh_list} (brak miejsca)")
-                        } else {
-                            format!("Ułożono {placed_cnt}/{needed}{sh_list}")
-                        };
-                        ui.label(
-                            RichText::new(st_txt)
-                                .monospace()
-                                .size(FS_XS)
-                                .color(if missing { WARN } else { OK }),
-                        );
-                    });
+        let (stt_txt, stt_col) = match placement_info {
+            None => ("nowa".to_string(), ACC_2),
+            Some((placed, sheets)) => {
+                let needed = *quantity;
+                if *placed < needed {
+                    (format!("▲ {placed}/{needed}"), WARN)
+                } else if sheets.is_empty() {
+                    (format!("{placed}/{needed}"), OK)
+                } else {
+                    let tags: Vec<String> = sheets.iter().take(3).map(|n| format!("P{n}")).collect();
+                    (format!("{placed}/{needed} · {}", tags.join(", ")), OK)
                 }
             }
-        })
-        .response;
+        };
+        let stt_x = x0 + src_gal.size().x + 8.0;
+        clip_p.text(
+            Pos2::new(stt_x, fo_y),
+            Align2::LEFT_CENTER,
+            stt_txt,
+            FontId::monospace(10.0_f32),
+            ui_kit::with_alpha(stt_col, opacity),
+        );
+    }
 
-    let r = resp.rect;
-    let is_row_hovered = ui.rect_contains_pointer(r);
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(row_id.with("rhov"), is_row_hovered));
+    // ── KOLUMNA 2: Szyna 4 przełączników (.rail, 30 px) ──
+    let slot_h = 22.0_f32;
+    let slot_gap = 2.0_f32;
+    let total_rail_h = 4.0 * slot_h + 3.0 * slot_gap;
+    let rail_y0 = rail_rect.center().y - total_rail_h * 0.5;
+    let slot_rect = |idx: usize| -> Rect {
+        Rect::from_center_size(
+            Pos2::new(
+                rail_rect.center().x,
+                rail_y0 + (idx as f32) * (slot_h + slot_gap) + slot_h * 0.5,
+            ),
+            Vec2::new(24.0, slot_h),
+        )
+    };
 
-    if is_row_hovered {
+    // Slot 1: Słój
+    let (g_ico, g_col, g_hint) = match grain {
+        GrainDirection::Length => (
+            Icon::GrainX,
+            Some(ACC_2),
+            "Słój wzdłuż X (klik: zmień na Y)",
+        ),
+        GrainDirection::Width => (
+            Icon::GrainY,
+            Some(WARN),
+            "Słój wzdłuż Y (klik: zmień na brak)",
+        ),
+        GrainDirection::None => (
+            Icon::NoGrain,
+            None,
+            "Bez słoja (klik: zmień na X)",
+        ),
+    };
+    if draw_rail_slot(
+        ui,
+        row_id.with("sl_g"),
+        slot_rect(0),
+        g_ico,
+        g_col,
+        enabled,
+        opacity,
+        g_hint,
+    ) {
+        actions.cycle_grain = true;
+    }
+
+    // Slot 2: Obrót 90°
+    if draw_rail_slot(
+        ui,
+        row_id.with("sl_r"),
+        slot_rect(1),
+        Icon::Rotate90,
+        if rot_allowed { Some(ACC_2) } else { None },
+        enabled,
+        opacity,
+        if rot_allowed {
+            "Obrót 90° dozwolony"
+        } else {
+            "Obrót 90° zablokowany"
+        },
+    ) {
+        actions.toggle_rot = true;
+    }
+
+    // Slot 3: Lustro
+    if draw_rail_slot(
+        ui,
+        row_id.with("sl_m"),
+        slot_rect(2),
+        Icon::Mirror,
+        if mirror_allowed { Some(OK) } else { None },
+        enabled,
+        opacity,
+        if mirror_allowed {
+            "Lustro dozwolone"
+        } else {
+            "Lustro niedozwolone"
+        },
+    ) {
+        actions.toggle_mirror = true;
+    }
+
+    // Slot 4: Zamrożenie
+    if draw_rail_slot(
+        ui,
+        row_id.with("sl_f"),
+        slot_rect(3),
+        Icon::Lock,
+        if is_frozen { Some(WARN) } else { None },
+        enabled,
+        opacity,
+        if is_frozen {
+            "Zamrożona pozycja"
+        } else {
+            "Pozycja swobodna"
+        },
+    ) {
+        actions.toggle_freeze = true;
+    }
+
+    // ── KOLUMNA 3: Podgląd (.pvw, 100 px) ──
+    let pvw_sq = Rect::from_center_size(pvw_rect.center(), Vec2::splat(88.0));
+    if ui.is_rect_visible(pvw_rect) {
+        paint_kafelek_d_preview(
+            ui.painter(),
+            pvw_sq,
+            part_id,
+            outline_pts,
+            inner_holes,
+            grain,
+            enabled,
+            opacity,
+            row_bg,
+        );
+    }
+
+    // Przycisk `⋯` w prawym górnym rogu podglądu (pojawia się na hoverze kafelka)
+    let more_alpha = ui
+        .ctx()
+        .animate_bool_with_time(row_id.with("mo_a"), is_row_hovered, 0.10);
+    if more_alpha > 0.04 {
+        let mo_r = Rect::from_min_size(
+            Pos2::new(pvw_rect.right() - 26.0, pvw_rect.top() + 2.0),
+            Vec2::new(24.0, 22.0),
+        );
+        let mo_resp = ui.interact(mo_r, row_id.with("mo_btn"), Sense::click());
+        if mo_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui_kit::set_hint(
+                ui.ctx(),
+                "Więcej: podmień plik, kopiuj ustawienia, usuń (lub PPM)",
+            );
+        }
+        if ui.is_rect_visible(mo_r) {
+            let p = ui.painter();
+            if mo_resp.hovered() {
+                p.rect_filled(mo_r, 0.0_f32, ui_kit::with_alpha(BG_3, more_alpha));
+            }
+            draw_icon(
+                p,
+                Icon::More,
+                Rect::from_center_size(mo_r.center(), Vec2::splat(14.0)),
+                ui_kit::with_alpha(if mo_resp.hovered() { TX } else { TX_2 }, more_alpha),
+            );
+        }
+        if mo_resp.clicked() {
+            actions.open_ppm = Some(Pos2::new(mo_r.left(), mo_r.bottom() + 2.0));
+        }
+    }
+
+    // Plakietka ilości `×N` w prawym dolnym rogu podglądu
+    draw_qty_badge(ui, row_id, pvw_rect, quantity, enabled, opacity);
+
+    if bg_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui_kit::set_hint(
             ui.ctx(),
-            "Klik: zaznacz (Ctrl+klik = zbiorczo) · PPM: menu formatki",
+            "Klik: włącz/wyłącz z rozkroju · Ctrl+klik: zaznacz wiele · PPM: menu",
         );
     }
-    if resp.interact(Sense::click()).secondary_clicked() {
-        *open_ppm = ui.input(|i| i.pointer.interact_pos());
+    if bg_resp.clicked() {
+        actions.clicked_tile = true;
     }
-
-    if is_frozen {
-        ui.painter().line_segment(
-            [r.left_top(), r.left_bottom()],
-            Stroke::new(3.0_f32, OK),
-        );
-    } else if selected {
-        ui.painter()
-            .line_segment([r.left_top(), r.left_bottom()], Stroke::new(2.0_f32, ACC_2));
+    if bg_resp.secondary_clicked() {
+        actions.open_ppm = ui.input(|i| i.pointer.interact_pos());
     }
-    ui.painter()
-        .line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1.0_f32, LINE));
 }
 
 /// Kwadratowy checkbox z wektorowym znacznikiem `Icon::Check`.
@@ -6333,19 +8187,24 @@ fn cycle_mirror_override(cur: Option<bool>) -> Option<bool> {
     }
 }
 
-fn part_color_tint(part_id: u64) -> Color32 {
+fn part_color_solid(part_id: u64) -> Color32 {
     const PALETTE: [(u8, u8, u8); 8] = [
-        (32, 96, 128),
-        (46, 108, 78),
-        (108, 82, 42),
-        (82, 66, 118),
-        (38, 108, 108),
-        (112, 58, 68),
-        (72, 98, 52),
-        (58, 78, 122),
+        (0x2a, 0x6a, 0x8a), // #2a6a8a
+        (0x2f, 0x7a, 0x58), // #2f7a58
+        (0x7a, 0x5f, 0x2e), // #7a5f2e
+        (0x5b, 0x4c, 0x88), // #5b4c88
+        (0x2b, 0x77, 0x77), // #2b7777
+        (0x7e, 0x43, 0x50), // #7e4350
+        (0x58, 0x7a, 0x38), // #587a38
+        (0x40, 0x59, 0x9a), // #40599a
     ];
     let (r, g, b) = PALETTE[(part_id as usize) % PALETTE.len()];
-    Color32::from_rgba_unmultiplied(r, g, b, 46)
+    Color32::from_rgb(r, g, b)
+}
+
+fn part_color_tint(part_id: u64) -> Color32 {
+    let c = part_color_solid(part_id);
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 54)
 }
 
 fn truncate_label(s: &str, max_chars: usize) -> String {
@@ -6382,6 +8241,132 @@ fn draw_dashed_rect(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
             t += 10.5_f32;
         }
     }
+}
+
+fn compute_shift_snap_delta(
+    contour: &[[f64; 2]],
+    sheet: &NestedSheet,
+    skip_inst_idx: Option<usize>,
+    kerf_mm: f64,
+    tol_mm: f64,
+) -> (f64, f64) {
+    if contour.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for p in contour {
+        x0 = x0.min(p[0]);
+        y0 = y0.min(p[1]);
+        x1 = x1.max(p[0]);
+        y1 = y1.max(p[1]);
+    }
+    let trim = sheet.trim_mm.max(0.0);
+    let kerf = kerf_mm.max(0.0);
+
+    let mut best_dx = 0.0_f64;
+    let mut best_dx_abs = tol_mm;
+    let mut best_dy = 0.0_f64;
+    let mut best_dy_abs = tol_mm;
+
+    let mut try_x = |cand_dx: f64| {
+        let d = cand_dx.abs();
+        if d < best_dx_abs {
+            best_dx_abs = d;
+            best_dx = cand_dx;
+        }
+    };
+    let mut try_y = |cand_dy: f64| {
+        let d = cand_dy.abs();
+        if d < best_dy_abs {
+            best_dy_abs = d;
+            best_dy = cand_dy;
+        }
+    };
+
+    try_x(trim - x0);
+    try_x((sheet.sheet_length - trim) - x1);
+    try_y(trim - y0);
+    try_y((sheet.sheet_width - trim) - y1);
+
+    for (idx, other) in sheet.placed.iter().enumerate() {
+        if skip_inst_idx == Some(idx) || other.transformed_contour.is_empty() {
+            continue;
+        }
+        let mut ox0 = f64::INFINITY;
+        let mut oy0 = f64::INFINITY;
+        let mut ox1 = f64::NEG_INFINITY;
+        let mut oy1 = f64::NEG_INFINITY;
+        for p in &other.transformed_contour {
+            ox0 = ox0.min(p[0]);
+            oy0 = oy0.min(p[1]);
+            ox1 = ox1.max(p[0]);
+            oy1 = oy1.max(p[1]);
+        }
+        // Dociągnięcie na luz frezu + wyrównanie w osi
+        try_x((ox1 + kerf) - x0);
+        try_x((ox0 - kerf) - x1);
+        try_x(ox0 - x0);
+        try_x(ox1 - x1);
+
+        try_y((oy1 + kerf) - y0);
+        try_y((oy0 - kerf) - y1);
+        try_y(oy0 - y0);
+        try_y(oy1 - y1);
+    }
+
+    (best_dx, best_dy)
+}
+
+fn is_center_outside_sheet(center: [f64; 2], sheet: &NestedSheet) -> bool {
+    if let Some(ref poly) = sheet.sheet_contour {
+        if poly.len() >= 3 {
+            return !point_in_polygon(center, poly);
+        }
+    }
+    center[0] < 0.0
+        || center[0] > sheet.sheet_length
+        || center[1] < 0.0
+        || center[1] > sheet.sheet_width
+}
+
+fn draw_dashed_polygon(painter: &egui::Painter, pts: &[Pos2], stroke: Stroke) {
+    if pts.len() < 2 {
+        return;
+    }
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let dir = b - a;
+        let len = dir.length();
+        if len < 1.0 {
+            continue;
+        }
+        let u = dir / len;
+        let mut t = 0.0_f32;
+        while t < len {
+            let t_end = (t + 7.0_f32).min(len);
+            painter.line_segment([a + u * t, a + u * t_end], stroke);
+            t += 12.0_f32;
+        }
+    }
+}
+
+/// Wektorowa ikona kursora (strzałka wskaźnika) w wierszu Schowka — 100% niezależna od czcionki.
+fn draw_cursor_pick_icon(painter: &egui::Painter, c: Pos2, col: Color32) {
+    let tip = Pos2::new(c.x - 4.0, c.y - 5.0);
+    let left_b = Pos2::new(c.x - 4.0, c.y + 4.5);
+    let notch = Pos2::new(c.x - 1.2, c.y + 1.8);
+    let right_b = Pos2::new(c.x + 3.5, c.y + 1.4);
+    let tail_end = Pos2::new(c.x + 1.6, c.y + 5.6);
+    let st = Stroke::new(1.25_f32, col);
+    painter.line_segment([tip, left_b], st);
+    painter.line_segment([left_b, notch], st);
+    painter.line_segment([tip, right_b], st);
+    painter.line_segment([right_b, notch], st);
+    painter.line_segment([notch, tail_end], st);
 }
 
 fn draw_sheet_dimensions(painter: &egui::Painter, sheet_l: f64, sheet_w: f64, sheet_rect: Rect) {

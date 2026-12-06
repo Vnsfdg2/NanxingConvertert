@@ -1,12 +1,12 @@
 #![allow(dead_code)]
 
 use crate::mill_dialog::{MillEditorAction, MillEditorState};
-use crate::nesting_ui::{NestUndoPayload, NestingUiState, draw_toolbar_nesting_toggle};
+use crate::nesting_ui::{NestUndoPayload, NestingUiState};
 use crate::settings::{SettingsAction, SettingsCategory, SettingsDialogState};
 use crate::theme::*;
 use crate::ui_kit::{
-    self, BtnSpec, Icon, ToastKind, btn, draw_icon, icon_btn, icon_widget,
-    show_context_menu, show_modal_dlg,
+    self, BtnSpec, BtnVariant, Icon, ToastKind, btn, draw_icon, icon_btn, icon_widget,
+    show_context_menu, show_modal_dlg, show_popup_menu_at_width, split_button, split_button_down,
 };
 use crate::viewport::{
     Selection, ViewMode, ViewportAction, ViewportState, draw_cad_viewport, draw_dxf_viewport,
@@ -45,6 +45,13 @@ pub enum BottomTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrillLeftTab {
+    Parts,
+    Inspector,
+    Code,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportModalKind {
     Both,
     ScxOnly,
@@ -80,13 +87,17 @@ pub struct NanxingStudioApp {
     pub search_query: String,
     pub viewport: ViewportState,
     pub bottom_tab: BottomTab,
+    pub drill_left_tab: DrillLeftTab,
     pub active_folder_path: String,
+    pub csv_matched_panels: usize,
+    last_window_title: String,
     pub status_msg: String,
     pub status_highlight: bool,
     active_modal: Option<ActiveModal>,
     pub left_panel_open: bool,
     pub right_panel_open: bool,
     pub left_panel_width: f32,
+    pub nest_left_panel_width: f32,
     pub right_panel_width: f32,
     left_panel_ppm: Option<(usize, egui::Pos2)>,
     focus_search_next: bool,
@@ -122,13 +133,17 @@ impl NanxingStudioApp {
             search_query: String::new(),
             viewport: ViewportState::default(),
             bottom_tab: BottomTab::Operations,
+            drill_left_tab: DrillLeftTab::Parts,
             active_folder_path: start_path,
+            csv_matched_panels: 0,
+            last_window_title: String::new(),
             status_msg: "Gotowy — otwórz plik lub folder STEP, aby wygenerować SCX i DXF".to_string(),
             status_highlight: false,
             active_modal: None,
             left_panel_open: true,
-            right_panel_open: true,
-            left_panel_width: 288.0,
+            right_panel_open: false,
+            left_panel_width: 360.0,
+            nest_left_panel_width: 360.0,
             right_panel_width: 400.0,
             left_panel_ppm: None,
             focus_search_next: false,
@@ -309,56 +324,116 @@ impl NanxingStudioApp {
         self.selection = None;
         self.viewport.reset_camera();
 
+        let mut csv_note = String::new();
+        if let Some(csv_path) = self.nesting.loaded_csv_path.clone() {
+            let mut programs: Vec<PanelProgram> =
+                self.panels.iter().map(|p| p.program.clone()).collect();
+            if let Ok(matched) = apply_csv_edges_from_file(&csv_path, &mut programs) {
+                for (dst, prog) in self.panels.iter_mut().zip(programs.into_iter()) {
+                    dst.program.edges = prog.edges;
+                    dst.edge_manual = [false; 4];
+                }
+                self.csv_matched_panels = matched;
+                csv_note = format!(" · CSV dopasowano {matched}/{count}");
+            }
+        }
+
         if errors > 0 {
             self.set_status(format!(
-                "Wczytano {count} plików STEP ({total_ops} operacji) · błędów: {errors}"
+                "Wczytano {count} plików STEP ({total_ops} operacji) · błędów: {errors}{csv_note}"
             ));
         } else {
-            self.set_status(format!("Wczytano {count} plików STEP · wykryto {total_ops} operacji"));
+            self.set_status(format!(
+                "Wczytano {count} plików STEP · wykryto {total_ops} operacji{csv_note}"
+            ));
         }
     }
 
-    fn open_csv_edges_dialog(&mut self) {
-        if self.nesting.mode_active {
-            match self
-                .nesting
-                .open_or_update_csv_dialog(&self.cfg.default_csv_dir)
-            {
-                Ok(msg) => self.set_status(msg),
-                Err(err) if !err.is_empty() => self.set_status(err),
-                _ => {}
+    fn attach_csv_file(&mut self, file: PathBuf) -> Result<String, String> {
+        let fname = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plik.csv")
+            .to_string();
+
+        let mut matched_edges: Option<usize> = None;
+        if !self.panels.is_empty() {
+            let mut programs: Vec<PanelProgram> =
+                self.panels.iter().map(|p| p.program.clone()).collect();
+            let matched = apply_csv_edges_from_file(&file, &mut programs)?;
+            for (dst, prog) in self.panels.iter_mut().zip(programs.into_iter()) {
+                dst.program.edges = prog.edges;
+                dst.edge_manual = [false; 4];
             }
-            return;
+            self.csv_matched_panels = matched;
+            matched_edges = Some(matched);
+        } else {
+            self.csv_matched_panels = 0;
         }
-        if self.panels.is_empty() {
-            self.set_status("Najpierw wczytaj pliki STEP, aby przypisać obrzeża z CSV");
-            return;
-        }
+
+        self.nesting.loaded_csv_path = Some(file.clone());
+
+        let nest_sync = if self.nesting.mode_active {
+            self.nesting.sync_csv_file_if_sheets_ready(&file)?
+        } else {
+            None
+        };
+
+        let msg = match (matched_edges, nest_sync) {
+            (Some(m), Some((nm, nt))) => format!(
+                "CSV {fname}: obrzeża {m}/{} · pozycje nestingu kol. 35..38 ({nm}/{nt})",
+                self.panels.len()
+            ),
+            (Some(m), None) => format!(
+                "Wczytano CSV {fname} (dopasowano {m} z {} formatek)",
+                self.panels.len()
+            ),
+            (None, Some((nm, nt))) => format!(
+                "Zaktualizowano {fname}: dopisano kol. 35..38 (dopasowano {nm}/{nt} wierszy)"
+            ),
+            (None, None) => format!("Podpięto CSV zamówienia: {fname}"),
+        };
+        Ok(msg)
+    }
+
+    fn open_csv_edges_dialog(&mut self) {
         let mut dlg = rfd::FileDialog::new()
-            .set_title("Wybierz plik .CSV obrzeży (F1..F4)")
+            .set_title("Wybierz plik .CSV zamówienia (obrzeża F1..F4 + pozycje nestingu)")
             .add_filter("CSV (*.csv)", &["csv", "CSV"]);
-        if let Some(dir) = existing_dir(&self.cfg.default_csv_dir) {
+        if let Some(ref prev) = self.nesting.loaded_csv_path {
+            if let Some(parent) = prev.parent() {
+                if parent.is_dir() {
+                    dlg = dlg.set_directory(parent);
+                }
+            }
+        } else if let Some(dir) = existing_dir(&self.cfg.default_csv_dir) {
             dlg = dlg.set_directory(dir);
         }
         let Some(file) = dlg.pick_file() else {
             return;
         };
 
-        let mut programs: Vec<PanelProgram> =
-            self.panels.iter().map(|p| p.program.clone()).collect();
-        match apply_csv_edges_from_file(&file, &mut programs) {
-            Ok(matched) => {
-                for (dst, prog) in self.panels.iter_mut().zip(programs.into_iter()) {
-                    dst.program.edges = prog.edges;
-                    dst.edge_manual = [false; 4];
-                }
-                self.set_status(format!(
-                    "Obrzeża zaktualizowane z CSV (dopasowano {matched} z {})",
-                    self.panels.len()
-                ));
-            }
+        match self.attach_csv_file(file) {
+            Ok(msg) => self.set_status(msg),
             Err(err) => self.set_status(format!("Błąd CSV: {err}")),
         }
+    }
+
+    fn clear_csv_from_project(&mut self) {
+        if self.nesting.loaded_csv_path.is_none() {
+            return;
+        }
+        self.push_undo("Usunięcie CSV z projektu");
+        self.nesting.loaded_csv_path = None;
+        self.csv_matched_panels = 0;
+        for panel in &mut self.panels {
+            for face in 1u8..=4u8 {
+                if !panel.edge_manual[(face - 1) as usize] {
+                    panel.program.edges.set(face, 0.0);
+                }
+            }
+        }
+        self.set_status("Usunięto CSV z projektu i wyzerowano obrzeża przypisane z CSV");
     }
 
     /// Zwraca parę katalogów `(<baza>\SCX, <baza>\DXF)` (zawsze 3-literowe nazwy folderów bez dopisków).
@@ -636,34 +711,43 @@ impl NanxingStudioApp {
         }
 
         if let Some(csv_file) = csv_paths.first() {
-            if !self.panels.is_empty() && !self.nesting.mode_active {
-                let mut programs: Vec<PanelProgram> =
-                    self.panels.iter().map(|p| p.program.clone()).collect();
-                match apply_csv_edges_from_file(csv_file, &mut programs) {
-                    Ok(matched) => {
-                        for (dst, prog) in self.panels.iter_mut().zip(programs.into_iter()) {
-                            dst.program.edges = prog.edges;
-                            dst.edge_manual = [false; 4];
-                        }
-                        let msg = format!(
-                            "Obrzeża zaktualizowane z CSV (dopasowano {matched} z {})",
-                            self.panels.len()
-                        );
-                        self.set_status(msg.clone());
-                        ui_kit::push_toast(ctx, ToastKind::Success, msg);
-                    }
-                    Err(err) => {
-                        let msg = format!("Błąd CSV: {err}");
-                        self.set_status(msg.clone());
-                        ui_kit::push_toast(ctx, ToastKind::Error, msg);
-                    }
+            match self.attach_csv_file(csv_file.clone()) {
+                Ok(msg) => {
+                    self.set_status(msg.clone());
+                    ui_kit::push_toast(ctx, ToastKind::Success, msg);
+                }
+                Err(err) => {
+                    let msg = format!("Błąd CSV: {err}");
+                    self.set_status(msg.clone());
+                    ui_kit::push_toast(ctx, ToastKind::Error, msg);
                 }
             }
         }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() || self.settings_dlg.open || self.mill_dlg.is_open() {
+        if self.settings_dlg.open || self.mill_dlg.is_open() {
+            return;
+        }
+
+        // Skróty globalne działające także przy aktywnym polu tekstowym (Ctrl+K, Ctrl+Tab)
+        let mut handled_global = false;
+        ctx.input(|i| {
+            if i.modifiers.ctrl && i.key_pressed(Key::K) {
+                self.left_panel_open = true;
+                self.focus_search_next = true;
+                handled_global = true;
+            } else if i.modifiers.ctrl && i.key_pressed(Key::Tab) {
+                self.nesting.mode_active = !self.nesting.mode_active;
+                if self.nesting.mode_active {
+                    self.set_status("Tryb Nesting 2D — ustaw płytę na dole i uruchom rozkrój");
+                } else {
+                    self.set_status("Tryb Wiertarka — edycja i eksport pojedynczej formatki");
+                }
+                handled_global = true;
+            }
+        });
+        if handled_global || ctx.wants_keyboard_input() {
             return;
         }
         ctx.input(|i| {
@@ -765,12 +849,28 @@ impl eframe::App for NanxingStudioApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
+        let desired_title = if self.active_folder_path.is_empty()
+            || self.active_folder_path == "Brak wczytanego folderu STEP"
+        {
+            "Nanxing Converter".to_string()
+        } else {
+            format!("Nanxing Converter — {}", self.active_folder_path)
+        };
+        if desired_title != self.last_window_title {
+            self.last_window_title = desired_title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title));
+        }
+
+        self.hover_edge_from_inspector = None;
+        self.hover_dxf_layer = None;
+
         self.handle_shortcuts(ctx);
-        self.draw_menubar(ctx);
-        self.draw_toolbar(ctx);
+        self.draw_top_bar(ctx);
         self.draw_statusbar(ctx);
         self.draw_left_panel(ctx);
-        self.draw_right_panel(ctx);
+        if !self.nesting.mode_active {
+            self.draw_drill_bottom_bar(ctx);
+        }
         self.draw_center_panel(ctx);
         self.draw_modals(ctx);
 
@@ -816,382 +916,946 @@ impl eframe::App for NanxingStudioApp {
 }
 
 impl NanxingStudioApp {
-    fn draw_menubar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("menubar")
-            .exact_height(26.0_f32)
+    fn draw_top_bar(&mut self, ctx: &egui::Context) {
+        let has_panels = !self.panels.is_empty();
+        let in_nest = self.nesting.mode_active;
+        let in_dxf = self.viewport.view_mode == ViewMode::Dxf2D;
+
+        let mut act_open_step_dir = false;
+        let mut act_open_step_files = false;
+        let mut act_open_dxf_files = false;
+        let mut act_open_dxf_dir = false;
+        let mut act_open_csv = false;
+        let mut act_clear_csv = false;
+        let mut act_export: Option<ExportModalKind> = None;
+        let mut act_close_app = false;
+        let mut act_undo = false;
+        let mut act_redo = false;
+        let mut act_focus_search = false;
+        let mut act_set_view: Option<ViewMode> = None;
+        let mut act_toggle_nest = false;
+        let mut act_fit_view = false;
+        let mut act_toggle_grid = false;
+        let mut act_toggle_left = false;
+        let mut act_open_settings = false;
+        let mut act_recalc = false;
+        let mut act_open_shortcuts = false;
+        let mut act_open_about = false;
+
+        egui::TopBottomPanel::top("top_bar")
+            .exact_height(H_TOP_BAR)
             .frame(
                 Frame::NONE
                     .fill(BG_1)
                     .stroke(Stroke::new(1.0_f32, LINE))
-                    .inner_margin(Margin::symmetric(6, 2)),
+                    .inner_margin(Margin::symmetric(10, 0)),
             )
             .show(ctx, |ui| {
-                egui::menu::bar(ui, |ui| {
-                    ui.menu_button("Plik", |ui| {
-                        if ui.button("Otwórz folder STEP…   Ctrl+O").clicked() {
-                            ui.close_menu();
-                            self.open_step_folder_dialog();
-                        }
-                        if ui.button("Otwórz pojedyncze pliki STEP…").clicked() {
-                            ui.close_menu();
-                            self.open_step_files_dialog();
-                        }
-                        if ui.button("Wczytaj CSV obrzeży…  Ctrl+L").clicked() {
-                            ui.close_menu();
-                            self.open_csv_edges_dialog();
-                        }
-                        if ui.button("Dodaj pliki DXF do nestingu…").clicked() {
-                            ui.close_menu();
-                            self.nesting.mode_active = true;
-                            if let Some(msg) = self.nesting.open_dxf_files_dialog(&self.cfg.default_open_dir) {
-                                self.set_status(msg);
-                            }
-                        }
-                        ui.separator();
-                        let has_panels = !self.panels.is_empty();
-                        if ui
-                            .add_enabled(
-                                has_panels,
-                                egui::Button::new("Eksportuj wszystko (SCX + DXF)…   Ctrl+S"),
-                            )
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.open_export_modal(ExportModalKind::Both);
-                        }
-                        if ui
-                            .add_enabled(
-                                has_panels,
-                                egui::Button::new("Eksportuj tylko SCX…"),
-                            )
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.open_export_modal(ExportModalKind::ScxOnly);
-                        }
-                        if ui
-                            .add_enabled(
-                                has_panels,
-                                egui::Button::new("Eksportuj tylko DXF…"),
-                            )
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.open_export_modal(ExportModalKind::DxfOnly);
-                        }
-                        ui.separator();
-                        if ui.button("Zamknij   Alt+F4").clicked() {
-                            ui.close_menu();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
+                let bar_rect = ui.max_rect();
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0_f32;
 
-                    ui.menu_button("Edycja", |ui| {
+                    // ── 1. Burger ☰ (kaskadowe menu główne) ──
+                    let burger_pop_id = ui.make_persistent_id("tb_burger_menu");
+                    let mut burger_open = ctx
+                        .data_mut(|d| d.get_temp::<bool>(burger_pop_id).unwrap_or(false));
+                    let burger_resp = btn(
+                        ui,
+                        BtnSpec::ghost("tb_burger_btn", "")
+                            .icon(Icon::Menu)
+                            .height(30.0)
+                            .min_width(30.0)
+                            .active(burger_open)
+                            .hint("Menu główne: Plik, Edycja, Widok, Ustawienia, Narzędzia, Pomoc"),
+                    );
+                    if burger_resp.clicked() {
+                        burger_open = !burger_open;
+                    }
+                    if burger_open {
                         let undo_lbl = match self.undo_stack.last() {
-                            Some(s) => format!("Cofnij ({})   Ctrl+Z", s.label),
-                            None => "Cofnij   Ctrl+Z".to_string(),
+                            Some(s) => format!("Cofnij ({})", s.label),
+                            None => "Cofnij".to_string(),
                         };
-                        if ui
-                            .add_enabled(!self.undo_stack.is_empty(), egui::Button::new(undo_lbl))
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.perform_undo(ctx);
-                        }
                         let redo_lbl = match self.redo_stack.last() {
-                            Some(s) => format!("Ponów ({})   Ctrl+Y", s.label),
-                            None => "Ponów   Ctrl+Y".to_string(),
+                            Some(s) => format!("Ponów ({})", s.label),
+                            None => "Ponów".to_string(),
                         };
-                        if ui
-                            .add_enabled(!self.redo_stack.is_empty(), egui::Button::new(redo_lbl))
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.perform_redo(ctx);
-                        }
-                        ui.separator();
-                        if ui.button("Szukaj na liście   Ctrl+F").clicked() {
-                            self.left_panel_open = true;
-                            self.focus_search_next = true;
-                            ui.close_menu();
-                        }
-                    });
+                        let can_undo = !self.undo_stack.is_empty();
+                        let can_redo = !self.redo_stack.is_empty();
+                        let view_m = self.viewport.view_mode;
+                        let show_grid = self.viewport.show_grid;
+                        let left_open = self.left_panel_open;
 
-                    ui.menu_button("Widok", |ui| {
-                        let m = self.viewport.view_mode;
-                        if menu_state_row(ui, !self.nesting.mode_active && m == ViewMode::XRay, true, "X-Ray", "1") {
-                            self.nesting.mode_active = false;
-                            self.viewport.view_mode = ViewMode::XRay;
-                            ui.close_menu();
+                        let closed = show_popup_menu_at_width(
+                            ctx,
+                            burger_pop_id,
+                            egui::pos2(burger_resp.rect.left(), burger_resp.rect.bottom() + 3.0),
+                            burger_resp.rect,
+                            false,
+                            184.0,
+                            |m| {
+                                m.submenu_item("plik", Some(Icon::Folder), "Plik", "", "", 248.0, |s| {
+                                    if s.item(Some(Icon::Folder), "Otwórz folder STEP…", "Ctrl+O", true) {
+                                        act_open_step_dir = true;
+                                    }
+                                    if s.item(Some(Icon::File), "Otwórz pliki STEP…", "", true) {
+                                        act_open_step_files = true;
+                                    }
+                                    if s.item(Some(Icon::Csv), "Wczytaj CSV zamówienia…", "Ctrl+L", true) {
+                                        act_open_csv = true;
+                                    }
+                                    if s.item(Some(Icon::Plus), "Dodaj pliki DXF do nestingu…", "", true) {
+                                        act_open_dxf_files = true;
+                                    }
+                                    if s.item(Some(Icon::Folder), "Dodaj folder DXF do nestingu…", "", true) {
+                                        act_open_dxf_dir = true;
+                                    }
+                                    s.separator();
+                                    if s.item(Some(Icon::Export), "Eksportuj SCX + DXF…", "Ctrl+S", has_panels) {
+                                        act_export = Some(ExportModalKind::Both);
+                                    }
+                                    if s.item(Some(Icon::Export), "Eksportuj tylko SCX…", "", has_panels) {
+                                        act_export = Some(ExportModalKind::ScxOnly);
+                                    }
+                                    if s.item(Some(Icon::Export), "Eksportuj tylko DXF…", "", has_panels) {
+                                        act_export = Some(ExportModalKind::DxfOnly);
+                                    }
+                                    s.separator();
+                                    if s.item(Some(Icon::Close), "Zakończ", "Alt+F4", true) {
+                                        act_close_app = true;
+                                    }
+                                });
+                                m.submenu_item("edycja", Some(Icon::Edit), "Edycja", "", "", 232.0, |s| {
+                                    if s.item(Some(Icon::Undo), &undo_lbl, "Ctrl+Z", can_undo) {
+                                        act_undo = true;
+                                    }
+                                    if s.item(Some(Icon::Redo), &redo_lbl, "Ctrl+Y", can_redo) {
+                                        act_redo = true;
+                                    }
+                                    s.separator();
+                                    if s.item(Some(Icon::Search), "Szukaj formatki", "Ctrl+K", true) {
+                                        act_focus_search = true;
+                                    }
+                                });
+                                m.submenu_item("widok", Some(Icon::Eye), "Widok", "", "", 224.0, |s| {
+                                    if s.check_item(!in_nest && view_m == ViewMode::XRay, "X-Ray", "1", true) {
+                                        act_set_view = Some(ViewMode::XRay);
+                                    }
+                                    if s.check_item(!in_nest && view_m == ViewMode::TopF5, "Góra", "2", true) {
+                                        act_set_view = Some(ViewMode::TopF5);
+                                    }
+                                    if s.check_item(!in_nest && view_m == ViewMode::BottomF6, "Dół", "3", true) {
+                                        act_set_view = Some(ViewMode::BottomF6);
+                                    }
+                                    if s.check_item(!in_nest && view_m == ViewMode::Dxf2D, "Podgląd 2D DXF", "4", true) {
+                                        act_set_view = Some(ViewMode::Dxf2D);
+                                    }
+                                    if s.check_item(in_nest, "Rozkrój / Nesting 2D", "Ctrl+Tab", true) {
+                                        act_toggle_nest = true;
+                                    }
+                                    s.separator();
+                                    if s.item(Some(Icon::Fit), "Dopasuj widok", "F", true) {
+                                        act_fit_view = true;
+                                    }
+                                    if view_m != ViewMode::Dxf2D && s.check_item(show_grid, "Siatka CAD", "G", true) {
+                                        act_toggle_grid = true;
+                                    }
+                                    s.separator();
+                                    if s.check_item(left_open, "Lewy panel boczny", "Ctrl+B", true) {
+                                        act_toggle_left = true;
+                                    }
+                                });
+                                if m.item(Some(Icon::Gear), "Ustawienia…", "Ctrl+,", true) {
+                                    act_open_settings = true;
+                                }
+                                m.submenu_item("narzedzia", Some(Icon::Refresh), "Narzędzia", "", "", 210.0, |s| {
+                                    if s.item(Some(Icon::Refresh), "Przelicz B-Rep", "F5", has_panels) {
+                                        act_recalc = true;
+                                    }
+                                });
+                                m.submenu_item("pomoc", Some(Icon::Help), "Pomoc", "", "", 206.0, |s| {
+                                    if s.item(Some(Icon::Help), "Skróty klawiszowe", "F1", true) {
+                                        act_open_shortcuts = true;
+                                    }
+                                    s.separator();
+                                    if s.item(None, "O programie", "", true) {
+                                        act_open_about = true;
+                                    }
+                                });
+                            },
+                        );
+                        if closed {
+                            burger_open = false;
                         }
-                        if menu_state_row(ui, !self.nesting.mode_active && m == ViewMode::TopF5, true, "Góra", "2") {
-                            self.nesting.mode_active = false;
-                            self.viewport.view_mode = ViewMode::TopF5;
-                            ui.close_menu();
-                        }
-                        if menu_state_row(ui, !self.nesting.mode_active && m == ViewMode::BottomF6, true, "Dół", "3") {
-                            self.nesting.mode_active = false;
-                            self.viewport.view_mode = ViewMode::BottomF6;
-                            ui.close_menu();
-                        }
-                        if menu_state_row(ui, !self.nesting.mode_active && m == ViewMode::Dxf2D, true, "Podgląd 2D DXF", "4") {
-                            self.nesting.mode_active = false;
-                            self.viewport.view_mode = ViewMode::Dxf2D;
-                            if self.bottom_tab == BottomTab::Operations {
-                                self.bottom_tab = BottomTab::DxfLayers;
-                            }
-                            ui.close_menu();
-                        }
-                        if menu_state_row(ui, self.nesting.mode_active, true, "Rozkrój / Nesting 2D", "F8") {
-                            self.nesting.mode_active = !self.nesting.mode_active;
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("Dopasuj widok   F").clicked() {
-                            if self.nesting.mode_active {
-                                self.nesting.reset_camera();
+                    }
+                    ctx.data_mut(|d| d.insert_temp(burger_pop_id, burger_open));
+
+                    // Separator pionowy 1x22
+                    let (sep_r, _) = ui.allocate_exact_size(Vec2::new(1.0, 22.0), egui::Sense::hover());
+                    ui.painter().rect_filled(sep_r, 0.0, LINE_2);
+
+                    // ── 2. Split-button Otwórz STEP ▾ (neutralny) ──
+                    let step_resp = split_button_down(
+                        ui,
+                        "tb_step_split",
+                        BtnSpec::new("tb_step_main", "Otwórz STEP")
+                            .icon(Icon::Folder)
+                            .height(30.0)
+                            .hint(if in_nest {
+                                "Otwórz folder STEP (Ctrl+O) · ▾: pliki STEP oraz pliki/folder DXF"
                             } else {
-                                self.viewport.reset_camera();
+                                "Otwórz folder STEP (Ctrl+O) · ▾: pojedyncze pliki STEP"
+                            }),
+                        true,
+                        216.0,
+                        |m| {
+                            if m.item(Some(Icon::Folder), "Folder STEP…", "Ctrl+O", true) {
+                                act_open_step_dir = true;
                             }
-                            ui.close_menu();
-                        }
-                        if m != ViewMode::Dxf2D
-                            && menu_state_row(ui, self.viewport.show_grid, false, "Siatka CAD", "G")
-                        {
-                            self.viewport.show_grid = !self.viewport.show_grid;
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if menu_state_row(ui, self.left_panel_open, false, "Lewy panel boczny", "Ctrl+B") {
-                            self.left_panel_open = !self.left_panel_open;
-                            ui.close_menu();
-                        }
-                        if !self.nesting.mode_active
-                            && menu_state_row(ui, self.right_panel_open, false, "Prawy inspektor", "")
-                        {
-                            self.right_panel_open = !self.right_panel_open;
-                            ui.close_menu();
-                        }
-                    });
-
-                    // Bezpośredni przycisk Ustawienia
-                    if ui
-                        .button("Ustawienia")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Otwórz okno ustawień z grupami (Ctrl+,)")
-                        .clicked()
-                    {
-                        self.settings_dlg
-                            .open_with(&self.cfg, SettingsCategory::Paths);
+                            if m.item(Some(Icon::File), "Pliki STEP…", "", true) {
+                                act_open_step_files = true;
+                            }
+                            if in_nest {
+                                m.separator();
+                                if m.item(Some(Icon::Plus), "Pliki DXF…", "", true) {
+                                    act_open_dxf_files = true;
+                                }
+                                if m.item(Some(Icon::Folder), "Folder DXF…", "", true) {
+                                    act_open_dxf_dir = true;
+                                }
+                            }
+                        },
+                    );
+                    if step_resp.clicked() {
+                        act_open_step_dir = true;
                     }
 
-                    ui.menu_button("Narzędzia", |ui| {
-                        if ui
-                            .add_enabled(
-                                !self.panels.is_empty(),
-                                egui::Button::new("Przelicz B-Rep   F5"),
-                            )
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.redetect_all();
-                            self.set_status("Przeliczono wszystkie wczytane formatki STEP");
+                    // ── 3. Wspólny przycisk CSV ▾ (z fioletową kropką i nazwą pliku) ──
+                    let csv_pop_id = ui.make_persistent_id("tb_csv_menu");
+                    let mut csv_open = ctx
+                        .data_mut(|d| d.get_temp::<bool>(csv_pop_id).unwrap_or(false));
+                    let csv_fname: Option<String> = self
+                        .nesting
+                        .loaded_csv_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_string());
+                    let has_csv = csv_fname.is_some();
+
+                    let csv_display = csv_fname.as_deref().map(|name| {
+                        if name.chars().count() > 24 {
+                            let short: String = name.chars().take(21).collect();
+                            format!("{short}…")
+                        } else {
+                            name.to_string()
                         }
                     });
+                    let csv_text = csv_display.as_deref().unwrap_or("CSV");
+                    let csv_font = if has_csv {
+                        egui::FontId::monospace(FS_MD)
+                    } else {
+                        egui::FontId::proportional(FS_MD)
+                    };
+                    let csv_galley = ui.painter().layout_no_wrap(csv_text.to_string(), csv_font, TX);
+                    let dot_w = if has_csv { 12.0_f32 } else { 0.0_f32 };
+                    let csv_w = (10.0 + 13.0 + 6.0 + dot_w + csv_galley.size().x + 6.0 + 11.0 + 8.0)
+                        .min(240.0);
+                    let (csv_rect, csv_resp) =
+                        ui.allocate_exact_size(Vec2::new(csv_w, 30.0), egui::Sense::click());
+                    let csv_hov_t = ctx.animate_bool_with_time(
+                        csv_pop_id.with("hov"),
+                        csv_resp.hovered() || csv_open,
+                        0.12,
+                    );
+                    if ui.is_rect_visible(csv_rect) {
+                        let p = ui.painter();
+                        let bg = ui_kit::lerp_color(BG_SEC, BG_SEC_HOV, csv_hov_t);
+                        let bd = ui_kit::lerp_color(LINE_2, ACC, csv_hov_t);
+                        p.rect_filled(csv_rect, 0.0, bg);
+                        p.rect_stroke(csv_rect, 0.0_f32, Stroke::new(1.0_f32, bd), egui::StrokeKind::Inside);
 
-                    ui.menu_button("Pomoc", |ui| {
-                        if ui.button("Skróty klawiszowe   F1").clicked() {
-                            self.active_modal = Some(ActiveModal::Shortcuts);
-                            ui.close_menu();
+                        let cy = csv_rect.center().y;
+                        let mut x = csv_rect.left() + 10.0;
+                        let ir = egui::Rect::from_min_size(egui::pos2(x, cy - 6.5), Vec2::splat(13.0));
+                        draw_icon(p, Icon::Csv, ir, if csv_resp.hovered() { Color32::WHITE } else { TX });
+                        x += 19.0;
+                        if has_csv {
+                            let dot_r = egui::Rect::from_center_size(egui::pos2(x + 3.0, cy), Vec2::splat(6.0));
+                            p.rect_filled(dot_r, 0.0, VIO_DOT);
+                            x += 12.0;
                         }
-                        ui.separator();
-                        if ui.button("O programie").clicked() {
-                            self.active_modal = Some(ActiveModal::About);
-                            ui.close_menu();
+                        p.galley(
+                            egui::pos2(x, cy - csv_galley.size().y * 0.5),
+                            csv_galley,
+                            TX,
+                        );
+                        let chev_r = egui::Rect::from_center_size(
+                            egui::pos2(csv_rect.right() - 12.0, cy),
+                            Vec2::splat(11.0),
+                        );
+                        draw_icon(
+                            p,
+                            if csv_open { Icon::ChevronUp } else { Icon::ChevronDown },
+                            chev_r,
+                            TX_2,
+                        );
+                    }
+                    if csv_resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if has_csv {
+                            ui_kit::set_hint(
+                                ctx,
+                                format!(
+                                    "CSV zamówienia wczytany ({} z {} formatek) · Klik: menu (wczytaj inny, usuń)",
+                                    self.csv_matched_panels,
+                                    self.panels.len()
+                                ),
+                            );
+                        } else {
+                            ui_kit::set_hint(ctx, "Wczytaj CSV zamówienia (Ctrl+L) — obrzeża F1–F4 i pozycje nestingu");
+                        }
+                    }
+                    if csv_resp.clicked() {
+                        csv_open = !csv_open;
+                    }
+                    if csv_open {
+                        let matched_info = format!(
+                            "Dopasowanie: {} z {} formatek",
+                            self.csv_matched_panels,
+                            self.panels.len()
+                        );
+                        let closed = show_popup_menu_at_width(
+                            ctx,
+                            csv_pop_id,
+                            egui::pos2(csv_rect.left(), csv_rect.bottom() + 3.0),
+                            csv_rect,
+                            false,
+                            238.0,
+                            |m| {
+                                if has_csv {
+                                    if m.item(Some(Icon::Csv), "Wczytaj inny plik…", "Ctrl+L", true) {
+                                        act_open_csv = true;
+                                    }
+                                    m.item(Some(Icon::Link), &matched_info, "", false);
+                                    m.separator();
+                                    if m.danger_item(Some(Icon::Close), "Usuń CSV z projektu", "", true) {
+                                        act_clear_csv = true;
+                                    }
+                                } else {
+                                    if m.item(Some(Icon::Csv), "Wczytaj CSV zamówienia…", "Ctrl+L", true) {
+                                        act_open_csv = true;
+                                    }
+                                    m.danger_item(Some(Icon::Close), "Usuń CSV z projektu", "", false);
+                                }
+                            },
+                        );
+                        if closed {
+                            csv_open = false;
+                        }
+                    }
+                    ctx.data_mut(|d| d.insert_temp(csv_pop_id, csv_open));
+
+                    // ── Obliczenie szerokości prawej grupy, aby wyśrodkować wyszukiwarkę ──
+                    let mode_w = 132.0_f32;
+                    let view_w = if in_nest { 0.0_f32 } else { 126.0_f32 + 8.0_f32 };
+                    let right_reserve = mode_w + view_w + 12.0_f32;
+                    let left_cursor = ui.cursor().left();
+                    let avail_mid = (bar_rect.right() - left_cursor - right_reserve).max(0.0);
+
+                    if avail_mid >= 120.0 {
+                        let search_w = avail_mid.clamp(120.0, 360.0);
+                        let pad_left = ((avail_mid - search_w) * 0.5).max(8.0);
+                        ui.add_space(pad_left);
+
+                        // ── 4. Wyszukiwarka formatek (Ctrl+K / Ctrl+F) ──
+                        let s_id = ui.make_persistent_id("tb_search_input");
+                        let is_focused = ctx.memory(|m| m.has_focus(s_id));
+                        let (s_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(search_w, 30.0), egui::Sense::hover());
+                        if ui.is_rect_visible(s_rect) {
+                            let p = ui.painter();
+                            let bd = if is_focused {
+                                ACC_2
+                            } else if s_rect.contains(ctx.pointer_hover_pos().unwrap_or(egui::Pos2::new(-1.0, -1.0))) {
+                                LINE_2
+                            } else {
+                                LINE
+                            };
+                            p.rect_filled(s_rect, 0.0, BG_0);
+                            p.rect_stroke(s_rect, 0.0_f32, Stroke::new(1.0_f32, bd), egui::StrokeKind::Inside);
+
+                            let ico_r = egui::Rect::from_center_size(
+                                egui::pos2(s_rect.left() + 14.0, s_rect.center().y),
+                                Vec2::splat(13.0),
+                            );
+                            draw_icon(p, Icon::Search, ico_r, if is_focused { ACC_2 } else { TX_3 });
+                        }
+
+                        let trail_w = if self.search_query.is_empty() { 46.0 } else { 24.0 };
+                        let edit_rect = egui::Rect::from_min_max(
+                            egui::pos2(s_rect.left() + 26.0, s_rect.top() + 5.0),
+                            egui::pos2(s_rect.right() - trail_w, s_rect.bottom() - 5.0),
+                        );
+                        let mut edit_ui = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect));
+                        let te_resp = edit_ui.add(
+                            egui::TextEdit::singleline(&mut self.search_query)
+                                .id(s_id)
+                                .frame(false)
+                                .hint_text(RichText::new("Szukaj formatki…").color(TX_3))
+                                .desired_width(edit_rect.width()),
+                        );
+                        if self.focus_search_next {
+                            te_resp.request_focus();
+                            self.focus_search_next = false;
+                        }
+                        if te_resp.has_focus() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+                            if !self.search_query.is_empty() {
+                                self.search_query.clear();
+                            }
+                            te_resp.surrender_focus();
+                        }
+                        if te_resp.hovered() {
+                            ui_kit::set_hint(ctx, "Filtruje listę formatek na żywo (Ctrl+K lub Ctrl+F · Esc: wyczyść)");
+                        }
+
+                        if self.search_query.is_empty() {
+                            let kbd_r = egui::Rect::from_center_size(
+                                egui::pos2(s_rect.right() - 24.0, s_rect.center().y),
+                                Vec2::new(38.0, 17.0),
+                            );
+                            let p = ui.painter();
+                            p.rect_filled(kbd_r, 0.0, BG_2);
+                            p.rect_stroke(kbd_r, 0.0_f32, Stroke::new(1.0_f32, LINE_2), egui::StrokeKind::Inside);
+                            p.text(
+                                kbd_r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Ctrl+K",
+                                egui::FontId::monospace(FS_XS),
+                                TX_2,
+                            );
+                        } else {
+                            let clr_r = egui::Rect::from_center_size(
+                                egui::pos2(s_rect.right() - 13.0, s_rect.center().y),
+                                Vec2::splat(20.0),
+                            );
+                            let clr_resp = ui.interact(clr_r, s_id.with("clr"), egui::Sense::click());
+                            if ui.is_rect_visible(clr_r) {
+                                let p = ui.painter();
+                                if clr_resp.hovered() {
+                                    p.rect_filled(clr_r, 0.0, BG_3);
+                                }
+                                draw_icon(
+                                    p,
+                                    Icon::Close,
+                                    egui::Rect::from_center_size(clr_r.center(), Vec2::splat(10.0)),
+                                    if clr_resp.hovered() { Color32::WHITE } else { TX_2 },
+                                );
+                            }
+                            if clr_resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui_kit::set_hint(ctx, "Wyczyść filtr wyszukiwania");
+                            }
+                            if clr_resp.clicked() {
+                                self.search_query.clear();
+                            }
+                        }
+                    }
+
+                    // ── 5. Prawa strona: przełącznik trybu 1-klik + (w Wiertarce) przycisk Maszyna↔DXF ──
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+
+                        // Przełącznik trybu jednym klikiem (Wiertarka ⇄ Nesting 2D)
+                        let tg_id = ui.make_persistent_id("tb_mode_toggle");
+                        let (tg_rect, tg_resp) =
+                            ui.allocate_exact_size(Vec2::new(mode_w, 30.0), egui::Sense::click());
+                        let tg_hov = ctx.animate_bool_with_time(tg_id.with("hov"), tg_resp.hovered(), 0.12);
+                        if ui.is_rect_visible(tg_rect) {
+                            let p = ui.painter();
+                            let bg = ui_kit::lerp_color(BG_0, BG_3, tg_hov);
+                            let bd = ui_kit::lerp_color(LINE_2, ACC, tg_hov);
+                            p.rect_filled(tg_rect, 0.0, bg);
+                            p.rect_stroke(tg_rect, 0.0_f32, Stroke::new(1.0_f32, bd), egui::StrokeKind::Inside);
+
+                            let cy = tg_rect.center().y;
+                            let ico = if in_nest { Icon::Nest } else { Icon::Drill };
+                            let ico_col = if in_nest { OK } else { ACC_2 };
+                            draw_icon(
+                                p,
+                                ico,
+                                egui::Rect::from_min_size(egui::pos2(tg_rect.left() + 10.0, cy - 6.5), Vec2::splat(13.0)),
+                                ico_col,
+                            );
+                            p.text(
+                                egui::pos2(tg_rect.left() + 29.0, cy),
+                                egui::Align2::LEFT_CENTER,
+                                if in_nest { "Nesting 2D" } else { "Wiertarka" },
+                                egui::FontId::proportional(FS_MD),
+                                if tg_resp.hovered() { Color32::WHITE } else { TX },
+                            );
+                            draw_icon(
+                                p,
+                                Icon::Swap,
+                                egui::Rect::from_center_size(egui::pos2(tg_rect.right() - 14.0, cy), Vec2::splat(12.0)),
+                                if tg_resp.hovered() { ACC_2 } else { TX_3 },
+                            );
+                        }
+                        if tg_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui_kit::set_hint(
+                                ctx,
+                                if in_nest {
+                                    "Klik przełącza tryb na: Wiertarka (Ctrl+Tab lub F8)"
+                                } else {
+                                    "Klik przełącza tryb na: Nesting 2D (Ctrl+Tab lub F8)"
+                                },
+                            );
+                        }
+                        if tg_resp.clicked() {
+                            act_toggle_nest = true;
+                        }
+
+                        // Obok zmiany trybu (tylko w trybie Wiertarka): przełącznik Widok Maszyny ↔ Podgląd DXF
+                        if !in_nest {
+                            let (v_lbl, v_ico, v_hint) = if in_dxf {
+                                (
+                                    "Widok Maszyny",
+                                    Icon::Cube,
+                                    "Aktywny Podgląd 2D DXF · Klik: wróć do Widoku Maszyny (klawisz 1)",
+                                )
+                            } else {
+                                (
+                                    "Podgląd DXF",
+                                    Icon::Eye,
+                                    "Aktywny Widok Maszyny · Klik: przełącz na Podgląd 2D DXF (klawisz 4)",
+                                )
+                            };
+                            if btn(
+                                ui,
+                                BtnSpec::new("tb_drill_view_swap", v_lbl)
+                                    .icon(v_ico)
+                                    .height(30.0)
+                                    .min_width(126.0)
+                                    .active(in_dxf)
+                                    .hint(v_hint),
+                            )
+                            .clicked()
+                            {
+                                act_set_view = Some(if in_dxf {
+                                    ViewMode::XRay
+                                } else {
+                                    ViewMode::Dxf2D
+                                });
+                            }
                         }
                     });
                 });
             });
+
+        // ── Wykonanie zebranych akcji z górnego paska ──
+        if act_open_step_dir {
+            self.open_step_folder_dialog();
+        }
+        if act_open_step_files {
+            self.open_step_files_dialog();
+        }
+        if act_open_dxf_files {
+            self.nesting.mode_active = true;
+            if let Some(msg) = self.nesting.open_dxf_files_dialog(&self.cfg.default_open_dir) {
+                self.set_status(msg);
+            }
+        }
+        if act_open_dxf_dir {
+            self.nesting.mode_active = true;
+            if let Some(msg) = self.nesting.open_dxf_folder_dialog(&self.cfg.default_open_dir) {
+                self.set_status(msg);
+            }
+        }
+        if act_open_csv {
+            self.open_csv_edges_dialog();
+        }
+        if act_clear_csv {
+            self.clear_csv_from_project();
+        }
+        if let Some(kind) = act_export {
+            self.open_export_modal(kind);
+        }
+        if act_close_app {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if act_undo {
+            self.perform_undo(ctx);
+        }
+        if act_redo {
+            self.perform_redo(ctx);
+        }
+        if act_focus_search {
+            self.left_panel_open = true;
+            self.focus_search_next = true;
+        }
+        if let Some(vm) = act_set_view {
+            self.nesting.mode_active = false;
+            self.viewport.view_mode = vm;
+            if vm == ViewMode::Dxf2D {
+                if self.bottom_tab == BottomTab::Operations {
+                    self.bottom_tab = BottomTab::DxfLayers;
+                }
+            } else if self.bottom_tab == BottomTab::DxfLayers {
+                self.bottom_tab = BottomTab::Operations;
+            }
+        }
+        if act_toggle_nest {
+            self.nesting.mode_active = !self.nesting.mode_active;
+            if self.nesting.mode_active {
+                self.set_status("Tryb Nesting 2D — wybierz formatki po lewej i uruchom rozkrój na dole");
+            } else {
+                self.set_status("Tryb Wiertarka — edycja i eksport pojedynczej formatki");
+            }
+        }
+        if act_fit_view {
+            if self.nesting.mode_active {
+                self.nesting.reset_camera();
+            } else {
+                self.viewport.reset_camera();
+            }
+        }
+        if act_toggle_grid {
+            self.viewport.show_grid = !self.viewport.show_grid;
+        }
+        if act_toggle_left {
+            self.left_panel_open = !self.left_panel_open;
+        }
+        if act_open_settings {
+            self.settings_dlg.open_with(&self.cfg, SettingsCategory::Paths);
+        }
+        if act_recalc {
+            self.redetect_all();
+            let n = self.panels.len();
+            let ops: usize = self.panels.iter().map(|p| p.program.operations.len()).sum();
+            self.set_status(format!("Przeliczono {n} formatek · {ops} operacji"));
+        }
+        if act_open_shortcuts {
+            self.active_modal = Some(ActiveModal::Shortcuts);
+        }
+        if act_open_about {
+            self.active_modal = Some(ActiveModal::About);
+        }
     }
 
-    fn draw_toolbar(&mut self, ctx: &egui::Context) {
+    fn draw_drill_bottom_bar(&mut self, ctx: &egui::Context) {
         let has_panels = !self.panels.is_empty();
-        egui::TopBottomPanel::top("toolbar")
-            .exact_height(42.0_f32)
+        let has_csv = self.nesting.loaded_csv_path.is_some();
+        let is_dxf = self.viewport.view_mode == ViewMode::Dxf2D;
+        let mut export_kind: Option<ExportModalKind> = None;
+        let mut do_recalc = false;
+        let mut cfg_changed = false;
+        let mut new_grain_opt: Option<GrainDirection> = None;
+        let mut toggle_edge_opt: Option<(u8, usize)> = None;
+
+        // Odczyt gabarytów i stanu aktywnej formatki przed rysowaniem paska
+        let active_info = self.panels.get(self.selected_idx).map(|loaded| {
+            let conv_opts = self.cfg.to_convert_options();
+            let passes = build_scx_passes(&loaded.program, &conv_opts);
+            let pass_idx = self.active_scx_pass.min(passes.len().saturating_sub(1));
+            let prog = &passes[pass_idx].scx_program;
+            let edges_on = [
+                loaded.program.edges.get(1) > 0.01,
+                loaded.program.edges.get(2) > 0.01,
+                loaded.program.edges.get(3) > 0.01,
+                loaded.program.edges.get(4) > 0.01,
+            ];
+            let cur_grain = if self.cfg.dxf_hide_grain_arrow {
+                GrainDirection::None
+            } else {
+                loaded.dxf_program.grain
+            };
+            (
+                prog.length,
+                prog.width,
+                prog.thickness,
+                edges_on,
+                loaded.edge_manual,
+                cur_grain,
+            )
+        });
+
+        egui::TopBottomPanel::bottom("drill_bottom_controls")
+            .exact_height(H_NEST_BAR)
             .frame(
                 Frame::NONE
                     .fill(BG_2)
-                    .stroke(Stroke::new(1.0_f32, LINE))
-                    .inner_margin(Margin::symmetric(8, 6)),
+                    .stroke(Stroke::new(1.0_f32, LINE_2))
+                    .inner_margin(Margin::symmetric(12, 10)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    if btn(
-                        ui,
-                        BtnSpec::new("tb_open_dir", "Otwórz folder STEP")
-                            .icon(Icon::Folder)
-                            .hint("Ctrl+O · wczytuje wszystkie pliki .step/.stp z folderu"),
-                    )
-                    .clicked()
-                    {
-                        self.open_step_folder_dialog();
-                    }
-                    if btn(
-                        ui,
-                        BtnSpec::new("tb_open_files", "Otwórz pliki STEP")
-                            .icon(Icon::File)
-                            .hint("Wybierz pojedyncze pliki .step/.stp · działa też Drag & Drop"),
-                    )
-                    .clicked()
-                    {
-                        self.open_step_files_dialog();
-                    }
-                    let csv_btn_lbl = if self.nesting.mode_active {
-                        "CSV pozycje (kol. 35+)"
-                    } else {
-                        "Wczytaj CSV obrzeży"
-                    };
-                    let csv_enabled = self.nesting.mode_active || has_panels;
-                    if btn(
-                        ui,
-                        BtnSpec::new("tb_csv", csv_btn_lbl)
-                            .icon(Icon::Csv)
-                            .enabled(csv_enabled)
-                            .disabled_reason("Najpierw wczytaj pliki STEP, aby przypisać obrzeża z CSV")
-                            .hint("Ctrl+L · dopasowuje obrzeża lub pozycje z pliku CSV"),
-                    )
-                    .clicked()
-                    {
-                        self.open_csv_edges_dialog();
-                    }
+                    ui.spacing_mut().item_spacing.x = 8.0_f32;
 
-                    ui.separator();
+                    // ── Lewa strona: Gabaryty + zestaw aktywnych ikon + kompaktowe obrzeża (bez grubości) ──
+                    if let Some((len, wid, thk, edges_on, edge_manual, cur_grain)) = active_info {
+                        // 1. Wielkość formatki (kompaktowy chip monospace)
+                        let dim_txt = format!(
+                            "{} × {} × {} mm",
+                            format_num(len),
+                            format_num(wid),
+                            format_num(thk)
+                        );
+                        let dim_g = ui.painter().layout_no_wrap(
+                            dim_txt,
+                            egui::FontId::monospace(FS_MD),
+                            TX,
+                        );
+                        let (dim_r, dim_resp) = ui.allocate_exact_size(
+                            Vec2::new(dim_g.size().x + 18.0, H_BAR_CTRL),
+                            egui::Sense::hover(),
+                        );
+                        if ui.is_rect_visible(dim_r) {
+                            let p = ui.painter();
+                            p.rect_filled(dim_r, 0.0_f32, BG_0);
+                            p.rect_stroke(
+                                dim_r,
+                                0.0_f32,
+                                Stroke::new(1.0_f32, LINE_2),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.galley(
+                                egui::pos2(
+                                    dim_r.center().x - dim_g.size().x * 0.5,
+                                    dim_r.center().y - dim_g.size().y * 0.5,
+                                ),
+                                dim_g,
+                                TX,
+                            );
+                        }
+                        if dim_resp.hovered() {
+                            ui_kit::set_hint(ctx, "Gabaryty aktywnej formatki: Długość × Szerokość × Grubość");
+                        }
 
-                    if btn(
-                        ui,
-                        BtnSpec::new("tb_recalc", "Przelicz")
-                            .icon(Icon::Refresh)
-                            .enabled(has_panels)
-                            .disabled_reason("Brak wczytanych formatek STEP do przeliczenia")
-                            .hint("F5 · ponownie przelicza geometrię B-Rep dla wszystkich formatek"),
-                    )
-                    .clicked()
-                    {
-                        self.redetect_all();
-                        let n = self.panels.len();
-                        let ops: usize = self
-                            .panels
-                            .iter()
-                            .map(|p| p.program.operations.len())
-                            .sum();
-                        self.set_status(format!("Przeliczono {n} formatek · {ops} operacji"));
-                    }
+                        // Separator 1×22
+                        let (s1, _) = ui.allocate_exact_size(Vec2::new(1.0, 22.0), egui::Sense::hover());
+                        ui.painter().rect_filled(s1, 0.0_f32, LINE_2);
 
-                    ui.separator();
+                        if !is_dxf {
+                            // 2. Zestaw aktywnych ikon widoku (X-Ray | Góra | Dół)
+                            let cur_vm = self.viewport.view_mode;
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0_f32;
+                                for (id_s, lbl, vm, key_h) in [
+                                    ("bb_vm_xray", "X-Ray", ViewMode::XRay, "Widok X-Ray (klawisz 1)"),
+                                    ("bb_vm_top", "Góra", ViewMode::TopF5, "Widok od góry F5 (klawisz 2)"),
+                                    ("bb_vm_bot", "Dół", ViewMode::BottomF6, "Widok od dołu F6 (klawisz 3)"),
+                                ] {
+                                    if btn(
+                                        ui,
+                                        BtnSpec::new(id_s, lbl)
+                                            .height(30.0)
+                                            .active(cur_vm == vm)
+                                            .hint(key_h),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.viewport.view_mode = vm;
+                                    }
+                                }
+                            });
 
-                    if btn(
-                        ui,
-                        BtnSpec::primary("tb_exp_both", "Eksportuj SCX + DXF")
-                            .icon(Icon::Export)
-                            .enabled(has_panels)
-                            .disabled_reason("Najpierw wczytaj pliki STEP")
-                            .hint("Ctrl+S · podgląd i zapis programów .scx oraz rysunków .dxf"),
-                    )
-                    .clicked()
-                    {
-                        self.open_export_modal(ExportModalKind::Both);
-                    }
+                            // Separator 1×22
+                            let (s2, _) = ui.allocate_exact_size(Vec2::new(1.0, 22.0), egui::Sense::hover());
+                            ui.painter().rect_filled(s2, 0.0_f32, LINE_2);
 
-                    if btn(
-                        ui,
-                        BtnSpec::new("tb_exp_scx", "Tylko SCX")
-                            .enabled(has_panels)
-                            .disabled_reason("Najpierw wczytaj pliki STEP")
-                            .hint("Podgląd i eksport wyłącznie programów .scx do folderu SCX"),
-                    )
-                    .clicked()
-                    {
-                        self.open_export_modal(ExportModalKind::ScxOnly);
-                    }
-                    if btn(
-                        ui,
-                        BtnSpec::new("tb_exp_dxf", "Tylko DXF")
-                            .enabled(has_panels)
-                            .disabled_reason("Najpierw wczytaj pliki STEP")
-                            .hint("Podgląd i eksport wyłącznie rysunków 2D .dxf do folderu DXF"),
-                    )
-                    .clicked()
-                    {
-                        self.open_export_modal(ExportModalKind::DxfOnly);
-                    }
+                            // 3. Kompaktowe przyciski obrzeża (WŁ/WYŁ bez podziału na grubość)
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0_f32;
+                                for (face, short_lbl, full_lbl, m_idx) in [
+                                    (1u8, "Dół", "F1 Dół", 0usize),
+                                    (2u8, "Góra", "F2 Góra", 1usize),
+                                    (3u8, "Lew", "F3 Lewo", 2usize),
+                                    (4u8, "Prw", "F4 Prawo", 3usize),
+                                ] {
+                                    let on = edges_on[m_idx];
+                                    let manual = edge_manual[m_idx];
+                                    let resp = btn(
+                                        ui,
+                                        BtnSpec::new(
+                                            match face {
+                                                1 => "bb_edge_1",
+                                                2 => "bb_edge_2",
+                                                3 => "bb_edge_3",
+                                                _ => "bb_edge_4",
+                                            },
+                                            short_lbl,
+                                        )
+                                        .height(30.0)
+                                        .min_width(44.0)
+                                        .active(on)
+                                        .hint(match face {
+                                            1 => "Obrzeże F1 (Dół) · klik: włącz / wyłącz",
+                                            2 => "Obrzeże F2 (Góra) · klik: włącz / wyłącz",
+                                            3 => "Obrzeże F3 (Lewo) · klik: włącz / wyłącz",
+                                            _ => "Obrzeże F4 (Prawo) · klik: włącz / wyłącz",
+                                        }),
+                                    );
+                                    if manual && ui.is_rect_visible(resp.rect) {
+                                        let dot_r = egui::Rect::from_center_size(
+                                            egui::pos2(resp.rect.right() - 5.0, resp.rect.top() + 5.0),
+                                            Vec2::splat(4.0),
+                                        );
+                                        ui.painter().rect_filled(dot_r, 0.0_f32, WARN);
+                                    }
+                                    if resp.hovered() {
+                                        self.hover_edge_from_inspector = Some(face);
+                                    }
+                                    if resp.clicked() {
+                                        toggle_edge_opt = Some((face, m_idx));
+                                    }
+                                    let _ = full_lbl;
+                                }
+                            });
+                        } else {
+                            // Opcje DXF (gdy aktywny Podgląd DXF)
+                            if btn(
+                                ui,
+                                BtnSpec::new("bb_dxf_depth", "Głęb. GW/GF")
+                                    .height(30.0)
+                                    .active(self.cfg.dxf_depth_layers)
+                                    .hint("Włącz / wyłącz podział warstw DXF wg głębokości (GW / GF)"),
+                            )
+                            .clicked()
+                            {
+                                self.cfg.dxf_depth_layers = !self.cfg.dxf_depth_layers;
+                                cfg_changed = true;
+                            }
+                            if btn(
+                                ui,
+                                BtnSpec::new("bb_dxf_bot", "Dół DASHED")
+                                    .height(30.0)
+                                    .active(self.cfg.dxf_include_bottom_ops)
+                                    .hint("Pokaż / ukryj operacje z dołu formatki linią przerywaną DASHED"),
+                            )
+                            .clicked()
+                            {
+                                self.cfg.dxf_include_bottom_ops = !self.cfg.dxf_include_bottom_ops;
+                                cfg_changed = true;
+                            }
 
-                    ui.separator();
+                            let (s2, _) = ui.allocate_exact_size(Vec2::new(1.0, 22.0), egui::Sense::hover());
+                            ui.painter().rect_filled(s2, 0.0_f32, LINE_2);
 
-                    let in_dxf = self.viewport.view_mode == ViewMode::Dxf2D;
-                    let in_nest = self.nesting.mode_active;
-                    if btn(
-                        ui,
-                        BtnSpec::new("tb_view_scx", "Widok Maszyny")
-                            .active(!in_dxf && !in_nest)
-                            .hint("Klawisze 1 / 2 / 3 · podgląd technologiczny 6-stronnej wiertarki"),
-                    )
-                    .clicked()
-                        && (in_dxf || in_nest)
-                    {
-                        self.nesting.mode_active = false;
-                        self.viewport.view_mode = ViewMode::XRay;
-                        if self.bottom_tab == BottomTab::DxfLayers {
-                            self.bottom_tab = BottomTab::Operations;
+                            // Ikony kierunku strzałki STRZALKA (X / Y / Brak)
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0_f32;
+                                for (id_s, ico, g_val, tip) in [
+                                    ("bb_dxf_gx", Icon::GrainX, GrainDirection::Length, "Strzałka kierunku wzdłuż X"),
+                                    ("bb_dxf_gy", Icon::GrainY, GrainDirection::Width, "Strzałka kierunku w poprzek Y"),
+                                    ("bb_dxf_gn", Icon::NoGrain, GrainDirection::None, "Brak strzałki kierunku"),
+                                ] {
+                                    if btn(
+                                        ui,
+                                        BtnSpec::new(id_s, "")
+                                            .icon(ico)
+                                            .height(30.0)
+                                            .min_width(30.0)
+                                            .active(cur_grain == g_val)
+                                            .hint(tip),
+                                    )
+                                    .clicked()
+                                    {
+                                        new_grain_opt = Some(g_val);
+                                    }
+                                }
+                            });
                         }
                     }
-                    if btn(
-                        ui,
-                        BtnSpec::new("tb_view_dxf", "Podgląd DXF")
-                            .active(in_dxf && !in_nest)
-                            .hint("Klawisz 4 · bezpośredni podgląd rysunku 2D DXF z warstwami"),
-                    )
-                    .clicked()
-                        && (!in_dxf || in_nest)
-                    {
-                        self.nesting.mode_active = false;
-                        self.viewport.view_mode = ViewMode::Dxf2D;
-                        if self.bottom_tab == BottomTab::Operations {
-                            self.bottom_tab = BottomTab::DxfLayers;
-                        }
-                    }
 
+                    // ── Prawa strona: Eksportuj SCX + DXF ▾ + Przelicz (jak w Nestingu) ──
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if draw_toolbar_nesting_toggle(
+                        ui.spacing_mut().item_spacing.x = 8.0_f32;
+
+                        if btn(
                             ui,
-                            self.nesting.mode_active,
-                            self.nesting.is_running,
+                            BtnSpec::new("bb_drill_recalc", "Przelicz")
+                                .icon(Icon::Refresh)
+                                .height(H_BAR_CTRL)
+                                .enabled(has_panels)
+                                .disabled_reason("Brak wczytanych formatek STEP do przeliczenia")
+                                .hint("F5 · ponownie przelicza geometrię B-Rep dla wszystkich formatek"),
                         )
                         .clicked()
                         {
-                            self.nesting.mode_active = !self.nesting.mode_active;
-                            if self.nesting.mode_active {
-                                self.set_status(
-                                    "Tryb Nesting 2D — wybierz formatki po lewej i uruchom rozkrój na dole",
-                                );
-                            } else {
-                                self.set_status("Powrót do trybu edycji pojedynczej formatki");
-                            }
+                            do_recalc = true;
                         }
 
-                        ui.add_space(10.0_f32);
+                        let exp_variant = if has_csv {
+                            BtnVariant::Violet
+                        } else {
+                            BtnVariant::Primary
+                        };
+                        let exp_hint = if has_csv {
+                            "Ctrl+S · eksport SCX + DXF z danymi zamówienia (CSV wczytany)"
+                        } else {
+                            "Ctrl+S · podgląd i zapis programów .scx oraz rysunków .dxf"
+                        };
 
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&self.active_folder_path)
-                                    .monospace()
-                                    .size(11.0_f32)
-                                    .color(TX_3),
-                            )
-                            .truncate(),
+                        let exp_resp = split_button(
+                            ui,
+                            "bb_drill_exp_split",
+                            BtnSpec::new("bb_drill_exp_main", "Eksportuj SCX + DXF")
+                                .variant(exp_variant)
+                                .icon(Icon::Export)
+                                .height(H_BAR_CTRL)
+                                .enabled(has_panels)
+                                .disabled_reason("Najpierw wczytaj pliki STEP")
+                                .hint(exp_hint),
+                            has_panels,
+                            |m| {
+                                if m.item(Some(Icon::Export), "Eksportuj SCX + DXF", "Ctrl+S", has_panels) {
+                                    export_kind = Some(ExportModalKind::Both);
+                                }
+                                if m.item(Some(Icon::Export), "Tylko SCX", "", has_panels) {
+                                    export_kind = Some(ExportModalKind::ScxOnly);
+                                }
+                                if m.item(Some(Icon::Export), "Tylko DXF", "", has_panels) {
+                                    export_kind = Some(ExportModalKind::DxfOnly);
+                                }
+                            },
                         );
+                        if exp_resp.clicked() && has_panels {
+                            export_kind = Some(ExportModalKind::Both);
+                        }
                     });
                 });
             });
+
+        if let Some((face, m_idx)) = toggle_edge_opt {
+            if let Some(panel) = self.panels.get_mut(self.selected_idx) {
+                let cur = panel.program.edges.get(face);
+                panel.program.edges.set(face, if cur > 0.01 { 0.0 } else { 1.0 });
+                panel.edge_manual[m_idx] = true;
+                self.selection = Some(Selection::Edge(face));
+            }
+        }
+        if let Some(ng) = new_grain_opt {
+            if ng != GrainDirection::None && self.cfg.dxf_hide_grain_arrow {
+                self.cfg.dxf_hide_grain_arrow = false;
+                cfg_changed = true;
+            }
+            if let Some(p) = self.panels.get_mut(self.selected_idx) {
+                p.set_dxf_grain(ng);
+            }
+        }
+        if cfg_changed {
+            self.save_config();
+        }
+        if do_recalc {
+            self.redetect_all();
+            let n = self.panels.len();
+            let ops: usize = self.panels.iter().map(|p| p.program.operations.len()).sum();
+            self.set_status(format!("Przeliczono {n} formatek · {ops} operacji"));
+        }
+        if let Some(kind) = export_kind {
+            self.open_export_modal(kind);
+        }
     }
 
     fn draw_statusbar(&mut self, ctx: &egui::Context) {
@@ -1290,7 +1954,11 @@ impl NanxingStudioApp {
             return;
         }
 
-        let left_w = self.left_panel_width.clamp(256.0, 480.0);
+        let left_w = if self.nesting.mode_active {
+            self.nest_left_panel_width.clamp(310.0, 520.0)
+        } else {
+            self.left_panel_width.clamp(310.0, 520.0)
+        };
         let panel_resp = egui::SidePanel::left("left_panel")
             .exact_width(left_w)
             .min_width(left_w)
@@ -1313,6 +1981,110 @@ impl NanxingStudioApp {
                         self.set_status(msg);
                     }
                     return;
+                }
+
+                // ── 3 zakładki (identyczny styl 34 px z animowanym podkreśleniem jak w Nestingu) ──
+                let is_dxf_mode = self.viewport.view_mode == ViewMode::Dxf2D;
+                let parts_lbl = format!("Formatki {}", self.panels.len());
+                let insp_cnt: usize = self
+                    .panels
+                    .get(self.selected_idx)
+                    .map(|loaded| {
+                        if is_dxf_mode {
+                            build_dxf_scene(&loaded.dxf_program, &self.cfg.to_dxf_options())
+                                .layers
+                                .len()
+                        } else {
+                            let conv_opts = self.cfg.to_convert_options();
+                            let passes = build_scx_passes(&loaded.program, &conv_opts);
+                            let pass_idx = self.active_scx_pass.min(passes.len().saturating_sub(1));
+                            let prog = &passes[pass_idx].scx_program;
+                            prog.operations.len() + prog.edges.active_count()
+                        }
+                    })
+                    .unwrap_or(0);
+                let insp_lbl = if insp_cnt > 0 {
+                    format!("Inspektor {insp_cnt}")
+                } else {
+                    "Inspektor".to_string()
+                };
+                let code_lbl = if is_dxf_mode { "Kod .dxf" } else { "Kod .scx" };
+
+                let (tabs_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(left_w, 34.0_f32), egui::Sense::hover());
+                ui.painter().rect_filled(tabs_rect, 0.0_f32, BG_2);
+                ui.painter().line_segment(
+                    [tabs_rect.left_bottom(), tabs_rect.right_bottom()],
+                    Stroke::new(1.0_f32, LINE),
+                );
+                let w_tab = (left_w / 3.0_f32).floor();
+                let r_parts = egui::Rect::from_min_size(tabs_rect.left_top(), Vec2::new(w_tab, 34.0));
+                let r_insp = egui::Rect::from_min_size(
+                    egui::pos2(tabs_rect.left() + w_tab, tabs_rect.top()),
+                    Vec2::new(w_tab, 34.0),
+                );
+                let r_code = egui::Rect::from_min_max(
+                    egui::pos2(tabs_rect.left() + w_tab * 2.0, tabs_rect.top()),
+                    tabs_rect.right_bottom(),
+                );
+                for (tab_id, tab_rect, lbl, tab_val) in [
+                    ("drill_tab_parts", r_parts, parts_lbl.as_str(), DrillLeftTab::Parts),
+                    ("drill_tab_insp", r_insp, insp_lbl.as_str(), DrillLeftTab::Inspector),
+                    ("drill_tab_code", r_code, code_lbl, DrillLeftTab::Code),
+                ] {
+                    let resp = ui.interact(tab_rect, egui::Id::new(tab_id), egui::Sense::click());
+                    let active = self.drill_left_tab == tab_val;
+                    if resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if !active {
+                            ui.painter().rect_filled(tab_rect, 0.0_f32, BG_3);
+                        }
+                    }
+                    ui.painter().text(
+                        tab_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        lbl,
+                        egui::FontId::proportional(FS_MD),
+                        if active {
+                            Color32::WHITE
+                        } else if resp.hovered() {
+                            TX
+                        } else {
+                            TX_2
+                        },
+                    );
+                    if resp.clicked() {
+                        self.drill_left_tab = tab_val;
+                    }
+                }
+                let (target_x, target_w) = match self.drill_left_tab {
+                    DrillLeftTab::Parts => (r_parts.left(), r_parts.width()),
+                    DrillLeftTab::Inspector => (r_insp.left(), r_insp.width()),
+                    DrillLeftTab::Code => (r_code.left(), r_code.width()),
+                };
+                let anim_x = ctx.animate_value_with_time(
+                    egui::Id::new("drill_left_tab_ul_x"),
+                    target_x,
+                    0.16,
+                );
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(anim_x + 1.0, tabs_rect.bottom() - 1.0),
+                        egui::pos2(anim_x + target_w - 1.0, tabs_rect.bottom() - 1.0),
+                    ],
+                    Stroke::new(2.2_f32, ACC_2),
+                );
+
+                match self.drill_left_tab {
+                    DrillLeftTab::Inspector => {
+                        self.draw_drill_inspector_or_code_in_left(ui, false);
+                        return;
+                    }
+                    DrillLeftTab::Code => {
+                        self.draw_drill_inspector_or_code_in_left(ui, true);
+                        return;
+                    }
+                    DrillLeftTab::Parts => {}
                 }
 
                 let q = self.search_query.trim().to_lowercase();
@@ -1343,33 +2115,6 @@ impl NanxingStudioApp {
                         empty_cnt
                     ),
                 );
-
-                Frame::NONE
-                    .fill(BG_1)
-                    .stroke(Stroke::new(1.0_f32, LINE))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_max_width(left_w - 20.0_f32);
-                        ui.horizontal(|ui| {
-                            let search_w = if self.search_query.is_empty() {
-                                ui.available_width()
-                            } else {
-                                (ui.available_width() - 24.0_f32).max(80.0_f32)
-                            };
-                            let s_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.search_query)
-                                    .hint_text("Szukaj formatki, ID… (Ctrl+F)")
-                                    .desired_width(search_w),
-                            );
-                            if self.focus_search_next {
-                                s_resp.request_focus();
-                                self.focus_search_next = false;
-                            }
-                            if !self.search_query.is_empty() && icon_btn(ui, "step_search_clr", Icon::Close, 20.0, false, true, Some("Wyczyść filtr")).clicked() {
-                                self.search_query.clear();
-                            }
-                        });
-                    });
 
                 let exportable = self.exportable_count();
                 let list_h = (ui.available_height() - 28.0).max(80.0);
@@ -1730,17 +2475,31 @@ impl NanxingStudioApp {
             });
 
         let lp_rect = panel_resp.response.rect;
-        draw_panel_resize_handle(
-            ctx,
-            "left_panel_resize_seam",
-            lp_rect.right(),
-            lp_rect.top(),
-            lp_rect.bottom(),
-            &mut self.left_panel_width,
-            288.0,
-            256.0..=480.0,
-            false,
-        );
+        if self.nesting.mode_active {
+            draw_panel_resize_handle(
+                ctx,
+                "left_panel_resize_seam",
+                lp_rect.right(),
+                lp_rect.top(),
+                lp_rect.bottom(),
+                &mut self.nest_left_panel_width,
+                360.0,
+                310.0..=520.0,
+                false,
+            );
+        } else {
+            draw_panel_resize_handle(
+                ctx,
+                "left_panel_resize_seam",
+                lp_rect.right(),
+                lp_rect.top(),
+                lp_rect.bottom(),
+                &mut self.left_panel_width,
+                360.0,
+                310.0..=520.0,
+                false,
+            );
+        }
 
         if let Some((p_idx, pos)) = self.left_panel_ppm {
             let mut open_pos = Some(pos);
@@ -1806,320 +2565,56 @@ impl NanxingStudioApp {
         }
     }
 
-    fn draw_right_panel(&mut self, ctx: &egui::Context) {
-        self.hover_edge_from_inspector = None;
-        self.hover_dxf_layer = None;
+    fn draw_drill_inspector_or_code_in_left(&mut self, ui: &mut egui::Ui, show_code: bool) {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let is_dxf_mode = self.viewport.view_mode == ViewMode::Dxf2D;
 
-        if self.nesting.mode_active {
-            return;
-        }
-        if !self.right_panel_open {
-            egui::SidePanel::right("right_panel_collapsed")
-                .exact_width(22.0)
-                .resizable(false)
-                .frame(Frame::NONE.fill(BG_2).stroke(Stroke::new(1.0_f32, LINE)))
-                .show(ctx, |ui| {
-                    ui.add_space(4.0);
-                    if icon_btn(
-                        ui,
-                        "expand_right_sidebar",
-                        Icon::ChevronLeft,
-                        20.0,
-                        false,
-                        true,
-                        Some("Rozwiń prawy inspektor"),
+        let Some(loaded) = self.panels.get(self.selected_idx).cloned() else {
+            Frame::NONE.inner_margin(Margin::same(16)).show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Wczytaj plik lub folder STEP, aby zobaczyć wykryte operacje, warstwy DXF oraz podgląd kodu.",
                     )
-                    .clicked()
-                    {
-                        self.right_panel_open = true;
-                    }
-                });
+                    .color(TX_3),
+                );
+            });
             return;
-        }
+        };
 
-        let right_w = self.right_panel_width.clamp(340.0, 560.0);
-        let panel_resp = egui::SidePanel::right("right_panel")
-            .exact_width(right_w)
-            .min_width(right_w)
-            .max_width(right_w)
-            .resizable(false)
-            .frame(Frame::NONE.fill(BG_1).stroke(Stroke::new(1.0_f32, LINE)))
-            .show(ctx, |ui| {
-                ui.set_width(right_w);
-                ui.set_max_width(right_w);
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let conv_opts = self.cfg.to_convert_options();
+        let passes = build_scx_passes(&loaded.program, &conv_opts);
+        let pass_idx = self.active_scx_pass.min(passes.len().saturating_sub(1));
+        let active_pass = &passes[pass_idx];
+        let prog = &active_pass.scx_program;
+        let active_scx_filename =
+            format!("{}{}.scx", loaded.file_stem, active_pass.file_suffix);
 
-                // ── KARTA 1: GABARYTY FORMATKI ──
-                if let Some(loaded) = self.panels.get(self.selected_idx).cloned() {
-                    let conv_opts = self.cfg.to_convert_options();
-                    let passes = build_scx_passes(&loaded.program, &conv_opts);
-                    let pass_idx = self.active_scx_pass.min(passes.len().saturating_sub(1));
-                    let active_pass = &passes[pass_idx];
-                    let prog = &active_pass.scx_program;
-                    let active_scx_filename =
-                        format!("{}{}.scx", loaded.file_stem, active_pass.file_suffix);
+        let active_edges_cnt = prog.edges.active_count();
+        let rows_total = prog.operations.len() + active_edges_cnt;
+        let dxf_opts_ins = self.cfg.to_dxf_options();
+        let dxf_scene_ins = build_dxf_scene(&loaded.dxf_program, &dxf_opts_ins);
 
-                    panel_header(ui, "GABARYTY FORMATKI", "");
-                    draw_full_width_dimensions_strip(
-                        ui,
-                        right_w,
-                        prog.length,
-                        prog.width,
-                        prog.thickness,
-                    );
-                    draw_h_line(ui);
+        let effective_tab = match (show_code, is_dxf_mode) {
+            (false, false) => BottomTab::Operations,
+            (false, true) => BottomTab::DxfLayers,
+            (true, false) => BottomTab::ProgramCode,
+            (true, true) => BottomTab::DxfCode,
+        };
 
-                    // ── KARTA 2: OBRZEŻA (w Widoku Maszyny) <-> OPCJE DXF (w Podglądzie DXF) ──
-                    if self.viewport.view_mode == ViewMode::Dxf2D {
-                        panel_header(ui, "OPCJE DXF", "");
-                        let mut cfg_changed = false;
-                        let mut new_grain_opt: Option<GrainDirection> = None;
-                        let cur_grain = if self.cfg.dxf_hide_grain_arrow {
-                            GrainDirection::None
-                        } else {
-                            self.panels[self.selected_idx].dxf_program.grain
-                        };
+        let body_h = (ui.available_height() - 26.0).max(160.0);
+        let mut pending_groove_tool_change: Option<(usize, bool)> = None;
+        let mut pending_open_mill_editor: Option<usize> = None;
+        let avail_w = ui.available_width();
 
-                        Frame::NONE
-                            .fill(BG_1)
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.columns(2, |cols| {
-                                    if draw_dxf_opt_toggle(
-                                        &mut cols[0],
-                                        "Warstwy głębokości",
-                                        "GW / GF",
-                                        self.cfg.dxf_depth_layers,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.cfg.dxf_depth_layers = !self.cfg.dxf_depth_layers;
-                                        cfg_changed = true;
-                                    }
-                                    if draw_dxf_opt_toggle(
-                                        &mut cols[1],
-                                        "Operacje z dołu",
-                                        "DASHED",
-                                        self.cfg.dxf_include_bottom_ops,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.cfg.dxf_include_bottom_ops =
-                                            !self.cfg.dxf_include_bottom_ops;
-                                        cfg_changed = true;
-                                    }
-                                });
-
-                                ui.add_space(6.0_f32);
-                                ui.label(
-                                    RichText::new("Strzałka kierunku (STRZALKA):")
-                                        .size(10.0_f32)
-                                        .color(TX_3),
-                                );
-                                ui.add_space(3.0_f32);
-                                ui.columns(3, |cols| {
-                                    for (ci, (g_val, g_lbl)) in [
-                                        (GrainDirection::Length, "Wzdłuż X"),
-                                        (GrainDirection::Width, "W poprzek Y"),
-                                        (GrainDirection::None, "Brak"),
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    {
-                                        let on = cur_grain == g_val;
-                                        let resp = draw_dxf_grain_btn(&mut cols[ci], g_lbl, on);
-                                        if resp.clicked() {
-                                            new_grain_opt = Some(g_val);
-                                        }
-                                    }
-                                });
-                            });
-
-                        if let Some(ng) = new_grain_opt {
-                            if ng != GrainDirection::None && self.cfg.dxf_hide_grain_arrow {
-                                self.cfg.dxf_hide_grain_arrow = false;
-                                cfg_changed = true;
-                            }
-                            if let Some(p) = self.panels.get_mut(self.selected_idx) {
-                                p.set_dxf_grain(ng);
-                            }
-                        }
-                        if cfg_changed {
-                            self.save_config();
-                        }
-                    } else {
-                        panel_header(ui, "OBRZEŻA", "F1..F4");
-                        Frame::NONE
-                            .fill(BG_1)
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                let faces = [
-                                    (1u8, "F1", "Dół", 0usize),
-                                    (2u8, "F2", "Góra", 1usize),
-                                    (3u8, "F3", "Lewo", 2usize),
-                                    (4u8, "F4", "Prawo", 3usize),
-                                ];
-                                let shift_held = ui.input(|i| i.modifiers.shift);
-                                ui.columns(4, |cols| {
-                                    for (i, (face, code_f, side_s, m_idx)) in
-                                        faces.into_iter().enumerate()
-                                    {
-                                        let col_ui = &mut cols[i];
-                                        let th =
-                                            self.panels[self.selected_idx].program.edges.get(face);
-                                        let edge_code = self.panels[self.selected_idx]
-                                            .program
-                                            .edges
-                                            .code_label(face);
-                                        let is_manual =
-                                            self.panels[self.selected_idx].edge_manual[m_idx];
-                                        let is_sel = self.selection == Some(Selection::Edge(face));
-
-                                        let fill = if is_sel { BG_SEL } else { BG_0 };
-                                        let stroke = if is_sel { ACC_2 } else { LINE_2 };
-                                        let resp = Frame::NONE
-                                            .fill(fill)
-                                            .stroke(Stroke::new(1.0_f32, stroke))
-                                            .inner_margin(Margin::symmetric(6, 5))
-                                            .show(col_ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        RichText::new(code_f)
-                                                            .monospace()
-                                                            .strong()
-                                                            .size(11.0_f32)
-                                                            .color(ACC_2),
-                                                    );
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            ui.label(
-                                                                RichText::new(side_s)
-                                                                    .size(9.5_f32)
-                                                                    .color(TX_3),
-                                                            );
-                                                        },
-                                                    );
-                                                });
-                                                ui.add_space(3.0_f32);
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        RichText::new(edge_code)
-                                                            .monospace()
-                                                            .size(11.0_f32)
-                                                            .color(if th > 0.01 { TX } else { TX_3 }),
-                                                    );
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            icon_widget(ui, Icon::Square, 7.0, if is_manual { WARN } else { ACC });
-                                                        },
-                                                    );
-                                                });
-                                            })
-                                            .response;
-
-                                        let interact = resp.interact(egui::Sense::click());
-                                        if interact.hovered() {
-                                            self.hover_edge_from_inspector = Some(face);
-                                        }
-                                        if interact.clicked() {
-                                            self.panels[self.selected_idx]
-                                                .program
-                                                .edges
-                                                .cycle_face_dir(face, !shift_held);
-                                            self.panels[self.selected_idx].edge_manual[m_idx] =
-                                                true;
-                                            self.selection = Some(Selection::Edge(face));
-                                        }
-                                    }
-                                });
-                                ui.add_space(5.0_f32);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(
-                                            "Klik — następny kod · Shift+klik — poprzedni. ",
-                                        )
-                                        .size(10.0_f32)
-                                        .color(TX_3),
-                                    );
-                                    icon_widget(ui, Icon::Warning, 10.0, WARN);
-                                    ui.label(
-                                        RichText::new(" ręczna korekta").size(10.0_f32).color(TX_3),
-                                    );
-                                });
-                            });
-                    }
-                    draw_h_line(ui);
-
-                    // ── KARTA 3 (ROSNĄCA): Tabela operacji | Warstwy DXF | Kod .scx | Kod .dxf ──
-                    let active_edges_cnt = prog.edges.active_count();
-                    let rows_total = prog.operations.len() + active_edges_cnt;
-                    let dxf_opts_ins = self.cfg.to_dxf_options();
-                    let dxf_scene_ins = build_dxf_scene(&loaded.dxf_program, &dxf_opts_ins);
-                    let dxf_layers_cnt = dxf_scene_ins.layers.len();
-
-                    Frame::NONE
-                        .fill(BG_2)
-                        .stroke(Stroke::new(1.0_f32, LINE))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                                if tab_button(
-                                    ui,
-                                    &format!("Operacje [{rows_total}]"),
-                                    self.bottom_tab == BottomTab::Operations,
-                                )
-                                .clicked()
-                                {
-                                    self.bottom_tab = BottomTab::Operations;
-                                }
-                                if tab_button(
-                                    ui,
-                                    &format!("Warstwy DXF [{dxf_layers_cnt}]"),
-                                    self.bottom_tab == BottomTab::DxfLayers,
-                                )
-                                .clicked()
-                                {
-                                    self.bottom_tab = BottomTab::DxfLayers;
-                                }
-                                if tab_button(
-                                    ui,
-                                    "Kod .scx",
-                                    self.bottom_tab == BottomTab::ProgramCode,
-                                )
-                                .clicked()
-                                {
-                                    self.bottom_tab = BottomTab::ProgramCode;
-                                }
-                                if tab_button(
-                                    ui,
-                                    "Kod .dxf",
-                                    self.bottom_tab == BottomTab::DxfCode,
-                                )
-                                .clicked()
-                                {
-                                    self.bottom_tab = BottomTab::DxfCode;
-                                }
-                            });
-                        });
-
-                    let body_h = (ui.available_height() - 26.0).max(160.0);
-                    let mut pending_groove_tool_change: Option<(usize, bool)> = None;
-                    let mut pending_open_mill_editor: Option<usize> = None;
-
-                    match self.bottom_tab {
-                        BottomTab::Operations => {
-                            // Stałe szerokości kolumn tabeli (suma 376 px + margines paska przewijania)
-                            const W_NO: f32 = 42.0;
-                            const W_OP: f32 = 112.0;
-                            const W_XY: f32 = 68.0;
-                            const W_PM: f32 = 152.0;
+        match effective_tab {
+            BottomTab::Operations => {
+                // Szerokości kolumn dopasowane do lewego panelu (domyślnie 360 px)
+                let w_no: f32 = 34.0;
+                let w_op: f32 = 96.0;
+                let w_xy: f32 = 58.0;
+                let w_pm: f32 = (avail_w - w_no - w_op - w_xy - 36.0).max(108.0);
+                #[allow(non_snake_case)]
+                let (W_NO, W_OP, W_XY, W_PM) = (w_no, w_op, w_xy, w_pm);
 
                             // Przypięty nagłówek kolumn
                             Frame::NONE
@@ -2906,31 +3401,6 @@ impl NanxingStudioApp {
                                 .color(TX_3),
                             );
                         });
-                } else {
-                    panel_header(ui, "INSPEKTOR FORMATKI", "brak danych");
-                    Frame::NONE.inner_margin(Margin::same(16)).show(ui, |ui| {
-                        ui.label(
-                            RichText::new(
-                                "Wczytaj plik lub folder STEP, aby zobaczyć wymiary, wykryte operacje oraz podgląd kodu .scx.",
-                            )
-                            .color(TX_3),
-                        );
-                    });
-                }
-            });
-
-        let rp_rect = panel_resp.response.rect;
-        draw_panel_resize_handle(
-            ctx,
-            "right_panel_resize_seam",
-            rp_rect.left(),
-            rp_rect.top(),
-            rp_rect.bottom(),
-            &mut self.right_panel_width,
-            400.0,
-            340.0..=560.0,
-            true,
-        );
     }
 
     fn draw_center_panel(&mut self, ctx: &egui::Context) {
@@ -2964,76 +3434,176 @@ impl NanxingStudioApp {
                     None
                 };
 
-                // Dolna interaktywna legenda (#legend) — pozycje dodawane jedna za drugą z automatycznym zawijaniem do kolejnej linii
+                // Wąska, jednolinijkowa legenda (kwadraciki z kolorami) nad dolnym paskiem — przewijana myszką w poziomie
                 let mut legend_hover_dxf_layer: Option<String> = None;
                 egui::TopBottomPanel::bottom("viewport_legend")
+                    .exact_height(26.0_f32)
                     .frame(
                         Frame::NONE
                             .fill(BG_1)
                             .stroke(Stroke::new(1.0_f32, LINE))
-                            .inner_margin(Margin::symmetric(12, 6)),
+                            .inner_margin(Margin::symmetric(10, 0)),
                     )
                     .show_inside(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(12.0, 5.0);
-                            if let Some(ref dxf_scene) = dxf_scene_opt {
-                                ui.label(RichText::new("WARSTWY DXF").small().color(ACC_2));
-                                for (li, lyr) in dxf_scene.layers.iter().enumerate() {
-                                    let [r, g, b] = aci_to_rgb(lyr.color_aci);
-                                    let col = Color32::from_rgb(r, g, b);
-                                    let visible = self.viewport.is_dxf_layer_visible(&lyr.name);
-                                    let short_lbl = short_dxf_layer_legend_name(&lyr.name);
-                                    let resp = draw_legend_chip(
-                                        ui,
-                                        ("dxf_leg_item", li),
-                                        col,
-                                        &short_lbl,
-                                        visible,
-                                        true,
-                                    );
-                                    if resp.hovered() {
-                                        legend_hover_dxf_layer = Some(lyr.name.clone());
-                                    }
-                                    if resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(format!(
-                                            "Warstwa DXF: {} (ACI {}) — kliknij, aby pokazać/ukryć",
-                                            lyr.name, lyr.color_aci
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.viewport.toggle_dxf_layer(&lyr.name);
-                                    }
-                                }
-                            } else {
-                                ui.label(RichText::new("LEGENDA").small().color(TX_3));
-                                for (ki, kind) in LayerKind::ALL.into_iter().enumerate() {
-                                    let visible = self.viewport.is_layer_visible(kind);
-                                    let resp = draw_legend_chip(
-                                        ui,
-                                        ("cad_leg_item", ki),
-                                        kind.color(),
-                                        kind.full_name(),
-                                        visible,
-                                        false,
-                                    );
-                                    if resp
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text("Klik: pokaż / ukryj warstwę")
-                                        .clicked()
-                                    {
-                                        self.viewport.toggle_layer(kind);
-                                    }
-                                }
+                        let leg_rect = ui.max_rect();
+                        let wheel_y = if ui.rect_contains_pointer(leg_rect) {
+                            ui.input(|i| i.smooth_scroll_delta.y)
+                        } else {
+                            0.0
+                        };
+                        let scroll_id = ui.make_persistent_id("viewport_legend_hscroll");
+                        let mut scroll_offset_x = ctx
+                            .data_mut(|d| d.get_temp::<f32>(scroll_id.with("ox")).unwrap_or(0.0));
+                        if wheel_y.abs() > 0.1 {
+                            scroll_offset_x = (scroll_offset_x - wheel_y).max(0.0);
+                        }
 
-                                ui.separator();
-                                icon_widget(ui, Icon::Dot, 11.0, COL_VDRILL);
-                                ui.label(RichText::new("Góra").size(10.5_f32).color(COL_VDRILL));
-                                icon_widget(ui, Icon::Circle, 11.0, COL_VDRILL);
-                                ui.label(RichText::new("Dół").size(10.5_f32).color(COL_VDRILL));
-                                icon_widget(ui, Icon::Dot, 11.0, COL_VDRILL_THRU);
-                                ui.label(RichText::new("Przelot").size(10.5_f32).color(COL_VDRILL_THRU));
-                            }
+                        let out = ScrollArea::horizontal()
+                            .id_salt(scroll_id)
+                            .horizontal_scroll_offset(scroll_offset_x)
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .drag_to_scroll(true)
+                            .show(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 12.0_f32;
+                                    if let Some(ref dxf_scene) = dxf_scene_opt {
+                                        for (li, lyr) in dxf_scene.layers.iter().enumerate() {
+                                            let [r, g, b] = aci_to_rgb(lyr.color_aci);
+                                            let col = Color32::from_rgb(r, g, b);
+                                            let visible =
+                                                self.viewport.is_dxf_layer_visible(&lyr.name);
+                                            let short_lbl =
+                                                short_dxf_layer_legend_name(&lyr.name);
+                                            let resp = draw_legend_chip(
+                                                ui,
+                                                ("dxf_leg_item", li),
+                                                col,
+                                                &short_lbl,
+                                                visible,
+                                                true,
+                                            );
+                                            if resp.hovered() {
+                                                legend_hover_dxf_layer = Some(lyr.name.clone());
+                                                ui_kit::set_hint(
+                                                    ctx,
+                                                    format!(
+                                                        "Warstwa DXF: {} (ACI {}) · klik: pokaż / ukryj · przeciągnij/kółko: przewiń legendę",
+                                                        lyr.name, lyr.color_aci
+                                                    ),
+                                                );
+                                            }
+                                            if resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                self.viewport.toggle_dxf_layer(&lyr.name);
+                                            }
+                                        }
+                                    } else {
+                                        // Wyświetlaj w legendzie WYŁĄCZNIE typy operacji/warstw faktycznie obecne na formatce
+                                        let conv_opts_leg = self.cfg.to_convert_options();
+                                        let mut present_layers = [false; 7];
+                                        let mut has_vdrill_top = false;
+                                        let mut has_vdrill_bot = false;
+                                        let mut has_vdrill_thru = false;
+
+                                        if let Some(loaded) = self.panels.get(self.selected_idx) {
+                                            let passes_leg = build_scx_passes(&loaded.program, &conv_opts_leg);
+                                            let pass_i = self
+                                                .active_scx_pass
+                                                .min(passes_leg.len().saturating_sub(1));
+                                            let prog_leg = &passes_leg[pass_i].scx_program;
+                                            for op in &prog_leg.operations {
+                                                let k = LayerKind::of_op(op);
+                                                if let Some(idx) = LayerKind::ALL.iter().position(|&x| x == k) {
+                                                    present_layers[idx] = true;
+                                                }
+                                                if let Operation::VerticalDrill {
+                                                    face, is_through, ..
+                                                } = op
+                                                {
+                                                    if *is_through {
+                                                        has_vdrill_thru = true;
+                                                    } else if *face == 6 {
+                                                        has_vdrill_bot = true;
+                                                    } else {
+                                                        has_vdrill_top = true;
+                                                    }
+                                                }
+                                            }
+                                            if prog_leg.edges.active_count() > 0 {
+                                                if let Some(idx) =
+                                                    LayerKind::ALL.iter().position(|&x| x == LayerKind::Edge)
+                                                {
+                                                    present_layers[idx] = true;
+                                                }
+                                            }
+                                        }
+
+                                        let mut any_shown = false;
+                                        for (ki, kind) in LayerKind::ALL.into_iter().enumerate() {
+                                            if !present_layers[ki] {
+                                                continue;
+                                            }
+                                            any_shown = true;
+                                            let visible = self.viewport.is_layer_visible(kind);
+                                            let resp = draw_legend_chip(
+                                                ui,
+                                                ("cad_leg_item", ki),
+                                                kind.color(),
+                                                kind.full_name(),
+                                                visible,
+                                                false,
+                                            );
+                                            if resp.hovered() {
+                                                ui_kit::set_hint(
+                                                    ctx,
+                                                    "Klik: pokaż / ukryj warstwę · przeciągnij lub użyj kółka, aby przewinąć legendę",
+                                                );
+                                            }
+                                            if resp
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                self.viewport.toggle_layer(kind);
+                                            }
+                                        }
+
+                                        if has_vdrill_top || has_vdrill_thru || has_vdrill_bot {
+                                            if any_shown {
+                                                let (sep_l, _) = ui.allocate_exact_size(
+                                                    Vec2::new(1.0, 14.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(sep_l, 0.0_f32, LINE_2);
+                                            }
+                                            if has_vdrill_top {
+                                                icon_widget(ui, Icon::Square, 8.5, COL_VDRILL);
+                                                ui.label(RichText::new("Góra").size(10.5_f32).color(TX_2));
+                                            }
+                                            if has_vdrill_thru {
+                                                icon_widget(ui, Icon::Square, 8.5, COL_VDRILL_THRU);
+                                                ui.label(RichText::new("Przelot").size(10.5_f32).color(TX_2));
+                                            }
+                                            if has_vdrill_bot {
+                                                icon_widget(ui, Icon::Circle, 9.5, COL_VDRILL);
+                                                ui.label(RichText::new("Dół").size(10.5_f32).color(TX_2));
+                                            }
+                                        } else if !any_shown {
+                                            ui.label(
+                                                RichText::new("Brak operacji na formatce")
+                                                    .size(10.5_f32)
+                                                    .color(TX_3),
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+                        let max_ox = (out.content_size.x - out.inner_rect.width()).max(0.0);
+                        ctx.data_mut(|d| {
+                            d.insert_temp(scroll_id.with("ox"), out.state.offset.x.clamp(0.0, max_ox));
                         });
                     });
 

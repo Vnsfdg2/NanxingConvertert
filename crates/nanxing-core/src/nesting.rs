@@ -36,10 +36,52 @@ use crate::dxf_reader::{
 };
 use crate::dxf_writer::{
     ACI_GABARYT, DxfEntity, DxfExportOptions, DxfLayerDef, DxfScene, DxfVertex, build_dxf_scene,
-    serialize_dxf_scene, tessellate_dxf_polyline, transform_dxf_entity_ex,
+    serialize_dxf_scene, sync_scene_grain_arrow, tessellate_dxf_polyline, transform_dxf_entity_ex,
 };
 use crate::model::{GrainDirection, Operation};
+use crate::rect_nesting::{is_rect_pass_eligible, pack_rectangular_sheet_with_demands};
 use crate::stock_sheets::StockSheetEntry;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NestEngineMode {
+    /// Silnik wielokątny `sparrow + jagua-rs` (najlepszy do kształtów nieregularnych, skosów, łuków, otworów ram)
+    Sparrow,
+    /// Szybki silnik prostokątny `MaxRects` (maksymalne upakowanie prostokątów i duże resztki)
+    MaxRects,
+    /// Szybki silnik gilotynowy preferujący pełne cięcia wzdłuż osi `X`
+    GuillotineX,
+    /// Szybki silnik gilotynowy preferujący pełne cięcia wzdłuż osi `Y`
+    GuillotineY,
+}
+
+impl NestEngineMode {
+    pub fn as_ini_str(self) -> &'static str {
+        match self {
+            Self::Sparrow => "sparrow",
+            Self::MaxRects => "maxrects",
+            Self::GuillotineX => "guillotine_x",
+            Self::GuillotineY => "guillotine_y",
+        }
+    }
+
+    pub fn from_ini_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "maxrects" | "rect" | "prostokaty" => Self::MaxRects,
+            "guillotine_y" | "gilotyna_y" => Self::GuillotineY,
+            "guillotine_x" | "guillotine" | "gilotyna" => Self::GuillotineX,
+            _ => Self::Sparrow,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sparrow => "Kształty",
+            Self::MaxRects => "Prostokąty",
+            Self::GuillotineX => "Gilotyna X",
+            Self::GuillotineY => "Gilotyna Y",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NestRotationMode {
@@ -88,6 +130,7 @@ pub struct NestConfig {
     pub sheet_width: f64,
     pub trim_mm: f64,
     pub kerf_mm: f64,
+    pub engine_mode: NestEngineMode,
     pub rotation_mode: NestRotationMode,
     pub time_limit_secs: u64,
     pub group_by_material: bool,
@@ -119,6 +162,7 @@ impl Default for NestConfig {
             sheet_width: 2070.0,
             trim_mm: 10.0,
             kerf_mm: 12.0,
+            engine_mode: NestEngineMode::Sparrow,
             rotation_mode: NestRotationMode::RespectGrain,
             time_limit_secs: 15,
             group_by_material: true,
@@ -158,6 +202,8 @@ pub struct NestInputPart {
     pub has_asymmetric_ops: bool,
     /// `None` = dziedzicz z globalnego `NestConfig::allow_mirror`, `Some(b)` = wymuszenie per formatka.
     pub mirror_override: Option<bool>,
+    /// `None` = domyślnie wynika ze słoja i trybu obrotu; `Some(true)` = zezwól na obrót 90°; `Some(false)` = zablokuj obrót 90°.
+    pub rotation_90_override: Option<bool>,
     pub scene: DxfScene,
 }
 
@@ -173,7 +219,9 @@ impl NestInputPart {
         if let Some(g) = grain_override {
             panel_copy.grain = g;
         }
-        let mut scene = build_dxf_scene(&panel_copy, dxf_opts);
+        let mut arrow_opts = dxf_opts.clone();
+        arrow_opts.hide_grain_arrow = false;
+        let mut scene = build_dxf_scene(&panel_copy, &arrow_opts);
         let lyr_kon = if dxf_opts.layer_rozkroj.trim().is_empty() {
             "KONTUR"
         } else {
@@ -267,6 +315,7 @@ impl NestInputPart {
             has_slanted_edge: has_slanted,
             has_asymmetric_ops,
             mirror_override: None,
+            rotation_90_override: None,
             scene,
         }
     }
@@ -303,6 +352,7 @@ impl NestInputPart {
         let has_slanted = detect_slanted_edges(&imp.outer_contour);
         let has_asym = imp.has_asymmetric_ops || detect_asymmetric_ops(&imp.scene.entities);
         let grain = grain_override.unwrap_or(imp.detected_grain);
+        sync_scene_grain_arrow(&mut imp.scene, grain, &DxfExportOptions::default());
 
         Ok(Self {
             part_id,
@@ -320,6 +370,7 @@ impl NestInputPart {
             has_slanted_edge: has_slanted,
             has_asymmetric_ops: has_asym,
             mirror_override: None,
+            rotation_90_override: None,
             scene: imp.scene,
         })
     }
@@ -748,6 +799,61 @@ pub fn repack_single_sheet(
         }
     }
 
+    // Szybki tryb prostokątny / gilotynowy dla pojedynczej płyty (jeśli wszystkie elementy kwalifikują się do przebiegu prostokątnego)
+    if cfg.engine_mode != NestEngineMode::Sparrow
+        && cand_counts
+            .keys()
+            .all(|pid| parts_map.get(pid).is_some_and(|p| is_rect_pass_eligible(p, cfg)))
+        && frozen_instances
+            .iter()
+            .all(|f| parts_map.get(&f.part_id).is_some_and(|p| is_rect_pass_eligible(p, cfg)))
+    {
+        let fit_parts: Vec<NestInputPart> = cand_counts
+            .keys()
+            .filter_map(|pid| parts_map.get(pid).cloned())
+            .collect();
+        let mut demands: HashMap<u64, usize> = cand_counts.iter().map(|(&k, &v)| (k, v)).collect();
+        let mut counters: HashMap<u64, usize> = HashMap::new();
+        if let Some(mut sheet) = pack_rectangular_sheet_with_demands(
+            sheet_index,
+            material_group,
+            cfg.sheet_length,
+            cfg.sheet_width,
+            None,
+            frozen_instances,
+            &fit_parts,
+            &mut demands,
+            &mut counters,
+            cfg,
+        ) {
+            if cfg.detect_remnants {
+                detect_sheet_remnants_single(
+                    &mut sheet,
+                    cfg.kerf_mm,
+                    cfg.min_remnant_dim_mm,
+                    format!("R{:02}", cfg.base_remnant_seq + sheet_index as u32),
+                );
+            }
+            let mut placed_cand_counts: HashMap<u64, usize> = HashMap::new();
+            for inst in &sheet.placed {
+                if !inst.frozen {
+                    *placed_cand_counts.entry(inst.part_id).or_insert(0) += 1;
+                }
+            }
+            let mut leftover = Vec::new();
+            for &pid in candidate_part_ids {
+                if let Some(cnt) = placed_cand_counts.get_mut(&pid) {
+                    if *cnt > 0 {
+                        *cnt -= 1;
+                        continue;
+                    }
+                }
+                leftover.push(pid);
+            }
+            return Ok((sheet, leftover));
+        }
+    }
+
     // Przypadek 1: brak zamrożonych formatek -> użyj pełnego silnika sparrow + Blok A i weź 1. płytę
     if frozen_instances.is_empty() {
         if cand_counts.is_empty() {
@@ -1099,15 +1205,12 @@ pub struct ManualDragCollider {
 }
 
 impl ManualDragCollider {
-    pub fn new(
+    fn build_layout_and_importer(
         sheet: &NestedSheet,
-        drag_inst_idx: usize,
+        skip_inst_idx: Option<usize>,
         parts_map: &HashMap<u64, NestInputPart>,
         kerf_mm: f64,
-    ) -> Result<Self> {
-        let Some(drag_inst) = sheet.placed.get(drag_inst_idx) else {
-            bail!("Nieprawidłowy indeks przesuwanej formatki");
-        };
+    ) -> Result<(Layout, Importer, NestConfig, f64, f64)> {
         let usable_len = (sheet.sheet_length - 2.0 * sheet.trim_mm.max(0.0)).max(10.0);
         let usable_wid = (sheet.sheet_width - 2.0 * sheet.trim_mm.max(0.0)).max(10.0);
 
@@ -1178,7 +1281,7 @@ impl ManualDragCollider {
         // Wstaw wszystkie pozostałe formatki na tej płycie jako twarde przeszkody w `jagua-rs`
         const OBS_BASE: u64 = 9_200_000_000;
         for (idx, other) in sheet.placed.iter().enumerate() {
-            if idx == drag_inst_idx {
+            if skip_inst_idx == Some(idx) {
                 continue;
             }
             let obs_id = OBS_BASE + idx as u64;
@@ -1228,6 +1331,21 @@ impl ManualDragCollider {
             }
         }
 
+        Ok((layout, item_importer, dummy_cfg, shift_x, shift_y))
+    }
+
+    pub fn new(
+        sheet: &NestedSheet,
+        drag_inst_idx: usize,
+        parts_map: &HashMap<u64, NestInputPart>,
+        kerf_mm: f64,
+    ) -> Result<Self> {
+        let Some(drag_inst) = sheet.placed.get(drag_inst_idx) else {
+            bail!("Nieprawidłowy indeks przesuwanej formatki");
+        };
+        let (layout, item_importer, dummy_cfg, shift_x, shift_y) =
+            Self::build_layout_and_importer(sheet, Some(drag_inst_idx), parts_map, kerf_mm)?;
+
         // Zaimportuj przesuwaną formatkę
         let (drag_item, local_contour) = if let Some(part) = parts_map.get(&drag_inst.part_id) {
             let ext = build_ext_item_for_part(drag_inst.part_id, part, &dummy_cfg);
@@ -1272,6 +1390,94 @@ impl ManualDragCollider {
             shift_x,
             shift_y,
         })
+    }
+
+    /// Tworzy kolider `jagua-rs` do ręcznego wstawiania nowej formatki ze `Schowka` na istniejącą płytę
+    /// (wszystkie obecne formatki na płycie są twardymi przeszkodami).
+    pub fn for_new_part(
+        sheet: &NestedSheet,
+        part: &NestInputPart,
+        parts_map: &HashMap<u64, NestInputPart>,
+        kerf_mm: f64,
+    ) -> Result<Self> {
+        let (layout, item_importer, dummy_cfg, shift_x, shift_y) =
+            Self::build_layout_and_importer(sheet, None, parts_map, kerf_mm)?;
+
+        let ext = build_ext_item_for_part(part.part_id, part, &dummy_cfg);
+        let drag_item = match item_importer.import_item(&ext, 800_001) {
+            Ok(it) => it,
+            Err(_) => {
+                let fb = build_bbox_fallback_ext_item(part.part_id, part, &dummy_cfg);
+                item_importer.import_item(&fb, 800_001)?
+            }
+        };
+
+        Ok(Self {
+            layout,
+            drag_item,
+            local_contour: part.outer_contour.clone(),
+            shift_x,
+            shift_y,
+        })
+    }
+
+    /// Buduje tymczasową instancję nowej formatki wycentrowanej w punkcie `center_mm`.
+    pub fn build_instance_centered_at(
+        &self,
+        part: &NestInputPart,
+        copy_index: usize,
+        center_mm: (f64, f64),
+        rotation_deg: f64,
+    ) -> NestedPartInstance {
+        let rot_deg = rotation_deg.rem_euclid(360.0);
+        let rot_rad = rot_deg.to_radians();
+        let raw_rot: Vec<[f64; 2]> = self
+            .local_contour
+            .iter()
+            .map(|&p| transform_pt(p, false, rot_rad, 0.0, 0.0))
+            .collect();
+        let (min_x, min_y, max_x, max_y) = poly_bbox(&raw_rot);
+        let local_c = polygon_visual_center(&raw_rot, min_x, min_y, max_x, max_y);
+        let tx = center_mm.0 - local_c[0];
+        let ty = center_mm.1 - local_c[1];
+
+        let mut inst = NestedPartInstance {
+            part_id: part.part_id,
+            copy_index,
+            name: part.name.clone(),
+            reflected: false,
+            rotation_deg: rot_deg,
+            tx,
+            ty,
+            transformed_contour: Vec::new(),
+            label_center: [center_mm.0, center_mm.1],
+            bbox_w: (max_x - min_x).max(1.0),
+            bbox_h: (max_y - min_y).max(1.0),
+            area_mm2: part.area_mm2,
+            paired_slant: false,
+            inside_frame: false,
+            frozen: false,
+        };
+        self.apply_pose_to_instance(&mut inst, tx, ty, rot_deg);
+        inst
+    }
+
+    /// Swobodny obrót `+90°` CCW wokół środka formatki bez sprawdzania kolizji (dla trybu ducha z `Ctrl` oraz wklejania ze `Schowka`).
+    pub fn rotate_90_ccw_unconstrained(&self, inst: &NestedPartInstance) -> (f64, f64, f64) {
+        let new_rot = (inst.rotation_deg + 90.0).rem_euclid(360.0);
+        let cx = inst.label_center[0];
+        let cy = inst.label_center[1];
+        let old_rad = inst.rotation_deg.to_radians();
+        let local_center_unrot = inv_transform_pt(
+            inst.label_center,
+            inst.reflected,
+            old_rad,
+            inst.tx,
+            inst.ty,
+        );
+        let new_rad = new_rot.to_radians();
+        let rotated_local = transform_pt(local_center_unrot, inst.reflected, new_rad, 0.0, 0.0);
+        (cx - rotated_local[0], cy - rotated_local[1], new_rot)
     }
 
     /// Sprawdza w ułamku milisekundy w `jagua-rs` (`CDEngine`), czy podana pozycja koliduje
@@ -1539,6 +1745,150 @@ fn pack_material_group<F: FnMut(NestResult)>(
             .entry(fp.sheet_index)
             .or_default()
             .push(fp.clone());
+    }
+
+    // 1c. Szybki tryb prostokątny (`Prostokąty` / `Gilotyna`): pakuje prostokątne formatki
+    // (a w trybie `Prostokąty` z `pair_slanted_parts` także sparowane i niesparowane trójkąty/trapezy)
+    // w ułamku sekundy; pozostałe formatki kształtowe zostawia silnikowi `sparrow` poniżej.
+    if cfg.engine_mode != NestEngineMode::Sparrow
+        && fit_parts
+            .iter()
+            .any(|p| is_rect_pass_eligible(p, cfg) && part_demands.get(&p.part_id).copied().unwrap_or(0) > 0)
+    {
+        // a) Płyty z zamrożonymi formatkami
+        let rect_frozen_keys: Vec<usize> = frozen_by_sheet
+            .iter()
+            .filter(|(_, list)| {
+                list.iter().all(|fp| {
+                    parts_map
+                        .get(&fp.instance.part_id)
+                        .is_some_and(|p| is_rect_pass_eligible(p, cfg))
+                })
+            })
+            .map(|(&k, _)| k)
+            .collect();
+        for key in rect_frozen_keys {
+            if cancel_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(flist) = frozen_by_sheet.remove(&key) {
+                let frozen_insts: Vec<NestedPartInstance> =
+                    flist.into_iter().map(|fp| fp.instance).collect();
+                if let Some(sheet) = pack_rectangular_sheet_with_demands(
+                    completed_sheets.len(),
+                    group_name,
+                    cfg.sheet_length,
+                    cfg.sheet_width,
+                    None,
+                    &frozen_insts,
+                    &fit_parts,
+                    &mut part_demands,
+                    copy_counters,
+                    cfg,
+                ) {
+                    completed_sheets.push(sheet);
+                    let prog = finalize_nest_result(
+                        completed_sheets.clone(),
+                        unplaced.clone(),
+                        start_instant.elapsed().as_secs_f64(),
+                        format!(
+                            "{} · Płyta {} (zamrożone)",
+                            cfg.engine_mode.label(),
+                            completed_sheets.len()
+                        ),
+                        false,
+                    );
+                    on_progress(prog);
+                }
+            }
+        }
+
+        // b) Zaznaczone prostokątne arkusze/resztki z zakładki `Arkusze`
+        let mut unused_stock: Vec<StockSheetEntry> = Vec::with_capacity(avail_stock.len());
+        for st in avail_stock.drain(..) {
+            let has_rect_demand = fit_parts
+                .iter()
+                .any(|p| is_rect_pass_eligible(p, cfg) && part_demands.get(&p.part_id).copied().unwrap_or(0) > 0);
+            if !st.is_rectangular || !has_rect_demand || cancel_flag.load(Ordering::Relaxed) {
+                unused_stock.push(st);
+                continue;
+            }
+            if let Some(sheet) = pack_rectangular_sheet_with_demands(
+                completed_sheets.len(),
+                group_name,
+                st.length,
+                st.width,
+                Some(&st),
+                &[],
+                &fit_parts,
+                &mut part_demands,
+                copy_counters,
+                cfg,
+            ) {
+                completed_sheets.push(sheet);
+                let prog = finalize_nest_result(
+                    completed_sheets.clone(),
+                    unplaced.clone(),
+                    start_instant.elapsed().as_secs_f64(),
+                    format!(
+                        "{} · Arkusz {} ({})",
+                        cfg.engine_mode.label(),
+                        completed_sheets.len(),
+                        st.name
+                    ),
+                    false,
+                );
+                on_progress(prog);
+            } else {
+                unused_stock.push(st);
+            }
+        }
+        *avail_stock = unused_stock;
+
+        // c) Standardowe płyty bazowe dla wszystkich pozostałych formatek prostokątnych
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            let any_rect_left = fit_parts
+                .iter()
+                .any(|p| is_rect_pass_eligible(p, cfg) && part_demands.get(&p.part_id).copied().unwrap_or(0) > 0);
+            if !any_rect_left {
+                break;
+            }
+            let before_sum: usize = part_demands.values().sum();
+            let Some(sheet) = pack_rectangular_sheet_with_demands(
+                completed_sheets.len(),
+                group_name,
+                cfg.sheet_length,
+                cfg.sheet_width,
+                None,
+                &[],
+                &fit_parts,
+                &mut part_demands,
+                copy_counters,
+                cfg,
+            ) else {
+                break;
+            };
+            let after_sum: usize = part_demands.values().sum();
+            completed_sheets.push(sheet);
+            let prog = finalize_nest_result(
+                completed_sheets.clone(),
+                unplaced.clone(),
+                start_instant.elapsed().as_secs_f64(),
+                format!(
+                    "{} · Płyta {}",
+                    cfg.engine_mode.label(),
+                    completed_sheets.len()
+                ),
+                false,
+            );
+            on_progress(prog);
+            if after_sum >= before_sum {
+                break;
+            }
+        }
     }
 
     // 2. Zbudowanie jednostek kompozytowych (Blok A: Wypełnianie otworów w ramach + Parowanie skosów)
@@ -2496,6 +2846,19 @@ fn resolve_child_rotation_in_frame(
     frame_base_deg: f32,
     rot_mode: NestRotationMode,
 ) -> ExtRotation {
+    if let Some(allow_90) = child.rotation_90_override {
+        return if allow_90 {
+            ExtRotation::Stepped { step: 90.0 }
+        } else {
+            let base = match child.grain {
+                GrainDirection::Width => (90.0 - frame_base_deg).rem_euclid(180.0),
+                _ => (360.0 - frame_base_deg).rem_euclid(180.0),
+            };
+            ExtRotation::Discrete {
+                angles: vec![base, base + 180.0],
+            }
+        };
+    }
     match rot_mode {
         NestRotationMode::RespectGrain => match child.grain {
             GrainDirection::Length => {
@@ -2815,7 +3178,13 @@ fn collect_slanted_edges(pts: &[[f64; 2]]) -> Vec<(f64, f64, f64, f64, f64)> {
     edges.into_iter().map(|(_, e)| e).collect()
 }
 
-fn transform_pt(pt: [f64; 2], reflected: bool, angle_rad: f64, tx: f64, ty: f64) -> [f64; 2] {
+pub(crate) fn transform_pt(
+    pt: [f64; 2],
+    reflected: bool,
+    angle_rad: f64,
+    tx: f64,
+    ty: f64,
+) -> [f64; 2] {
     let yr = if reflected { -pt[1] } else { pt[1] };
     let (s, c) = angle_rad.sin_cos();
     [pt[0] * c - yr * s + tx, pt[0] * s + yr * c + ty]
@@ -2930,6 +3299,20 @@ fn build_bbox_fallback_ext_item(item_id: u64, part: &NestInputPart, cfg: &NestCo
 }
 
 fn resolve_ext_rotation(part: &NestInputPart, rot_mode: NestRotationMode) -> ExtRotation {
+    if let Some(allow_90) = part.rotation_90_override {
+        return if allow_90 {
+            ExtRotation::Stepped { step: 90.0 }
+        } else {
+            match part.grain {
+                GrainDirection::Width => ExtRotation::Discrete {
+                    angles: vec![90.0, 270.0],
+                },
+                _ => ExtRotation::Discrete {
+                    angles: vec![0.0, 180.0],
+                },
+            }
+        };
+    }
     match rot_mode {
         NestRotationMode::RespectGrain => match part.grain {
             GrainDirection::Length => ExtRotation::Discrete {
@@ -3154,7 +3537,7 @@ fn extract_sheet_from_snapshot_advancing_counters(
     }
 }
 
-fn polygon_visual_center(
+pub(crate) fn polygon_visual_center(
     pts: &[[f64; 2]],
     min_x: f64,
     min_y: f64,

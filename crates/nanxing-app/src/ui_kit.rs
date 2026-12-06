@@ -352,6 +352,19 @@ pub enum Icon {
     AlignLeft,
     AlignCenter,
     AlignRight,
+    GrainX,
+    GrainY,
+    NoGrain,
+    Rotate90,
+    Lock,
+    Thickness,
+    CopySettings,
+    Menu,
+    Drill,
+    Nest,
+    Swap,
+    Cube,
+    Link,
 }
 
 /// Rysuje ostrą ikonę wektorową (1.25–1.4 px) wewnątrz `rect` w stylu `nanxing-makieta.html`.
@@ -762,6 +775,155 @@ pub fn draw_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
             let r = Rect::from_min_max(map(0.18, 0.32), map(0.64, 0.68));
             painter.rect_stroke(r, 0.0_f32, st, StrokeKind::Inside);
         }
+        Icon::GrainX => {
+            // Pojedyncza wyraźna strzałka pozioma (kierunek słoja wzdłuż X)
+            painter.line_segment([map(0.14, 0.50), map(0.84, 0.50)], st);
+            painter.add(Shape::line(
+                vec![map(0.58, 0.24), map(0.84, 0.50), map(0.58, 0.76)],
+                st,
+            ));
+        }
+        Icon::GrainY => {
+            // Pojedyncza wyraźna strzałka pionowa (kierunek słoja wzdłuż Y)
+            painter.line_segment([map(0.50, 0.86), map(0.50, 0.16)], st);
+            painter.add(Shape::line(
+                vec![map(0.24, 0.42), map(0.50, 0.16), map(0.76, 0.42)],
+                st,
+            ));
+        }
+        Icon::NoGrain => {
+            draw_arc(painter, sq.center(), s * 0.31, -2.35, 2.85, st);
+            painter.add(Shape::line(
+                vec![map(0.19, 0.16), map(0.19, 0.36), map(0.39, 0.36)],
+                st,
+            ));
+        }
+        Icon::Rotate90 => {
+            draw_arc(painter, sq.center(), s * 0.31, -0.75, 4.15, st);
+            painter.add(Shape::line(
+                vec![map(0.81, 0.16), map(0.81, 0.36), map(0.61, 0.36)],
+                st,
+            ));
+        }
+        Icon::Lock => {
+            let body = Rect::from_min_max(map(0.22, 0.44), map(0.78, 0.85));
+            painter.rect_stroke(body, 0.0_f32, st, StrokeKind::Inside);
+            painter.line_segment([map(0.34, 0.44), map(0.34, 0.31)], st);
+            painter.line_segment([map(0.66, 0.44), map(0.66, 0.31)], st);
+            draw_arc(
+                painter,
+                map(0.50, 0.31),
+                s * 0.16,
+                std::f32::consts::PI,
+                std::f32::consts::TAU,
+                st,
+            );
+        }
+        Icon::Thickness => {
+            painter.line_segment([map(0.125, 0.3125), map(0.875, 0.3125)], st);
+            painter.line_segment([map(0.125, 0.6875), map(0.875, 0.6875)], st);
+            painter.line_segment([map(0.50, 0.3125), map(0.50, 0.6875)], st);
+            painter.add(Shape::line(
+                vec![map(0.375, 0.44), map(0.50, 0.3125), map(0.625, 0.44)],
+                st,
+            ));
+            painter.add(Shape::line(
+                vec![map(0.375, 0.56), map(0.50, 0.6875), map(0.625, 0.56)],
+                st,
+            ));
+        }
+        Icon::CopySettings => {
+            let front = Rect::from_min_max(map(0.19, 0.22), map(0.69, 0.84));
+            painter.rect_stroke(front, 0.0_f32, st, StrokeKind::Inside);
+            painter.add(Shape::line(
+                vec![
+                    map(0.375, 0.22),
+                    map(0.375, 0.11),
+                    map(0.81, 0.11),
+                    map(0.81, 0.72),
+                    map(0.69, 0.72),
+                ],
+                st,
+            ));
+        }
+        Icon::Menu => {
+            painter.line_segment([map(0.16, 0.28), map(0.84, 0.28)], st);
+            painter.line_segment([map(0.16, 0.50), map(0.84, 0.50)], st);
+            painter.line_segment([map(0.16, 0.72), map(0.84, 0.72)], st);
+        }
+        Icon::Drill => {
+            painter.circle_stroke(sq.center(), s * 0.17, st);
+            painter.line_segment([map(0.50, 0.12), map(0.50, 0.28)], st);
+            painter.line_segment([map(0.50, 0.72), map(0.50, 0.88)], st);
+            painter.line_segment([map(0.12, 0.50), map(0.28, 0.50)], st);
+            painter.line_segment([map(0.72, 0.50), map(0.88, 0.50)], st);
+        }
+        Icon::Nest => {
+            let outer = Rect::from_min_max(map(0.12, 0.12), map(0.88, 0.88));
+            painter.rect_stroke(outer, 0.0_f32, st, StrokeKind::Inside);
+            let r1 = Rect::from_min_max(map(0.22, 0.22), map(0.54, 0.48));
+            let r2 = Rect::from_min_max(map(0.60, 0.22), map(0.78, 0.78));
+            let r3 = Rect::from_min_max(map(0.22, 0.54), map(0.54, 0.78));
+            painter.rect_stroke(r1, 0.0_f32, st, StrokeKind::Inside);
+            painter.rect_stroke(r2, 0.0_f32, st, StrokeKind::Inside);
+            painter.rect_stroke(r3, 0.0_f32, st, StrokeKind::Inside);
+        }
+        Icon::Swap => {
+            painter.line_segment([map(0.18, 0.34), map(0.82, 0.34)], st);
+            painter.add(Shape::line(
+                vec![map(0.64, 0.18), map(0.82, 0.34), map(0.64, 0.50)],
+                st,
+            ));
+            painter.line_segment([map(0.82, 0.66), map(0.18, 0.66)], st);
+            painter.add(Shape::line(
+                vec![map(0.36, 0.50), map(0.18, 0.66), map(0.36, 0.82)],
+                st,
+            ));
+        }
+        Icon::Cube => {
+            painter.add(Shape::line(
+                vec![
+                    map(0.50, 0.12),
+                    map(0.86, 0.31),
+                    map(0.86, 0.69),
+                    map(0.50, 0.88),
+                    map(0.14, 0.69),
+                    map(0.14, 0.31),
+                    map(0.50, 0.12),
+                ],
+                st,
+            ));
+            painter.add(Shape::line(
+                vec![map(0.14, 0.31), map(0.50, 0.50), map(0.86, 0.31)],
+                st,
+            ));
+            painter.line_segment([map(0.50, 0.50), map(0.50, 0.88)], st);
+        }
+        Icon::Link => {
+            painter.line_segment([map(0.40, 0.60), map(0.60, 0.40)], st);
+            painter.add(Shape::line(
+                vec![
+                    map(0.34, 0.46),
+                    map(0.20, 0.60),
+                    map(0.20, 0.72),
+                    map(0.28, 0.80),
+                    map(0.40, 0.80),
+                    map(0.54, 0.66),
+                ],
+                st,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    map(0.66, 0.54),
+                    map(0.80, 0.40),
+                    map(0.80, 0.28),
+                    map(0.72, 0.20),
+                    map(0.60, 0.20),
+                    map(0.46, 0.34),
+                ],
+                st,
+            ));
+        }
     }
 }
 
@@ -797,6 +959,7 @@ pub enum BtnVariant {
     Ghost,
     Success,
     Danger,
+    Violet,
 }
 
 pub struct BtnSpec<'a> {
@@ -907,15 +1070,70 @@ fn variant_palette(
         ),
         BtnVariant::Success => ((OK_BG, OK_BORDER, OK_TX), (OK_HOV, OK, Color32::WHITE)),
         BtnVariant::Danger => ((BAD_BG, BAD_BORDER, BAD_TX), (BAD_HOV, BAD, Color32::WHITE)),
+        BtnVariant::Violet => ((VIO_BG, VIO_BORDER, VIO_TX), (VIO_HOV, VIO_BORDER, Color32::WHITE)),
     }
 }
 
 pub fn btn(ui: &mut Ui, spec: BtnSpec<'_>) -> Response {
-    let id = ui.make_persistent_id(spec.id_salt);
+    let w = calc_btn_width(ui, &spec);
+    let sense = if spec.enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, spec.height), sense);
+    paint_and_handle_btn(ui, rect, resp, &spec)
+}
+
+fn calc_btn_width(ui: &Ui, spec: &BtnSpec<'_>) -> f32 {
     let font = FontId::proportional(FS_MD);
     let ico_sz = 13.0_f32;
     let gap = 6.0_f32;
     let pad_x = if spec.label.is_empty() { 7.0 } else { 10.0 };
+
+    let text_w = if spec.label.is_empty() {
+        0.0
+    } else {
+        ui.painter()
+            .layout_no_wrap(spec.label.to_string(), font, TX)
+            .size()
+            .x
+    };
+    let lead_w = if spec.icon.is_some() {
+        ico_sz + if spec.label.is_empty() { 0.0 } else { gap }
+    } else {
+        0.0
+    };
+    let trail_w = if spec.trailing_icon.is_some() {
+        ico_sz + if spec.label.is_empty() && spec.icon.is_none() {
+            0.0
+        } else {
+            gap
+        }
+    } else {
+        0.0
+    };
+    (pad_x * 2.0 + lead_w + text_w + trail_w).max(spec.min_width)
+}
+
+fn disabled_palette(variant: BtnVariant) -> ((Color32, Color32, Color32), (Color32, Color32, Color32)) {
+    match variant {
+        BtnVariant::Ghost => (
+            (Color32::TRANSPARENT, Color32::TRANSPARENT, Color32::from_rgb(92, 96, 102)),
+            (Color32::from_rgb(30, 32, 35), Color32::from_rgb(56, 58, 62), Color32::from_rgb(126, 130, 136)),
+        ),
+        _ => (
+            (Color32::from_rgb(24, 25, 27), Color32::from_rgb(44, 46, 50), Color32::from_rgb(104, 108, 114)),
+            (Color32::from_rgb(34, 36, 40), Color32::from_rgb(66, 70, 76), Color32::from_rgb(138, 142, 148)),
+        ),
+    }
+}
+
+fn paint_and_handle_btn(ui: &mut Ui, rect: Rect, mut resp: Response, spec: &BtnSpec<'_>) -> Response {
+    let id = ui.make_persistent_id(spec.id_salt);
+    let font = FontId::proportional(FS_MD);
+    let ico_sz = 13.0_f32;
+    let gap = 6.0_f32;
 
     let text_w = if spec.label.is_empty() {
         0.0
@@ -939,25 +1157,19 @@ pub fn btn(ui: &mut Ui, spec: BtnSpec<'_>) -> Response {
     } else {
         0.0
     };
-    let w = (pad_x * 2.0 + lead_w + text_w + trail_w).max(spec.min_width);
 
-    let sense = if spec.enabled {
-        Sense::click()
+    let hov_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hov"), resp.hovered(), 0.12);
+
+    let ((bg0, bd0, fg0), (bg1, bd1, fg1)) = if spec.enabled {
+        variant_palette(spec.variant, spec.active)
     } else {
-        Sense::hover()
+        disabled_palette(spec.variant)
     };
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(w, spec.height), sense);
-
-    let hov_t = ui.ctx().animate_bool_with_time(
-        id.with("hov"),
-        spec.enabled && resp.hovered(),
-        0.12,
-    );
-    let ((bg0, bd0, fg0), (bg1, bd1, fg1)) = variant_palette(spec.variant, spec.active);
-    let alpha = if spec.enabled { 1.0 } else { 0.42 };
-    let mut bg = with_alpha(lerp_color(bg0, bg1, hov_t), alpha);
-    let bd = with_alpha(lerp_color(bd0, bd1, hov_t), alpha);
-    let fg = with_alpha(lerp_color(fg0, fg1, hov_t), alpha);
+    let mut bg = lerp_color(bg0, bg1, hov_t);
+    let bd = lerp_color(bd0, bd1, hov_t);
+    let fg = lerp_color(fg0, fg1, hov_t);
     if spec.enabled && resp.is_pointer_button_down_on() {
         bg = lerp_color(bg, BG_0, 0.35);
     }
@@ -1003,8 +1215,10 @@ pub fn btn(ui: &mut Ui, spec: BtnSpec<'_>) -> Response {
         if let Some(tip) = spec.tooltip {
             resp = resp.on_hover_text(tip);
         }
-    } else if let Some(reason) = spec.disabled_reason.or(spec.tooltip) {
-        resp = resp.on_hover_text(reason);
+    } else if resp.hovered() {
+        if let Some(reason) = spec.disabled_reason.or(spec.hint).or(spec.tooltip) {
+            set_hint(ui.ctx(), reason);
+        }
     }
 
     resp
@@ -1043,12 +1257,36 @@ pub fn icon_btn(
 }
 
 /// Split-button: lewa część uruchamia główną akcję, prawa strzałka `▾` otwiera wąskie menu popover.
-/// Zwraca `true`, jeśli kliknięto główną część przycisku.
+/// Alokuje pojedynczy prostokąt o dokładnej wysokości `h`, dzięki czemu zachowuje idealne wyrównanie
+/// pionowe zarówno w układach `LeftToRight`, jak i `RightToLeft`.
 pub fn split_button(
+    ui: &mut Ui,
+    id_salt: &str,
+    main_spec: BtnSpec<'_>,
+    menu_enabled: bool,
+    add_menu: impl FnOnce(&mut ContextMenuUi),
+) -> Response {
+    split_button_dir(ui, id_salt, main_spec, menu_enabled, true, MENU_W, add_menu)
+}
+
+pub fn split_button_down(
+    ui: &mut Ui,
+    id_salt: &str,
+    main_spec: BtnSpec<'_>,
+    menu_enabled: bool,
+    menu_width: f32,
+    add_menu: impl FnOnce(&mut ContextMenuUi),
+) -> Response {
+    split_button_dir(ui, id_salt, main_spec, menu_enabled, false, menu_width, add_menu)
+}
+
+pub fn split_button_dir(
     ui: &mut Ui,
     id_salt: &str,
     mut main_spec: BtnSpec<'_>,
     menu_enabled: bool,
+    open_upwards: bool,
+    menu_width: f32,
     add_menu: impl FnOnce(&mut ContextMenuUi),
 ) -> Response {
     let pop_id = ui.make_persistent_id(id_salt).with("split_pop");
@@ -1060,81 +1298,110 @@ pub fn split_button(
     let h = main_spec.height;
     let variant = main_spec.variant;
     let active = main_spec.active;
+    let arrow_w = 24.0_f32;
+    let main_w = calc_btn_width(ui, &main_spec);
 
-    let mut main_resp_opt: Option<Response> = None;
-    let mut arrow_rect = Rect::NOTHING;
+    let (full_rect, _) = ui.allocate_exact_size(vec2(main_w + arrow_w, h), Sense::hover());
+    let main_rect = Rect::from_min_size(full_rect.left_top(), vec2(main_w, h));
+    let ar = Rect::from_min_max(
+        pos2(main_rect.right(), full_rect.top()),
+        full_rect.right_bottom(),
+    );
 
-    let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
-    let draw_arrow = |ui: &mut Ui, is_open: &mut bool| -> Rect {
-        let arrow_sense = if menu_enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        };
-        let (ar, aresp) = ui.allocate_exact_size(vec2(24.0, h), arrow_sense);
-        let hov_t = ui.ctx().animate_bool_with_time(
-            pop_id.with("ahov"),
-            menu_enabled && (aresp.hovered() || *is_open),
-            0.12,
-        );
-        let ((bg0, bd0, fg0), (bg1, bd1, fg1)) = variant_palette(variant, active || *is_open);
-        let alpha = if menu_enabled { 1.0 } else { 0.42 };
-        let bg = with_alpha(lerp_color(bg0, bg1, hov_t), alpha);
-        let bd = with_alpha(lerp_color(bd0, bd1, hov_t), alpha);
-        let fg = with_alpha(lerp_color(fg0, fg1, hov_t), alpha);
-
-        if ui.is_rect_visible(ar) {
-            let p = ui.painter();
-            p.rect_filled(ar, 0.0_f32, bg);
-            p.rect_stroke(ar, 0.0_f32, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
-            let ir = Rect::from_center_size(ar.center(), vec2(11.0, 11.0));
-            draw_icon(
-                p,
-                if *is_open {
-                    Icon::ChevronUp
-                } else {
-                    Icon::ChevronDown
-                },
-                ir,
-                fg,
-            );
-        }
-
-        if menu_enabled && aresp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if menu_enabled && aresp.clicked() {
-            *is_open = !*is_open;
-        }
-        ar
+    let main_sense = if main_spec.enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
     };
+    let main_resp_raw = ui.interact(main_rect, ui.make_persistent_id(main_spec.id_salt), main_sense);
+    let main_resp = paint_and_handle_btn(ui, main_rect, main_resp_raw, &main_spec);
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let (mr, ar) = if rtl {
-            let ar = draw_arrow(ui, &mut is_open);
-            let mr = btn(ui, main_spec);
-            (mr, ar)
-        } else {
-            let mr = btn(ui, main_spec);
-            let ar = draw_arrow(ui, &mut is_open);
-            (mr, ar)
-        };
-        arrow_rect = mr.rect.union(ar);
-        main_resp_opt = Some(mr);
-    });
+    let arrow_sense = if menu_enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let aresp = ui.interact(ar, pop_id.with("arrow_btn"), arrow_sense);
+    let hov_t = ui.ctx().animate_bool_with_time(
+        pop_id.with("ahov"),
+        aresp.hovered() || (menu_enabled && is_open),
+        0.12,
+    );
+    let ((bg0, bd0, fg0), (bg1, bd1, fg1)) = if menu_enabled {
+        variant_palette(variant, active || is_open)
+    } else {
+        disabled_palette(variant)
+    };
+    let bg = lerp_color(bg0, bg1, hov_t);
+    let bd = lerp_color(bd0, bd1, hov_t);
+    let fg = lerp_color(fg0, fg1, hov_t);
 
-    if is_open {
-        let ctx = ui.ctx().clone();
-        let pos = pos2(arrow_rect.left(), arrow_rect.top() - 4.0);
-        let closed = show_popup_menu_at(&ctx, pop_id, pos, arrow_rect, true, add_menu);
-        if closed {
-            is_open = false;
+    if ui.is_rect_visible(ar) {
+        let p = ui.painter();
+        if bg.a() > 0 {
+            p.rect_filled(ar, 0.0_f32, bg);
+        }
+        if bd.a() > 0 {
+            p.rect_stroke(ar, 0.0_f32, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
+        }
+        let ir = Rect::from_center_size(ar.center(), vec2(11.0, 11.0));
+        draw_icon(
+            p,
+            if is_open {
+                Icon::ChevronUp
+            } else {
+                Icon::ChevronDown
+            },
+            ir,
+            fg,
+        );
+    }
+
+    if menu_enabled {
+        if aresp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            if let Some(h_txt) = main_spec.hint {
+                set_hint(ui.ctx(), h_txt);
+            }
+        }
+        if aresp.clicked() {
+            is_open = !is_open;
+        }
+    } else if aresp.hovered() {
+        if let Some(reason) = main_spec
+            .disabled_reason
+            .or(main_spec.hint)
+            .or(main_spec.tooltip)
+        {
+            set_hint(ui.ctx(), reason);
         }
     }
 
+    if is_open && menu_enabled {
+        let ctx = ui.ctx().clone();
+        let pos = if open_upwards {
+            pos2(full_rect.left(), full_rect.top() - 4.0)
+        } else {
+            pos2(full_rect.left(), full_rect.bottom() + 3.0)
+        };
+        let closed = show_popup_menu_at_width(
+            &ctx,
+            pop_id,
+            pos,
+            full_rect,
+            open_upwards,
+            menu_width,
+            add_menu,
+        );
+        if closed {
+            is_open = false;
+        }
+    } else if !menu_enabled {
+        is_open = false;
+    }
+
     ui.ctx().data_mut(|d| d.insert_temp(pop_id, is_open));
-    main_resp_opt.expect("main_resp initialized")
+    main_resp
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1474,6 +1741,10 @@ pub fn num_field_f64(
 pub struct ContextMenuUi<'a> {
     pub ui: &'a mut Ui,
     pub clicked_any: bool,
+    pub menu_width: f32,
+    pub menu_id: Id,
+    pub sub_rect: Option<Rect>,
+    pub hovered_other_item: bool,
 }
 
 impl<'a> ContextMenuUi<'a> {
@@ -1484,7 +1755,29 @@ impl<'a> ContextMenuUi<'a> {
         shortcut: &str,
         enabled: bool,
     ) -> bool {
-        self.item_internal(icon, label, shortcut, enabled, false)
+        self.item_internal(icon, label, shortcut, enabled, false, None)
+    }
+
+    pub fn item_with_hint(
+        &mut self,
+        icon: Option<Icon>,
+        label: &str,
+        shortcut: &str,
+        enabled: bool,
+        hint: &str,
+    ) -> bool {
+        self.item_internal(icon, label, shortcut, enabled, false, Some(hint))
+    }
+
+    pub fn check_item(
+        &mut self,
+        checked: bool,
+        label: &str,
+        shortcut: &str,
+        enabled: bool,
+    ) -> bool {
+        let ico = if checked { Some(Icon::Check) } else { None };
+        self.item_internal(ico, label, shortcut, enabled, false, None)
     }
 
     pub fn danger_item(
@@ -1494,7 +1787,18 @@ impl<'a> ContextMenuUi<'a> {
         shortcut: &str,
         enabled: bool,
     ) -> bool {
-        self.item_internal(icon, label, shortcut, enabled, true)
+        self.item_internal(icon, label, shortcut, enabled, true, None)
+    }
+
+    pub fn danger_item_with_hint(
+        &mut self,
+        icon: Option<Icon>,
+        label: &str,
+        shortcut: &str,
+        enabled: bool,
+        hint: &str,
+    ) -> bool {
+        self.item_internal(icon, label, shortcut, enabled, true, Some(hint))
     }
 
     fn item_internal(
@@ -1504,9 +1808,10 @@ impl<'a> ContextMenuUi<'a> {
         shortcut: &str,
         enabled: bool,
         danger: bool,
+        hint: Option<&str>,
     ) -> bool {
-        let w = self.ui.available_width().max(MENU_W - 2.0);
-        let h = 23.0;
+        let w = self.ui.available_width().max(self.menu_width - 2.0);
+        let h = 25.0;
         let sense = if enabled {
             Sense::click()
         } else {
@@ -1514,36 +1819,70 @@ impl<'a> ContextMenuUi<'a> {
         };
         let (rect, resp) = self.ui.allocate_exact_size(vec2(w, h), sense);
 
+        if resp.hovered() {
+            self.hovered_other_item = true;
+            if let Some(ht) = hint {
+                set_hint(self.ui.ctx(), ht);
+            }
+        }
+
         if self.ui.is_rect_visible(rect) {
             let p = self.ui.painter();
             if enabled && resp.hovered() {
-                p.rect_filled(rect, 0.0_f32, if danger { BAD_BG } else { MENU_HOV });
+                p.rect_filled(
+                    rect,
+                    0.0_f32,
+                    if danger {
+                        Color32::from_rgb(122, 47, 42)
+                    } else {
+                        ACC
+                    },
+                );
             }
             let alpha = if enabled { 1.0 } else { 0.38 };
             let fg = if danger {
-                with_alpha(if resp.hovered() { BAD_TX } else { BAD }, alpha)
+                with_alpha(
+                    if enabled && resp.hovered() {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(224, 120, 111)
+                    },
+                    alpha,
+                )
             } else {
-                with_alpha(if resp.hovered() { PRI_TX } else { TX }, alpha)
+                with_alpha(if enabled && resp.hovered() { Color32::WHITE } else { TX }, alpha)
+            };
+            let ico_col = if enabled && resp.hovered() {
+                fg
+            } else if danger {
+                fg
+            } else {
+                with_alpha(TX_2, alpha)
             };
 
             if let Some(ico) = icon {
-                let ir = Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), vec2(12.0, 12.0));
-                draw_icon(p, ico, ir, fg);
+                let ir = Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(13.0, 13.0));
+                draw_icon(p, ico, ir, ico_col);
             }
             p.text(
-                pos2(rect.left() + 26.0, rect.center().y),
+                pos2(rect.left() + 28.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(FS_MD),
                 fg,
             );
             if !shortcut.is_empty() {
+                let sc_col = if enabled && resp.hovered() {
+                    Color32::from_rgb(207, 233, 243)
+                } else {
+                    with_alpha(TX_3, alpha)
+                };
                 p.text(
-                    pos2(rect.right() - 8.0, rect.center().y),
+                    pos2(rect.right() - 9.0, rect.center().y),
                     Align2::RIGHT_CENTER,
                     shortcut,
                     FontId::monospace(FS_XS),
-                    with_alpha(TX_3, alpha),
+                    sc_col,
                 );
             }
         }
@@ -1559,20 +1898,159 @@ impl<'a> ContextMenuUi<'a> {
         }
     }
 
+    /// Pozycja otwierająca kaskadowe podmenu po prawej stronie (np. `Zmień grubość ▸`).
+    pub fn submenu_item(
+        &mut self,
+        sub_key: &str,
+        icon: Option<Icon>,
+        label: &str,
+        right_text: &str,
+        hint: &str,
+        sub_width: f32,
+        add_sub: impl FnOnce(&mut ContextMenuUi),
+    ) {
+        let w = self.ui.available_width().max(self.menu_width - 2.0);
+        let h = 25.0;
+        let (rect, resp) = self.ui.allocate_exact_size(vec2(w, h), Sense::click());
+
+        let active_sub_id = self.menu_id.with("active_sub");
+        let mut active_sub = self
+            .ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<Option<String>>(active_sub_id).flatten());
+        let mut is_open = active_sub.as_deref() == Some(sub_key);
+
+        if resp.hovered() || resp.clicked() {
+            is_open = true;
+            active_sub = Some(sub_key.to_string());
+            self.ui
+                .ctx()
+                .data_mut(|d| d.insert_temp(active_sub_id, active_sub.clone()));
+            if !hint.is_empty() {
+                set_hint(self.ui.ctx(), hint);
+            }
+        }
+        let prev_hovered_other = self
+            .ui
+            .ctx()
+            .data_mut(|d| d.get_temp::<bool>(self.menu_id.with("prev_hov_other")).unwrap_or(false));
+
+        if self.ui.is_rect_visible(rect) {
+            let p = self.ui.painter();
+            let hi = resp.hovered() || is_open;
+            if hi {
+                p.rect_filled(rect, 0.0_f32, ACC);
+            }
+            let fg = if hi { Color32::WHITE } else { TX };
+            let ico_col = if hi { Color32::WHITE } else { TX_2 };
+
+            if let Some(ico) = icon {
+                let ir = Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(13.0, 13.0));
+                draw_icon(p, ico, ir, ico_col);
+            }
+            p.text(
+                pos2(rect.left() + 28.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(FS_MD),
+                fg,
+            );
+
+            let chev_r = Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(11.0, 11.0));
+            draw_icon(
+                p,
+                Icon::ChevronRight,
+                chev_r,
+                if hi { Color32::from_rgb(207, 233, 243) } else { TX_3 },
+            );
+            if !right_text.is_empty() {
+                p.text(
+                    pos2(rect.right() - 22.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    right_text,
+                    FontId::monospace(FS_XS),
+                    if hi { Color32::from_rgb(207, 233, 243) } else { TX_3 },
+                );
+            }
+        }
+
+        if resp.hovered() {
+            self.ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        if is_open {
+            let ctx = self.ui.ctx().clone();
+            let screen = ctx.screen_rect();
+            let sub_id = self.menu_id.with(("sub_area", sub_key));
+            let prev_sub_h = ctx
+                .data_mut(|d| d.get_temp::<f32>(sub_id.with("h")).unwrap_or(220.0));
+            let sx = if rect.right() + 2.0 + sub_width <= screen.right() - 4.0 {
+                rect.right() + 2.0
+            } else {
+                (rect.left() - sub_width - 2.0).max(screen.left() + 4.0)
+            };
+            let sy = (rect.top() - 3.0).clamp(
+                screen.top() + 4.0,
+                (screen.bottom() - prev_sub_h - 4.0).max(screen.top() + 4.0),
+            );
+
+            let mut sub_clicked = false;
+            let sub_area = egui::Area::new(sub_id)
+                .order(Order::Tooltip)
+                .fixed_pos(pos2(sx, sy))
+                .show(&ctx, |ui| {
+                    Frame::NONE
+                        .fill(MENU_BG)
+                        .stroke(Stroke::new(1.0_f32, MENU_BORDER))
+                        .inner_margin(Margin::symmetric(1, 3))
+                        .show(ui, |ui| {
+                            ui.set_width(sub_width);
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            let mut sub_ui = ContextMenuUi {
+                                ui,
+                                clicked_any: false,
+                                menu_width: sub_width,
+                                menu_id: sub_id,
+                                sub_rect: None,
+                                hovered_other_item: false,
+                            };
+                            add_sub(&mut sub_ui);
+                            sub_clicked = sub_ui.clicked_any;
+                        });
+                });
+            let srect = sub_area.response.rect;
+            ctx.data_mut(|d| d.insert_temp(sub_id.with("h"), srect.height()));
+            self.sub_rect = Some(srect);
+            let ptr_in_sub = ctx
+                .pointer_hover_pos()
+                .is_some_and(|p| srect.expand(4.0).contains(p));
+            if sub_clicked {
+                self.clicked_any = true;
+                self.ui
+                    .ctx()
+                    .data_mut(|d| d.insert_temp::<Option<String>>(active_sub_id, None));
+            } else if (self.hovered_other_item || prev_hovered_other) && !ptr_in_sub && !resp.hovered() {
+                self.ui
+                    .ctx()
+                    .data_mut(|d| d.insert_temp::<Option<String>>(active_sub_id, None));
+            }
+        }
+    }
+
     pub fn separator(&mut self) {
-        let w = self.ui.available_width().max(MENU_W - 2.0);
-        let (r, _) = self.ui.allocate_exact_size(vec2(w, 5.0), Sense::hover());
+        let w = self.ui.available_width().max(self.menu_width - 2.0);
+        let (r, _) = self.ui.allocate_exact_size(vec2(w, 6.0), Sense::hover());
         self.ui.painter().line_segment(
             [pos2(r.left() + 4.0, r.center().y), pos2(r.right() - 4.0, r.center().y)],
-            Stroke::new(1.0_f32, LINE),
+            Stroke::new(1.0_f32, LINE_2),
         );
     }
 
     pub fn header_label(&mut self, text: &str) {
-        let w = self.ui.available_width().max(MENU_W - 2.0);
-        let (r, _) = self.ui.allocate_exact_size(vec2(w, 19.0), Sense::hover());
+        let w = self.ui.available_width().max(self.menu_width - 2.0);
+        let (r, _) = self.ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
         self.ui.painter().text(
-            pos2(r.left() + 8.0, r.center().y),
+            pos2(r.left() + 10.0, r.center().y),
             Align2::LEFT_CENTER,
             text,
             FontId::monospace(FS_XS),
@@ -1589,15 +2067,26 @@ pub fn show_context_menu(
     open_pos: &mut Option<Pos2>,
     add_items: impl FnOnce(&mut ContextMenuUi),
 ) {
+    show_context_menu_with_width(ctx, id_salt, open_pos, MENU_W, add_items);
+}
+
+pub fn show_context_menu_with_width(
+    ctx: &egui::Context,
+    id_salt: impl Hash,
+    open_pos: &mut Option<Pos2>,
+    width: f32,
+    add_items: impl FnOnce(&mut ContextMenuUi),
+) {
     let Some(pos) = *open_pos else {
         return;
     };
-    let closed = show_popup_menu_at(
+    let closed = show_popup_menu_at_width(
         ctx,
         Id::new(id_salt),
         pos,
         Rect::from_min_size(pos, Vec2::ZERO),
         false,
+        width,
         add_items,
     );
     if closed {
@@ -1613,23 +2102,50 @@ fn show_popup_menu_at(
     open_upwards: bool,
     add_items: impl FnOnce(&mut ContextMenuUi),
 ) -> bool {
+    show_popup_menu_at_width(
+        ctx,
+        id,
+        anchor_pos,
+        ignore_click_rect,
+        open_upwards,
+        MENU_W,
+        add_items,
+    )
+}
+
+pub fn show_popup_menu_at_width(
+    ctx: &egui::Context,
+    id: Id,
+    anchor_pos: Pos2,
+    ignore_click_rect: Rect,
+    open_upwards: bool,
+    width: f32,
+    add_items: impl FnOnce(&mut ContextMenuUi),
+) -> bool {
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        ctx.data_mut(|d| d.insert_temp::<Option<String>>(id.with("active_sub"), None));
         return true;
     }
 
     let screen = ctx.screen_rect();
     let prev_h = ctx
         .data_mut(|d| d.get_temp::<f32>(id.with("last_h")))
-        .unwrap_or(120.0);
+        .unwrap_or(140.0);
 
-    let x = anchor_pos.x.clamp(screen.left() + 4.0, (screen.right() - MENU_W - 6.0).max(4.0));
+    let x = anchor_pos
+        .x
+        .clamp(screen.left() + 4.0, (screen.right() - width - 6.0).max(4.0));
     let y = if open_upwards {
         (anchor_pos.y - prev_h).max(screen.top() + 4.0)
     } else {
-        anchor_pos.y.clamp(screen.top() + 4.0, (screen.bottom() - prev_h - 6.0).max(4.0))
+        anchor_pos
+            .y
+            .clamp(screen.top() + 4.0, (screen.bottom() - prev_h - 6.0).max(4.0))
     };
 
     let mut item_clicked = false;
+    let mut sub_rect: Option<Rect> = None;
+    let mut hovered_other = false;
     let area_resp = egui::Area::new(id)
         .order(Order::Tooltip)
         .fixed_pos(pos2(x, y))
@@ -1639,28 +2155,43 @@ fn show_popup_menu_at(
                 .stroke(Stroke::new(1.0_f32, MENU_BORDER))
                 .inner_margin(Margin::symmetric(1, 3))
                 .show(ui, |ui| {
-                    ui.set_width(MENU_W);
+                    ui.set_width(width);
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     let mut menu_ui = ContextMenuUi {
                         ui,
                         clicked_any: false,
+                        menu_width: width,
+                        menu_id: id,
+                        sub_rect: None,
+                        hovered_other_item: false,
                     };
                     add_items(&mut menu_ui);
                     item_clicked = menu_ui.clicked_any;
+                    sub_rect = menu_ui.sub_rect;
+                    hovered_other = menu_ui.hovered_other_item;
                 });
         });
 
     let menu_rect = area_resp.response.rect;
-    ctx.data_mut(|d| d.insert_temp(id.with("last_h"), menu_rect.height()));
+    if hovered_other && sub_rect.is_some() {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| {
+        d.insert_temp(id.with("last_h"), menu_rect.height());
+        d.insert_temp(id.with("prev_hov_other"), hovered_other);
+    });
 
     if item_clicked {
+        ctx.data_mut(|d| d.insert_temp::<Option<String>>(id.with("active_sub"), None));
         return true;
     }
 
     let any_click = ctx.input(|i| i.pointer.any_pressed());
     if any_click {
         if let Some(ptr) = ctx.input(|i| i.pointer.interact_pos()) {
-            if !menu_rect.contains(ptr) && !ignore_click_rect.contains(ptr) {
+            let in_sub = sub_rect.is_some_and(|sr| sr.contains(ptr));
+            if !menu_rect.contains(ptr) && !in_sub && !ignore_click_rect.contains(ptr) {
+                ctx.data_mut(|d| d.insert_temp::<Option<String>>(id.with("active_sub"), None));
                 return true;
             }
         }

@@ -24,6 +24,7 @@ pub const H_DLG_BTN: f32 = 28.0;
 pub const H_PANEL_HDR: f32 = 30.0;
 pub const H_DLG_HDR: f32 = 32.0;
 pub const H_BAR_CTRL: f32 = 34.0;
+pub const H_TOP_BAR: f32 = 44.0;
 pub const H_NEST_BAR: f32 = 56.0;
 
 // ── Skala odstępów (px) ──
@@ -73,6 +74,13 @@ pub const BAD_BG: Color32 = Color32::from_rgb(43, 22, 20);
 pub const BAD_HOV: Color32 = Color32::from_rgb(62, 28, 25);
 pub const BAD_BORDER: Color32 = Color32::from_rgb(122, 52, 46);
 pub const BAD_TX: Color32 = Color32::from_rgb(242, 198, 194);
+
+// ── Fioletowy stan Eksportu (aktywny plik CSV w projekcie) ──
+pub const VIO_BG: Color32 = Color32::from_rgb(42, 26, 74); // #2a1a4a
+pub const VIO_HOV: Color32 = Color32::from_rgb(53, 32, 92); // #35205c
+pub const VIO_BORDER: Color32 = Color32::from_rgb(139, 108, 240); // #8b6cf0
+pub const VIO_TX: Color32 = Color32::from_rgb(234, 223, 255); // #eadfff
+pub const VIO_DOT: Color32 = Color32::from_rgb(167, 139, 250); // #a78bfa
 
 // ── Tokeny okien dialogowych (.dlg z nanxing-makieta.html) ──
 pub const DLG_BG: Color32 = Color32::from_rgb(20, 20, 20); // #141414

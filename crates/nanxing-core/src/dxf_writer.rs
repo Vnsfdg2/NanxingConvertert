@@ -1413,6 +1413,43 @@ fn build_grain_arrow_dxf(
     Some(verts)
 }
 
+/// Tworzy, modyfikuje lub usuwa warstwę `STRZALKA` (kierunek usłojenia) w istniejącej scenie `DxfScene`.
+pub fn sync_scene_grain_arrow(
+    scene: &mut DxfScene,
+    grain: GrainDirection,
+    opts: &DxfExportOptions,
+) {
+    let lyr_arrow = non_empty_or(&opts.layer_strzalka, "STRZALKA");
+    let is_arrow_layer = |name: &str| {
+        let up = name.trim().to_ascii_uppercase();
+        name.eq_ignore_ascii_case(&lyr_arrow)
+            || up == "STRZALKA"
+            || up == "GRAIN"
+            || up == "USLOJENIE"
+    };
+
+    scene.entities.retain(|e| !is_arrow_layer(e.layer()));
+    scene.layers.retain(|l| !is_arrow_layer(&l.name));
+
+    if !opts.hide_grain_arrow
+        && grain != GrainDirection::None
+        && scene.width_x > 1.0
+        && scene.height_y > 1.0
+    {
+        if let Some(arrow_verts) =
+            build_grain_arrow_dxf(scene.width_x, scene.height_y, grain, opts)
+        {
+            ensure_layer(&mut scene.layers, &lyr_arrow, ACI_MAGENTA);
+            scene.entities.push(DxfEntity::ClosedPolyline {
+                layer: lyr_arrow,
+                color_aci: None,
+                linetype: None,
+                vertices: arrow_verts,
+            });
+        }
+    }
+}
+
 fn serialize_r12_dxf(
     layers: &[DxfLayerDef],
     entities: &[DxfEntity],

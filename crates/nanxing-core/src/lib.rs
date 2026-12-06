@@ -10,6 +10,7 @@ pub mod mill_planner;
 pub mod model;
 pub mod nest_report;
 pub mod nesting;
+pub mod rect_nesting;
 pub mod scx_writer;
 pub mod step_parser;
 pub mod stock_sheets;
