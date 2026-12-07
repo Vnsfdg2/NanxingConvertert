@@ -4,6 +4,7 @@ mod app;
 mod csv_viewer;
 mod mill_dialog;
 mod nesting_ui;
+mod rect_table_dialog;
 mod settings;
 mod theme;
 mod ui_kit;

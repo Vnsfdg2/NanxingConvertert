@@ -378,6 +378,87 @@ impl NestInputPart {
         })
     }
 
+    /// Buduje prostokątną formatkę bezpośrednio z ręcznego wpisu w tabelce (bez plików STEP/DXF).
+    /// Tworzy warstwę `KONTUR`, synchronizuje warstwę `STRZALKA` wg `grain` i przypisuje `edges`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_manual_rect(
+        part_id: u64,
+        name: String,
+        material: &str,
+        length: f64,
+        width: f64,
+        thickness: f64,
+        quantity: usize,
+        grain: GrainDirection,
+        edges: EdgeBanding,
+        dxf_opts: &DxfExportOptions,
+    ) -> Self {
+        let l = length.max(1.0);
+        let w = width.max(1.0);
+        let thk = thickness.max(0.5);
+        let mat = material.trim();
+        let mat_str = if mat.is_empty() { "Płyta" } else { mat };
+        let thk_str = if (thk - thk.round()).abs() < 1e-3 {
+            format!("{}", thk.round() as i64)
+        } else {
+            format!("{thk:.1}")
+        };
+        let material_group = format!("{thk_str}mm · {mat_str}");
+
+        let lyr_kon = if dxf_opts.layer_rozkroj.trim().is_empty() {
+            "KONTUR".to_string()
+        } else {
+            dxf_opts.layer_rozkroj.trim().to_string()
+        };
+
+        let outer_contour = vec![[0.0, 0.0], [l, 0.0], [l, w], [0.0, w]];
+        let contour_verts = vec![
+            DxfVertex::plain(0.0, 0.0),
+            DxfVertex::plain(l, 0.0),
+            DxfVertex::plain(l, w),
+            DxfVertex::plain(0.0, w),
+        ];
+
+        let mut scene = DxfScene {
+            width_x: l,
+            height_y: w,
+            layers: vec![DxfLayerDef {
+                name: lyr_kon.clone(),
+                color_aci: 7,
+            }],
+            entities: vec![DxfEntity::ClosedPolyline {
+                layer: lyr_kon,
+                color_aci: None,
+                linetype: None,
+                vertices: contour_verts,
+            }],
+        };
+        let mut arrow_opts = dxf_opts.clone();
+        arrow_opts.hide_grain_arrow = false;
+        sync_scene_grain_arrow(&mut scene, grain, &arrow_opts);
+
+        Self {
+            part_id,
+            name,
+            material_group,
+            length: l,
+            width: w,
+            thickness: thk,
+            grain,
+            quantity: quantity.max(1),
+            outer_contour,
+            inner_holes: Vec::new(),
+            area_mm2: l * w,
+            is_rectangular: true,
+            has_slanted_edge: false,
+            has_asymmetric_ops: false,
+            mirror_override: None,
+            rotation_90_override: None,
+            edges,
+            scene,
+        }
+    }
+
     pub fn effective_mirror_allowed(&self, cfg: &NestConfig) -> bool {
         if let Some(ov) = self.mirror_override {
             return ov;

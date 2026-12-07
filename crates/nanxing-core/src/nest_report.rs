@@ -23,6 +23,8 @@ pub const NEST_REPORT_FILENAME: &str = "nest_raport.html";
 pub struct NestReportOptions {
     /// Tytuł / prefiks zlecenia (np. nazwa prefiksu płyt `KUCHNIA`).
     pub job_title: String,
+    /// Opcjonalna nazwa klienta (z tabelki ręcznych formatek lub CSV).
+    pub client_name: Option<String>,
     /// Czy domyślnie pokazywać jasnoszare obróbki wewnętrzne (wiercenia, frezy).
     pub show_inner_ops: bool,
     /// Czy domyślnie włączyć tryb drukarki (czarno-biały, oszczędzający toner).
@@ -33,6 +35,7 @@ impl Default for NestReportOptions {
     fn default() -> Self {
         Self {
             job_title: "ARKUSZ".to_string(),
+            client_name: None,
             show_inner_ops: true,
             print_bw_default: true,
         }
@@ -462,7 +465,7 @@ pub fn render_nesting_html_report(
 <div class="toolbar no-print">
   <span class="toolbar-title">Nanxing Converter — Raport rozkroju</span>
   <span class="toolbar-badge">Płyt: {total_sheets} · Formatek: {total_parts}</span>
-  <span class="toolbar-badge" title="Automatycznie wykryty wzorzec kodów">Wykryty kod: {pattern_summary}</span>
+  <span class="toolbar-badge" title="Automatycznie wykryty wzorzec kodów">Wykryty kod: {pattern_summary}</span>{client_badge}
   <button class="btn-print" onclick="window.print()">🖨 Drukuj (A4 poziomo)</button>
   <span class="toolbar-spacer"></span>
   <label><input type="checkbox" id="chk-bw" {bw_checked}> Tryb drukarki (czarno-biały)</label>
@@ -477,6 +480,13 @@ pub fn render_nesting_html_report(
         total_sheets = total_sheets,
         total_parts = total_parts,
         pattern_summary = escape_html(&pattern.summary()),
+        client_badge = opts
+            .client_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|c| format!(r#"<span class="toolbar-badge">Klient: {}</span>"#, escape_html(c)))
+            .unwrap_or_default(),
         bw_checked = if opts.print_bw_default { "checked" } else { "" },
         ops_checked = if opts.show_inner_ops { "checked" } else { "" },
     );

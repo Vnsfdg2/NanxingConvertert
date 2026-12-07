@@ -14,12 +14,15 @@ use egui::{
 };
 use nanxing_core::biesse_labels::{BiesseLabelExportOptions, export_biesse_labels_package};
 use nanxing_core::config::AppConfig;
-use nanxing_core::csv_edges::{export_split_csv_per_sheet_files, update_csv_with_nesting_file};
+use nanxing_core::csv_edges::{
+    ManualRectCsvRow, build_manual_order_csv_string, export_in_memory_csv_with_nesting,
+    export_split_csv_per_sheet_files, update_csv_with_nesting_file,
+};
 use nanxing_core::dxf_writer::{
     DxfEntity, aci_to_rgb, sync_scene_grain_arrow, tessellate_dxf_open_polyline,
     tessellate_dxf_polyline, transform_dxf_entity_ex,
 };
-use nanxing_core::model::GrainDirection;
+use nanxing_core::model::{EdgeBanding, GrainDirection};
 use nanxing_core::nest_report::{
     NEST_REPORT_FILENAME, NestReportOptions, render_nesting_html_report,
 };
@@ -37,6 +40,7 @@ use nanxing_core::stock_sheets::{
 };
 use nanxing_core::{LoadedStepPanel, format_num};
 
+use crate::rect_table_dialog::{RectTableAction, RectTableDialogState};
 use crate::theme::*;
 use crate::ui_kit::{
     self, BtnSpec, BtnVariant, Icon, ToastKind, btn, draw_icon, ease_out_cubic, icon_btn,
@@ -96,10 +100,20 @@ impl Default for StepNestOverride {
 }
 
 #[derive(Debug, Clone)]
+pub struct InMemoryCsv {
+    pub filename: String,
+    pub content: String,
+    pub client: String,
+    pub row_count: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct StandaloneDxfEntry {
     pub id: u64,
     #[allow(dead_code)]
     pub source_path: PathBuf,
+    pub is_manual_rect: bool,
+    pub raw_manual_row: Option<ManualRectCsvRow>,
     pub enabled: bool,
     pub rotation_override: Option<bool>,
     pub frozen_flag: bool,
@@ -163,6 +177,8 @@ pub struct NestingUiState {
     pub drawer_open: bool,
     pub export_modal_open: bool,
     pub loaded_csv_path: Option<PathBuf>,
+    pub in_memory_csv: Option<InMemoryCsv>,
+    pub rect_table_dlg: RectTableDialogState,
     pub update_csv_on_export: bool,
     pub clipboard: Vec<ClipboardEntry>,
     pub clipboard_collapsed: bool,
@@ -253,6 +269,8 @@ impl Default for NestingUiState {
             drawer_open: false,
             export_modal_open: false,
             loaded_csv_path: None,
+            in_memory_csv: None,
+            rect_table_dlg: RectTableDialogState::default(),
             update_csv_on_export: true,
             clipboard: Vec::new(),
             clipboard_collapsed: false,
@@ -782,6 +800,8 @@ impl NestingUiState {
                     self.dxf_entries.push(StandaloneDxfEntry {
                         id,
                         source_path: path.clone(),
+                        is_manual_rect: false,
+                        raw_manual_row: None,
                         enabled: true,
                         rotation_override: None,
                         frozen_flag: false,
@@ -804,6 +824,147 @@ impl NestingUiState {
         } else {
             format!("Nie udało się wczytać DXF: {last_err}")
         }
+    }
+
+    pub fn has_any_csv(&self) -> bool {
+        self.loaded_csv_path.is_some() || self.in_memory_csv.is_some()
+    }
+
+    pub fn open_rect_table_dialog(&mut self) {
+        let client = self
+            .in_memory_csv
+            .as_ref()
+            .map(|c| c.client.as_str())
+            .unwrap_or("");
+        let existing: Vec<ManualRectCsvRow> = self
+            .dxf_entries
+            .iter()
+            .filter(|e| e.is_manual_rect)
+            .map(|e| {
+                if let Some(ref raw) = e.raw_manual_row {
+                    let mut r = raw.clone();
+                    r.quantity = e.part.quantity;
+                    r.grain = e.part.grain;
+                    r.thickness = e.part.thickness;
+                    r
+                } else {
+                    ManualRectCsvRow {
+                        name: e.part.name.clone(),
+                        length: e.part.length,
+                        width: e.part.width,
+                        thickness: e.part.thickness,
+                        quantity: e.part.quantity,
+                        material: e
+                            .part
+                            .material_group
+                            .split('·')
+                            .nth(1)
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_else(|| "Biały".to_string()),
+                        grain: e.part.grain,
+                        edges: [
+                            e.part.edges.get(1) > 0.01,
+                            e.part.edges.get(2) > 0.01,
+                            e.part.edges.get(3) > 0.01,
+                            e.part.edges.get(4) > 0.01,
+                        ],
+                    }
+                }
+            })
+            .collect();
+        self.rect_table_dlg.open_with_existing(client, &existing);
+    }
+
+    pub fn draw_rect_table_modal(
+        &mut self,
+        ctx: &egui::Context,
+        cfg: &AppConfig,
+    ) -> Option<String> {
+        match self.rect_table_dlg.draw(ctx, self.loaded_csv_path.is_some()) {
+            RectTableAction::Applied { client, rows } => {
+                Some(self.apply_manual_rect_table(client, rows, cfg))
+            }
+            RectTableAction::None => None,
+        }
+    }
+
+    pub fn apply_manual_rect_table(
+        &mut self,
+        client: String,
+        rows: Vec<ManualRectCsvRow>,
+        cfg: &AppConfig,
+    ) -> String {
+        let dxf_opts = cfg.to_dxf_options();
+        self.dxf_entries.retain(|e| !e.is_manual_rect);
+
+        let mut total_pcs = 0usize;
+        for row in &rows {
+            let id = self.next_dxf_id;
+            self.next_dxf_id += 1;
+            let edges = EdgeBanding {
+                face1_bottom: if row.edges[0] { 1.0 } else { 0.0 },
+                face2_top: if row.edges[1] { 1.0 } else { 0.0 },
+                face3_left: if row.edges[2] { 1.0 } else { 0.0 },
+                face4_right: if row.edges[3] { 1.0 } else { 0.0 },
+            };
+            let mut part = NestInputPart::from_manual_rect(
+                id,
+                row.name.clone(),
+                &row.material,
+                row.length,
+                row.width,
+                row.thickness,
+                row.quantity,
+                row.grain,
+                edges,
+                &dxf_opts,
+            );
+            part.mirror_override = Some(false);
+            total_pcs += part.quantity;
+            self.selected_part_id = Some(id);
+            self.dxf_entries.push(StandaloneDxfEntry {
+                id,
+                source_path: PathBuf::new(),
+                is_manual_rect: true,
+                raw_manual_row: Some(row.clone()),
+                enabled: true,
+                rotation_override: None,
+                frozen_flag: false,
+                status_reset: true,
+                part,
+            });
+        }
+
+        let csv_content = build_manual_order_csv_string(&client, &rows);
+        let safe_client: String = client
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let safe_client = safe_client.trim_matches('_');
+        let filename = if safe_client.is_empty() {
+            "formatki_zlecenie.csv".to_string()
+        } else {
+            format!("{safe_client}.csv")
+        };
+        let row_count = rows.len();
+        self.in_memory_csv = Some(InMemoryCsv {
+            filename: filename.clone(),
+            content: csv_content,
+            client,
+            row_count,
+        });
+        self.left_tab = NestLeftTab::Parts;
+
+        format!(
+            "Dodano {row_count} poz. ({total_pcs} szt.) z tabelki · wirtualny CSV w pamięci: {filename}"
+        )
     }
 
     pub fn collect_active_parts(
@@ -1262,6 +1423,11 @@ impl NestingUiState {
                 &sheet_filenames,
                 &NestReportOptions {
                     job_title: prefix.clone(),
+                    client_name: self
+                        .in_memory_csv
+                        .as_ref()
+                        .map(|c| c.client.clone())
+                        .filter(|s| !s.trim().is_empty()),
                     show_inner_ops: self.show_inner_layers,
                     print_bw_default: true,
                 },
@@ -1320,6 +1486,23 @@ impl NestingUiState {
                     " + Biesse (.mno + {}×DrwP)",
                     b_stats.unique_drwp_count
                 ));
+            }
+        }
+        if let Some(ref mem_csv) = self.in_memory_csv {
+            let (m_stats, m_split) = export_in_memory_csv_with_nesting(
+                &mem_csv.content,
+                folder,
+                &mem_csv.filename,
+                &sheet_stems,
+                &res.sheets,
+                cfg.nest_split_csv_per_sheet,
+            )?;
+            csv_note.push_str(&format!(
+                " + {} ({}/{})",
+                mem_csv.filename, m_stats.matched_rows, m_stats.total_rows
+            ));
+            if m_split > 0 {
+                csv_note.push_str(&format!(" + {m_split}× płytowe .csv"));
             }
         }
 
@@ -1778,6 +1961,18 @@ impl NestingUiState {
                                 status_msg = self.open_dxf_files_dialog(&cfg.default_open_dir);
                             } else if open_dxf_dir {
                                 status_msg = self.open_dxf_folder_dialog(&cfg.default_open_dir);
+                            }
+
+                            if btn(
+                                ui,
+                                BtnSpec::new("nest_add_rect_table_btn", "+ Tabela")
+                                    .height(25.0)
+                                    .active(self.rect_table_dlg.open)
+                                    .hint("Wpisz prostokątne formatki w szybkiej tabelce (Klient, Materiał, Obrzeża -> wirtualny CSV)"),
+                            )
+                            .clicked()
+                            {
+                                self.open_rect_table_dialog();
                             }
 
                             if !search_query.trim().is_empty() {
@@ -2684,8 +2879,8 @@ impl NestingUiState {
                                     row_outer_w,
                                     entry.enabled,
                                     &entry.part.name,
-                                    "DXF",
-                                    true,
+                                    if entry.is_manual_rect { "PROST." } else { "DXF" },
+                                    !entry.is_manual_rect,
                                     entry.part.length,
                                     entry.part.width,
                                     entry.part.thickness,
@@ -4138,7 +4333,7 @@ impl NestingUiState {
                         } else {
                             "Najpierw uruchom nesting, aby wygenerować płyty"
                         };
-                        let exp_variant = if self.loaded_csv_path.is_some() {
+                        let exp_variant = if self.has_any_csv() {
                             BtnVariant::Violet
                         } else {
                             BtnVariant::Primary
@@ -4565,13 +4760,13 @@ impl NestingUiState {
                             let exp_enabled = has_sheets && !self.is_running;
                             let exp_reason = "Najpierw uruchom nesting, aby wygenerować płyty";
 
-                            let exp_variant = if self.loaded_csv_path.is_some() {
+                            let exp_variant = if self.has_any_csv() {
                                 BtnVariant::Violet
                             } else {
                                 BtnVariant::Primary
                             };
-                            let exp_hint = if self.loaded_csv_path.is_some() {
-                                "Eksport płyt DXF, raportu HTML i aktualizacja CSV zamówienia (CSV wczytany)"
+                            let exp_hint = if self.has_any_csv() {
+                                "Eksport płyt DXF, raportu HTML i zapis CSV zamówienia (CSV aktywny)"
                             } else {
                                 "Otwiera podgląd eksportu płyt DXF i raportu HTML (bez CSV)"
                             };
@@ -4634,7 +4829,7 @@ impl NestingUiState {
                                         cfg.nest_export_parts_list = !cfg.nest_export_parts_list;
                                         cfg_changed = true;
                                     }
-                                    if self.loaded_csv_path.is_some() {
+                                    if self.has_any_csv() {
                                         let csv_ico = if cfg.nest_split_csv_per_sheet {
                                             Some(Icon::Check)
                                         } else {
@@ -4644,20 +4839,22 @@ impl NestingUiState {
                                             cfg.nest_split_csv_per_sheet = !cfg.nest_split_csv_per_sheet;
                                             cfg_changed = true;
                                         }
-                                        let biesse_ico = if cfg.nest_export_biesse_labels {
-                                            Some(Icon::Check)
-                                        } else {
-                                            None
-                                        };
-                                        if m.item(
-                                            biesse_ico,
-                                            "Generuj naklejki Biesse (.mno + DrwP)",
-                                            "",
-                                            true,
-                                        ) {
-                                            cfg.nest_export_biesse_labels =
-                                                !cfg.nest_export_biesse_labels;
-                                            cfg_changed = true;
+                                        if self.loaded_csv_path.is_some() {
+                                            let biesse_ico = if cfg.nest_export_biesse_labels {
+                                                Some(Icon::Check)
+                                            } else {
+                                                None
+                                            };
+                                            if m.item(
+                                                biesse_ico,
+                                                "Generuj naklejki Biesse (.mno + DrwP)",
+                                                "",
+                                                true,
+                                            ) {
+                                                cfg.nest_export_biesse_labels =
+                                                    !cfg.nest_export_biesse_labels;
+                                                cfg_changed = true;
+                                            }
                                         }
                                     }
                                 },

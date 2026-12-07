@@ -423,21 +423,27 @@ impl NanxingStudioApp {
     }
 
     fn open_csv_viewer(&mut self) {
-        let Some(path) = self.nesting.loaded_csv_path.clone() else {
-            self.set_status("Najpierw wczytaj plik CSV zamówienia (Ctrl+L)");
+        if let Some(path) = self.nesting.loaded_csv_path.clone() {
+            if let Err(err) = self.csv_viewer.open_file(&path) {
+                self.set_status(format!("Błąd podglądu CSV: {err}"));
+            }
             return;
-        };
-        if let Err(err) = self.csv_viewer.open_file(&path) {
-            self.set_status(format!("Błąd podglądu CSV: {err}"));
         }
+        if self.nesting.in_memory_csv.is_some() {
+            self.nesting.mode_active = true;
+            self.nesting.open_rect_table_dialog();
+            return;
+        }
+        self.set_status("Najpierw wczytaj plik CSV zamówienia (Ctrl+L)");
     }
 
     fn clear_csv_from_project(&mut self) {
-        if self.nesting.loaded_csv_path.is_none() {
+        if self.nesting.loaded_csv_path.is_none() && self.nesting.in_memory_csv.is_none() {
             return;
         }
         self.push_undo("Usunięcie CSV z projektu");
         self.nesting.loaded_csv_path = None;
+        self.nesting.in_memory_csv = None;
         self.csv_matched_panels = 0;
         for panel in &mut self.panels {
             for face in 1u8..=4u8 {
@@ -885,6 +891,10 @@ impl eframe::App for NanxingStudioApp {
         }
         self.draw_center_panel(ctx);
         self.draw_modals(ctx);
+        if let Some(rt_msg) = self.nesting.draw_rect_table_modal(ctx, &self.cfg) {
+            self.set_status(rt_msg.clone());
+            ui_kit::push_toast(ctx, ToastKind::Success, rt_msg);
+        }
 
         if self.mill_dlg.is_open() {
             let mut mill_act = MillEditorAction::None;
@@ -978,6 +988,7 @@ impl NanxingStudioApp {
         let mut act_open_step_files = false;
         let mut act_open_dxf_files = false;
         let mut act_open_dxf_dir = false;
+        let mut act_open_rect_table = false;
         let mut act_open_csv = false;
         let mut act_preview_csv = false;
         let mut act_clear_csv = false;
@@ -1171,6 +1182,10 @@ impl NanxingStudioApp {
                                 if m.item(Some(Icon::Folder), "Folder DXF…", "", true) {
                                     act_open_dxf_dir = true;
                                 }
+                                m.separator();
+                                if m.item(Some(Icon::Plus), "Wpisz formatki prostokątne…", "", true) {
+                                    act_open_rect_table = true;
+                                }
                             }
                         },
                     );
@@ -1188,7 +1203,13 @@ impl NanxingStudioApp {
                         .as_ref()
                         .and_then(|p| p.file_name())
                         .and_then(|n| n.to_str())
-                        .map(|s| s.to_string());
+                        .map(|s| s.to_string())
+                        .or_else(|| {
+                            self.nesting
+                                .in_memory_csv
+                                .as_ref()
+                                .map(|c| format!("{} (pamięć)", c.filename))
+                        });
                     let has_csv = csv_fname.is_some();
 
                     let csv_display = csv_fname.as_deref().map(|name| {
@@ -1268,11 +1289,17 @@ impl NanxingStudioApp {
                         csv_open = !csv_open;
                     }
                     if csv_open {
-                        let matched_info = format!(
-                            "Dopasowanie: {} z {} formatek",
-                            self.csv_matched_panels,
-                            self.panels.len()
-                        );
+                        let matched_info = if self.nesting.loaded_csv_path.is_some() {
+                            format!(
+                                "Dopasowanie: {} z {} formatek",
+                                self.csv_matched_panels,
+                                self.panels.len()
+                            )
+                        } else if let Some(ref mem) = self.nesting.in_memory_csv {
+                            format!("W pamięci: {} poz. (zapis przy eksporcie)", mem.row_count)
+                        } else {
+                            String::new()
+                        };
                         let closed = show_popup_menu_at_width(
                             ctx,
                             csv_pop_id,
@@ -1524,6 +1551,10 @@ impl NanxingStudioApp {
                 self.set_status(msg);
             }
         }
+        if act_open_rect_table {
+            self.nesting.mode_active = true;
+            self.nesting.open_rect_table_dialog();
+        }
         if act_open_csv {
             self.open_csv_edges_dialog();
         }
@@ -1600,7 +1631,7 @@ impl NanxingStudioApp {
 
     fn draw_drill_bottom_bar(&mut self, ctx: &egui::Context) {
         let has_panels = !self.panels.is_empty();
-        let has_csv = self.nesting.loaded_csv_path.is_some();
+        let has_csv = self.nesting.has_any_csv();
         let is_dxf = self.viewport.view_mode == ViewMode::Dxf2D;
         let mut export_kind: Option<ExportModalKind> = None;
         let mut do_recalc = false;

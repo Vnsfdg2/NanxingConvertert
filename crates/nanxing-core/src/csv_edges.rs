@@ -651,6 +651,267 @@ pub fn split_csv_per_sheet_str(
     Ok(result)
 }
 
+/// Wiersz ręcznie wpisanej formatki prostokątnej (do syntezy wirtualnego CSV w pamięci).
+#[derive(Debug, Clone)]
+pub struct ManualRectCsvRow {
+    pub name: String,
+    pub length: f64,
+    pub width: f64,
+    pub thickness: f64,
+    pub quantity: usize,
+    pub material: String,
+    pub grain: crate::model::GrainDirection,
+    /// `[Dół (F1), Góra (F2), Lewo (F3), Prawo (F4)]` — prosty przełącznik WŁ/WYŁ bez grubości.
+    pub edges: [bool; 4],
+}
+
+fn fmt_csv_num_clean(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-3 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+/// Buduje wirtualny CSV w pamięci zgodny z naszym formatem (kolumny z nazwą, wymiarami, obrzeżami
+/// F1..F4, grubością, materiałem, słojem i klientem; dopełniony do 34 kolumn pod pozycje Biesse 35..38).
+pub fn build_manual_order_csv_string(client: &str, rows: &[ManualRectCsvRow]) -> String {
+    let mut out_rows: Vec<Vec<String>> = Vec::with_capacity(rows.len() + 1);
+    let mut header = vec![
+        "Nazwa".to_string(),
+        "Dlugosc".to_string(),
+        "Szerokosc".to_string(),
+        "Ilosc".to_string(),
+        "F1_Dol".to_string(),
+        "F2_Gora".to_string(),
+        "F3_Lewo".to_string(),
+        "F4_Prawo".to_string(),
+        "Grubosc".to_string(),
+        "Material".to_string(),
+        "Sloj".to_string(),
+        "Klient".to_string(),
+    ];
+    while header.len() < CSV_NEST_START_COL_IDX {
+        header.push(String::new());
+    }
+    out_rows.push(header);
+
+    let client_clean = client.trim().to_string();
+    for r in rows {
+        if r.quantity == 0 || r.length <= 0.0 || r.width <= 0.0 {
+            continue;
+        }
+        let grain_lbl = match r.grain {
+            crate::model::GrainDirection::Length => "X",
+            crate::model::GrainDirection::Width => "Y",
+            crate::model::GrainDirection::None => "",
+        };
+        let mut rec = vec![
+            r.name.trim().to_string(),
+            fmt_csv_num_clean(r.length),
+            fmt_csv_num_clean(r.width),
+            r.quantity.to_string(),
+            if r.edges[0] { "1".to_string() } else { String::new() },
+            if r.edges[1] { "1".to_string() } else { String::new() },
+            if r.edges[2] { "1".to_string() } else { String::new() },
+            if r.edges[3] { "1".to_string() } else { String::new() },
+            fmt_csv_num_clean(r.thickness),
+            r.material.trim().to_string(),
+            grain_lbl.to_string(),
+            client_clean.clone(),
+        ];
+        while rec.len() < CSV_NEST_START_COL_IDX {
+            rec.push(String::new());
+        }
+        out_rows.push(rec);
+    }
+
+    serialize_csv_rows(&out_rows, b';', true, true).unwrap_or_default()
+}
+
+/// Zapisuje wirtualny CSV z pamięci do folderu eksportu (uzupełniając kolumny 35..38 pozycjami
+/// Biesse `.MNO` oraz opcjonalnie generując osobne pliki CSV per płyta).
+pub fn export_in_memory_csv_with_nesting(
+    csv_text: &str,
+    output_dir: &Path,
+    csv_filename: &str,
+    sheet_stems: &[String],
+    sheets: &[NestedSheet],
+    split_per_sheet: bool,
+) -> Result<(CsvNestUpdateStats, usize), String> {
+    let (updated_csv, stats) = update_csv_with_nesting_str(csv_text, sheets)?;
+    let main_path = output_dir.join(csv_filename);
+    fs::write(&main_path, updated_csv.as_bytes())
+        .map_err(|e| format!("Nie można zapisać CSV '{}': {e}", main_path.display()))?;
+
+    let mut split_cnt = 0usize;
+    if split_per_sheet {
+        let per_sheet = split_csv_per_sheet_str(csv_text, sheets)?;
+        for (idx, (sheet_csv, row_cnt)) in per_sheet.into_iter().enumerate() {
+            if row_cnt == 0 {
+                continue;
+            }
+            let stem = sheet_stems
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("ARKUSZ_{:02}", idx + 1));
+            let p = output_dir.join(format!("{stem}.csv"));
+            fs::write(&p, sheet_csv.as_bytes())
+                .map_err(|e| format!("Nie można zapisać płytowego CSV '{}': {e}", p.display()))?;
+            split_cnt += 1;
+        }
+    }
+
+    Ok((stats, split_cnt))
+}
+
+/// Parsuje wiersze wklejone ze schowka (Excel / LibreOffice Calc / prosty CSV) do tabelki formatek.
+/// Obsługuje separator `\t` (Excel) lub `;` / `,` oraz formaty:
+/// - `Długość; Szerokość [; Szt [; Nazwa]]`
+/// - `Nazwa; Długość; Szerokość [; Szt [; D; G; L; P [; Materiał [; Grubość]]]]`
+pub fn parse_manual_rect_clipboard(
+    text: &str,
+    default_material: &str,
+    default_thickness: f64,
+    start_seq: usize,
+) -> Vec<ManualRectCsvRow> {
+    let mut out = Vec::new();
+    let parse_f = |s: &str| -> Option<f64> {
+        let t = s.trim().replace(',', ".");
+        if t.is_empty() {
+            return None;
+        }
+        t.parse::<f64>().ok()
+    };
+    let parse_edge_bool = |s: Option<&str>| -> bool {
+        let t = s.unwrap_or("").trim().to_ascii_lowercase();
+        if t.is_empty() || t == "0" || t == "-" || t == "nie" || t == "false" || t == "brak" {
+            return false;
+        }
+        if let Ok(v) = t.replace(',', ".").parse::<f64>() {
+            return v > 0.01;
+        }
+        true
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let delim = if trimmed.contains('\t') {
+            '\t'
+        } else if trimmed.contains(';') {
+            ';'
+        } else {
+            ','
+        };
+        let cols: Vec<&str> = trimmed.split(delim).map(|s| s.trim()).collect();
+        if cols.len() < 2 {
+            continue;
+        }
+
+        // Pomiń wiersz nagłówkowy
+        let c0_low = cols[0].to_ascii_lowercase();
+        if matches!(
+            c0_low.as_str(),
+            "nazwa" | "name" | "id" | "kod" | "dlugosc" | "długość" | "l" | "x"
+        ) {
+            continue;
+        }
+
+        let seq = start_seq + out.len() + 1;
+        // Wariant A: kolumna 0 i 1 to liczby (`Długość; Szerokość [; Szt [; Nazwa]]`)
+        if let (Some(l), Some(w)) = (parse_f(cols[0]), parse_f(cols[1])) {
+            if l > 1.0 && w > 1.0 {
+                let qty = cols
+                    .get(2)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .max(1);
+                let name = cols
+                    .get(3)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| (*s).to_string())
+                    .unwrap_or_else(|| format!("F{seq:02}"));
+                let edges = [
+                    parse_edge_bool(cols.get(4).copied()),
+                    parse_edge_bool(cols.get(5).copied()),
+                    parse_edge_bool(cols.get(6).copied()),
+                    parse_edge_bool(cols.get(7).copied()),
+                ];
+                let material = cols
+                    .get(8)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| (*s).to_string())
+                    .unwrap_or_else(|| default_material.to_string());
+                let thickness = cols
+                    .get(9)
+                    .and_then(|s| parse_f(s))
+                    .filter(|&v| v > 0.5)
+                    .unwrap_or(default_thickness);
+                out.push(ManualRectCsvRow {
+                    name,
+                    length: l,
+                    width: w,
+                    thickness,
+                    quantity: qty,
+                    material,
+                    grain: crate::model::GrainDirection::None,
+                    edges,
+                });
+            }
+            continue;
+        }
+
+        // Wariant B: kolumna 0 to Nazwa, kolumny 1 i 2 to Długość i Szerokość
+        if cols.len() >= 3 {
+            if let (Some(l), Some(w)) = (parse_f(cols[1]), parse_f(cols[2])) {
+                if l > 1.0 && w > 1.0 {
+                    let name = if cols[0].is_empty() {
+                        format!("F{seq:02}")
+                    } else {
+                        cols[0].to_string()
+                    };
+                    let qty = cols
+                        .get(3)
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .max(1);
+                    let edges = [
+                        parse_edge_bool(cols.get(4).copied()),
+                        parse_edge_bool(cols.get(5).copied()),
+                        parse_edge_bool(cols.get(6).copied()),
+                        parse_edge_bool(cols.get(7).copied()),
+                    ];
+                    let material = cols
+                        .get(8)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| (*s).to_string())
+                        .unwrap_or_else(|| default_material.to_string());
+                    let thickness = cols
+                        .get(9)
+                        .and_then(|s| parse_f(s))
+                        .filter(|&v| v > 0.5)
+                        .unwrap_or(default_thickness);
+                    out.push(ManualRectCsvRow {
+                        name,
+                        length: l,
+                        width: w,
+                        thickness,
+                        quantity: qty,
+                        material,
+                        grain: crate::model::GrainDirection::None,
+                        edges,
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
 fn detect_csv_name_column(header: &[String]) -> usize {
     for (idx, h) in header.iter().enumerate() {
         let low = h.trim().to_ascii_lowercase();
@@ -972,5 +1233,84 @@ FORMATKA_WIOR;784;482;18;1;Wieniec dolny;;;;;;;;6950;;;WIOROWA;LUMENA;;;;0;1D0K;
         let (decoded_u16, enc) = decode_csv_bytes(&encoded_u16);
         assert_eq!(enc, CsvEncoding::Utf16LeBom);
         assert_eq!(decoded_u16, out);
+    }
+
+    #[test]
+    fn manual_rect_clipboard_and_in_memory_csv_nesting_roundtrip() {
+        use crate::dxf_writer::DxfExportOptions;
+        use crate::model::GrainDirection;
+        use crate::nesting::{NestConfig, NestEngineMode, NestInputPart};
+        use crate::rect_nesting::pack_rectangular_sheet_with_demands;
+
+        let pasted = "Nazwa\tDł\tSzer\tSzt\tD\tG\tL\tP\nBOK_L\t720\t560\t2\t1\t0\t1\t0\n564\t520\t2\tPOLKA\t1\t0\t0\t0\n";
+        let rows = parse_manual_rect_clipboard(pasted, "Biały W980", 18.0, 0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "BOK_L");
+        assert_eq!(rows[0].edges, [true, false, true, false]);
+        assert_eq!(rows[1].name, "POLKA");
+        assert_eq!(rows[1].quantity, 2);
+
+        let csv_mem = build_manual_order_csv_string("Kowalski", &rows);
+        assert!(csv_mem.contains("Kowalski"));
+        assert!(csv_mem.contains("Biały W980"));
+
+        let dxf_opts = DxfExportOptions::default();
+        let parts: Vec<NestInputPart> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let edges = EdgeBanding {
+                    face1_bottom: if r.edges[0] { 1.0 } else { 0.0 },
+                    face2_top: if r.edges[1] { 1.0 } else { 0.0 },
+                    face3_left: if r.edges[2] { 1.0 } else { 0.0 },
+                    face4_right: if r.edges[3] { 1.0 } else { 0.0 },
+                };
+                NestInputPart::from_manual_rect(
+                    200_000 + i as u64,
+                    r.name.clone(),
+                    &r.material,
+                    r.length,
+                    r.width,
+                    r.thickness,
+                    r.quantity,
+                    GrainDirection::Length,
+                    edges,
+                    &dxf_opts,
+                )
+            })
+            .collect();
+        // Każda ręczna formatka ma warstwę KONTUR oraz STRZALKA (gdy słój != None)
+        assert!(parts[0].scene.layers.iter().any(|l| l.name == "KONTUR"));
+        assert!(parts[0].scene.layers.iter().any(|l| l.name == "STRZALKA"));
+        assert_eq!(parts[0].material_group, "18mm · Biały W980");
+
+        let mut demands: HashMap<u64, usize> = parts.iter().map(|p| (p.part_id, p.quantity)).collect();
+        let mut counters = HashMap::new();
+        let cfg = NestConfig {
+            engine_mode: NestEngineMode::MaxRects,
+            ..NestConfig::default()
+        };
+        let sheet = pack_rectangular_sheet_with_demands(
+            0,
+            "18mm · Biały W980",
+            2800.0,
+            2070.0,
+            None,
+            &[],
+            &parts,
+            &mut demands,
+            &mut counters,
+            &cfg,
+        )
+        .expect("sheet packed");
+        assert_eq!(sheet.placed.len(), 4);
+
+        let (updated_csv, stats) = update_csv_with_nesting_str(&csv_mem, &[sheet.clone()]).unwrap();
+        assert_eq!(stats.matched_rows, 2);
+        assert!(updated_csv.contains("Nest_Plyta"));
+
+        let split = split_csv_per_sheet_str(&csv_mem, &[sheet]).unwrap();
+        assert_eq!(split.len(), 1);
+        assert_eq!(split[0].1, 2);
     }
 }
