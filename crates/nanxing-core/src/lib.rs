@@ -1,4 +1,6 @@
 pub mod biesse_labels;
+pub mod cix_planner;
+pub mod cix_writer;
 pub mod clamps;
 pub mod code_pattern;
 pub mod config;

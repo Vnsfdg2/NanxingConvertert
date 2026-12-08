@@ -5,6 +5,53 @@ use crate::dxf_writer::{DxfContourMode, DxfExportOptions};
 use crate::model::{ConvertOptions, GrainDirection};
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct CixDrillEntry {
+    pub dia_mm: f64,
+    pub tnm: String,
+    pub ios: f64,
+    pub wsp: f64,
+}
+
+impl CixDrillEntry {
+    pub fn default_biesse_drills() -> Vec<Self> {
+        vec![
+            Self { dia_mm: 3.0, tnm: "WNP-3X18".to_string(), ios: 2500.0, wsp: 2500.0 },
+            Self { dia_mm: 4.0, tnm: "WNP-4X30".to_string(), ios: 2500.0, wsp: 2500.0 },
+            Self { dia_mm: 5.0, tnm: "WNP-5X30".to_string(), ios: 2500.0, wsp: 2500.0 },
+            Self { dia_mm: 7.0, tnm: "WNP-7X35".to_string(), ios: 2500.0, wsp: 2500.0 },
+            Self { dia_mm: 8.0, tnm: "WNP-8X35".to_string(), ios: 2500.0, wsp: 2500.0 },
+            Self { dia_mm: 35.0, tnm: "PUSZKI_35".to_string(), ios: 2500.0, wsp: 2500.0 },
+        ]
+    }
+
+    pub fn format_list(drills: &[Self]) -> String {
+        drills
+            .iter()
+            .map(|d| format!("{}:{}:{}:{}", d.dia_mm, d.tnm.trim(), d.ios, d.wsp))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    pub fn parse_list(s: &str) -> Vec<Self> {
+        let mut out = Vec::new();
+        for item in s.split(';') {
+            let parts: Vec<&str> = item.trim().split(':').collect();
+            if parts.len() >= 2 {
+                if let Ok(dia_mm) = parts[0].trim().replace(',', ".").parse::<f64>() {
+                    let tnm = parts[1].trim().to_string();
+                    if !tnm.is_empty() && dia_mm > 0.0 {
+                        let ios = parts.get(2).and_then(|v| v.trim().parse().ok()).unwrap_or(2500.0);
+                        let wsp = parts.get(3).and_then(|v| v.trim().parse().ok()).unwrap_or(2500.0);
+                        out.push(Self { dia_mm, tnm, ios, wsp });
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     // [Paths]
     pub default_open_dir: String,
@@ -112,6 +159,40 @@ pub struct AppConfig {
     pub nest_biesse_base_dir: String,
     pub nest_biesse_label_name: String,
     pub nest_biesse_layout_name: String,
+
+    // [BiesseCix]
+    pub cix_material_preset: String,
+    pub cix_chip_tnm: String,
+    pub cix_chip_dp: f64,
+    pub cix_chip_rsp: f64,
+    pub cix_chip_wsp: f64,
+    pub cix_chip_ios: f64,
+    pub cix_chip_dsp: f64,
+    pub cix_chip_ims: f64,
+    pub cix_chip_gin: f64,
+    pub cix_chip_gou: f64,
+    pub cix_mdf_tnm: String,
+    pub cix_mdf_dp: f64,
+    pub cix_mdf_rsp: f64,
+    pub cix_mdf_wsp: f64,
+    pub cix_mdf_ios: f64,
+    pub cix_mdf_dsp: f64,
+    pub cix_mdf_ims: f64,
+    pub cix_mdf_gin: f64,
+    pub cix_mdf_gou: f64,
+    pub cix_groove_tnm: String,
+    pub cix_groove_rsp: f64,
+    pub cix_groove_wsp: f64,
+    pub cix_groove_ios: f64,
+    pub cix_drills: Vec<CixDrillEntry>,
+    pub cix_plinth_offset_mm: f64,
+    pub cix_plinth_max_width_mm: f64,
+    pub cix_plinth_min_aspect: f64,
+    pub cix_ils_w_support: f64,
+    pub cix_ils_w_anchor: f64,
+    pub cix_ils_w_travel: f64,
+    pub cix_ils_iterations: usize,
+    pub cix_outer_edge_support: f64,
 }
 
 impl Default for AppConfig {
@@ -215,6 +296,39 @@ impl Default for AppConfig {
             nest_biesse_base_dir: r"C:\WNC\home\d_xnc\p_p\prog\bNest".to_string(),
             nest_biesse_label_name: "ACRON_01".to_string(),
             nest_biesse_layout_name: "ACRON_1".to_string(),
+
+            cix_material_preset: "chipboard".to_string(),
+            cix_chip_tnm: "ACRON_Z2".to_string(),
+            cix_chip_dp: 0.3,
+            cix_chip_rsp: 22000.0,
+            cix_chip_wsp: 13000.0,
+            cix_chip_ios: 7000.0,
+            cix_chip_dsp: 7000.0,
+            cix_chip_ims: 7000.0,
+            cix_chip_gin: 1.0,
+            cix_chip_gou: 1.0,
+            cix_mdf_tnm: "ROZ-12X24-Z3".to_string(),
+            cix_mdf_dp: 0.15,
+            cix_mdf_rsp: 20000.0,
+            cix_mdf_wsp: 14000.0,
+            cix_mdf_ios: 9000.0,
+            cix_mdf_dsp: 9000.0,
+            cix_mdf_ims: 7500.0,
+            cix_mdf_gin: 0.0,
+            cix_mdf_gou: 0.0,
+            cix_groove_tnm: "ACRON_Z2".to_string(),
+            cix_groove_rsp: 22000.0,
+            cix_groove_wsp: 7000.0,
+            cix_groove_ios: 7000.0,
+            cix_drills: CixDrillEntry::default_biesse_drills(),
+            cix_plinth_offset_mm: 100.0,
+            cix_plinth_max_width_mm: 160.0,
+            cix_plinth_min_aspect: 6.0,
+            cix_ils_w_support: 1.0,
+            cix_ils_w_anchor: 1.0,
+            cix_ils_w_travel: 1.0,
+            cix_ils_iterations: 360,
+            cix_outer_edge_support: 0.25,
         }
     }
 }
@@ -410,7 +524,41 @@ impl AppConfig {
              nest_export_biesse_labels = {}\r\n\
              nest_biesse_base_dir = {}\r\n\
              nest_biesse_label_name = {}\r\n\
-             nest_biesse_layout_name = {}\r\n",
+             nest_biesse_layout_name = {}\r\n\
+             \r\n\
+             [BiesseCix]\r\n\
+             cix_material_preset = {}\r\n\
+             cix_chip_tnm = {}\r\n\
+             cix_chip_dp = {}\r\n\
+             cix_chip_rsp = {}\r\n\
+             cix_chip_wsp = {}\r\n\
+             cix_chip_ios = {}\r\n\
+             cix_chip_dsp = {}\r\n\
+             cix_chip_ims = {}\r\n\
+             cix_chip_gin = {}\r\n\
+             cix_chip_gou = {}\r\n\
+             cix_mdf_tnm = {}\r\n\
+             cix_mdf_dp = {}\r\n\
+             cix_mdf_rsp = {}\r\n\
+             cix_mdf_wsp = {}\r\n\
+             cix_mdf_ios = {}\r\n\
+             cix_mdf_dsp = {}\r\n\
+             cix_mdf_ims = {}\r\n\
+             cix_mdf_gin = {}\r\n\
+             cix_mdf_gou = {}\r\n\
+             cix_groove_tnm = {}\r\n\
+             cix_groove_rsp = {}\r\n\
+             cix_groove_wsp = {}\r\n\
+             cix_groove_ios = {}\r\n\
+             cix_drills = {}\r\n\
+             cix_plinth_offset_mm = {}\r\n\
+             cix_plinth_max_width_mm = {}\r\n\
+             cix_plinth_min_aspect = {}\r\n\
+             cix_ils_w_support = {}\r\n\
+             cix_ils_w_anchor = {}\r\n\
+             cix_ils_w_travel = {}\r\n\
+             cix_ils_iterations = {}\r\n\
+             cix_outer_edge_support = {}\r\n",
             self.default_open_dir,
             self.default_save_dir,
             self.default_csv_dir,
@@ -502,6 +650,38 @@ impl AppConfig {
             self.nest_biesse_base_dir,
             self.nest_biesse_label_name,
             self.nest_biesse_layout_name,
+            self.cix_material_preset,
+            self.cix_chip_tnm,
+            self.cix_chip_dp,
+            self.cix_chip_rsp,
+            self.cix_chip_wsp,
+            self.cix_chip_ios,
+            self.cix_chip_dsp,
+            self.cix_chip_ims,
+            self.cix_chip_gin,
+            self.cix_chip_gou,
+            self.cix_mdf_tnm,
+            self.cix_mdf_dp,
+            self.cix_mdf_rsp,
+            self.cix_mdf_wsp,
+            self.cix_mdf_ios,
+            self.cix_mdf_dsp,
+            self.cix_mdf_ims,
+            self.cix_mdf_gin,
+            self.cix_mdf_gou,
+            self.cix_groove_tnm,
+            self.cix_groove_rsp,
+            self.cix_groove_wsp,
+            self.cix_groove_ios,
+            CixDrillEntry::format_list(&self.cix_drills),
+            self.cix_plinth_offset_mm,
+            self.cix_plinth_max_width_mm,
+            self.cix_plinth_min_aspect,
+            self.cix_ils_w_support,
+            self.cix_ils_w_anchor,
+            self.cix_ils_w_travel,
+            self.cix_ils_iterations,
+            self.cix_outer_edge_support,
         )
     }
 
@@ -979,6 +1159,113 @@ impl AppConfig {
                     if !val.trim().is_empty() {
                         cfg.nest_biesse_layout_name = val.trim().to_string();
                     }
+                }
+                "cix_material_preset" => {
+                    if !val.trim().is_empty() {
+                        cfg.cix_material_preset = val.trim().to_string();
+                    }
+                }
+                "cix_chip_tnm" => {
+                    if !val.trim().is_empty() {
+                        cfg.cix_chip_tnm = val.trim().to_string();
+                    }
+                }
+                "cix_chip_dp" => {
+                    if let Ok(n) = val.parse() { cfg.cix_chip_dp = n; }
+                }
+                "cix_chip_rsp" => {
+                    if let Ok(n) = val.parse() { cfg.cix_chip_rsp = n; }
+                }
+                "cix_chip_wsp" => {
+                    if let Ok(n) = val.parse() { cfg.cix_chip_wsp = n; }
+                }
+                "cix_chip_ios" => {
+                    if let Ok(n) = val.parse() { cfg.cix_chip_ios = n; }
+                }
+                "cix_chip_dsp" => {
+                    if let Ok(n) = val.parse() { cfg.cix_chip_dsp = n; }
+                }
+                "cix_chip_ims" => {
+                    if let Ok(n) = val.parse() { cfg.cix_chip_ims = n; }
+                }
+                "cix_chip_gin" => {
+                    if let Ok(n) = val.parse() { cfg.cix_chip_gin = n; }
+                }
+                "cix_chip_gou" => {
+                    if let Ok(n) = val.parse() { cfg.cix_chip_gou = n; }
+                }
+                "cix_mdf_tnm" => {
+                    if !val.trim().is_empty() {
+                        cfg.cix_mdf_tnm = val.trim().to_string();
+                    }
+                }
+                "cix_mdf_dp" => {
+                    if let Ok(n) = val.parse() { cfg.cix_mdf_dp = n; }
+                }
+                "cix_mdf_rsp" => {
+                    if let Ok(n) = val.parse() { cfg.cix_mdf_rsp = n; }
+                }
+                "cix_mdf_wsp" => {
+                    if let Ok(n) = val.parse() { cfg.cix_mdf_wsp = n; }
+                }
+                "cix_mdf_ios" => {
+                    if let Ok(n) = val.parse() { cfg.cix_mdf_ios = n; }
+                }
+                "cix_mdf_dsp" => {
+                    if let Ok(n) = val.parse() { cfg.cix_mdf_dsp = n; }
+                }
+                "cix_mdf_ims" => {
+                    if let Ok(n) = val.parse() { cfg.cix_mdf_ims = n; }
+                }
+                "cix_mdf_gin" => {
+                    if let Ok(n) = val.parse() { cfg.cix_mdf_gin = n; }
+                }
+                "cix_mdf_gou" => {
+                    if let Ok(n) = val.parse() { cfg.cix_mdf_gou = n; }
+                }
+                "cix_groove_tnm" => {
+                    if !val.trim().is_empty() {
+                        cfg.cix_groove_tnm = val.trim().to_string();
+                    }
+                }
+                "cix_groove_rsp" => {
+                    if let Ok(n) = val.parse() { cfg.cix_groove_rsp = n; }
+                }
+                "cix_groove_wsp" => {
+                    if let Ok(n) = val.parse() { cfg.cix_groove_wsp = n; }
+                }
+                "cix_groove_ios" => {
+                    if let Ok(n) = val.parse() { cfg.cix_groove_ios = n; }
+                }
+                "cix_drills" => {
+                    let parsed = CixDrillEntry::parse_list(val);
+                    if !parsed.is_empty() {
+                        cfg.cix_drills = parsed;
+                    }
+                }
+                "cix_plinth_offset_mm" => {
+                    if let Ok(n) = val.parse() { cfg.cix_plinth_offset_mm = n; }
+                }
+                "cix_plinth_max_width_mm" => {
+                    if let Ok(n) = val.parse() { cfg.cix_plinth_max_width_mm = n; }
+                }
+                "cix_plinth_min_aspect" => {
+                    if let Ok(n) = val.parse() { cfg.cix_plinth_min_aspect = n; }
+                }
+                "cix_ils_w_support" => {
+                    if let Ok(n) = val.parse() { cfg.cix_ils_w_support = n; }
+                }
+                "cix_ils_w_anchor" => {
+                    if let Ok(n) = val.parse() { cfg.cix_ils_w_anchor = n; }
+                }
+                "cix_ils_w_travel" => {
+                    if let Ok(n) = val.parse() { cfg.cix_ils_w_travel = n; }
+                }
+                "cix_ils_iterations" => {
+                    if let Ok(n) = val.parse() { cfg.cix_ils_iterations = n; }
+                }
+                "cix_outer_edge_support" => {
+                    if let Ok(n) = val.parse() { cfg.cix_outer_edge_support = n; }
                 }
                 _ => {}
             }

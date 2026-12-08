@@ -4,7 +4,7 @@ use egui::{
     Align, Align2, Color32, FontId, Frame, Id, Key, Label, Layout, Margin, Order, Pos2, Rect,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, Vec2,
 };
-use nanxing_core::config::AppConfig;
+use nanxing_core::config::{AppConfig, CixDrillEntry};
 use nanxing_core::format_num;
 use std::collections::HashMap;
 
@@ -31,6 +31,7 @@ const COL_GAP: f32 = 16.0;
 pub enum SettingsCategory {
     Paths,
     DxfBsolid,
+    BiesseCix,
     RulesDrilling,
     Lamello,
     MachineClamps,
@@ -38,9 +39,10 @@ pub enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    pub const ALL: [SettingsCategory; 6] = [
+    pub const ALL: [SettingsCategory; 7] = [
         SettingsCategory::Paths,
         SettingsCategory::DxfBsolid,
+        SettingsCategory::BiesseCix,
         SettingsCategory::RulesDrilling,
         SettingsCategory::Lamello,
         SettingsCategory::MachineClamps,
@@ -51,6 +53,7 @@ impl SettingsCategory {
         match self {
             Self::Paths => "Ścieżki i Eksport",
             Self::DxfBsolid => "Eksport DXF",
+            Self::BiesseCix => "Biesse CIX",
             Self::RulesDrilling => "Reguły i Wiercenie",
             Self::Lamello => "Lamello P14",
             Self::MachineClamps => "Maszyna i Mocowanie",
@@ -62,6 +65,7 @@ impl SettingsCategory {
         match self {
             Self::Paths => "ŚCIEŻKI I EKSPORT (PODFOLDERY SCX / DXF)",
             Self::DxfBsolid => "EKSPORT 2D DXF (BSOLID / NAKLEJKI)",
+            Self::BiesseCix => "BIESSE CIX (NARZĘDZIA BSOLID I WIERTŁA)",
             Self::RulesDrilling => "REGUŁY I WIERCENIE",
             Self::Lamello => "LAMELLO P14",
             Self::MachineClamps => "MASZYNA I MOCOWANIE",
@@ -843,6 +847,90 @@ impl SettingsDialogState {
                                                                     6.0..=30.0,
                                                                 );
                                                             }
+                                                            SettingsCategory::BiesseCix => {
+                                                                path_like_text_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Frez — płyta wiórowa (TNM)",
+                                                                    "Dokładna nazwa freza w bSolid (np. ACRON_Z2) dla rozkroju płyty wiórowej.",
+                                                                    &mut cfg.cix_chip_tnm,
+                                                                    &def.cix_chip_tnm,
+                                                                );
+                                                                num_row(
+                                                                    ui,
+                                                                    bufs,
+                                                                    row_w,
+                                                                    "Wiórowa — naddatek przelotowy (DP)",
+                                                                    "Głębokość poniżej płyty przy THR=1 (domyślnie 0.3 mm).",
+                                                                    "mm",
+                                                                    &mut cfg.cix_chip_dp,
+                                                                    def.cix_chip_dp,
+                                                                    0.0..=3.0,
+                                                                );
+                                                                num_row(
+                                                                    ui,
+                                                                    bufs,
+                                                                    row_w,
+                                                                    "Wiórowa — posuw roboczy (WSP)",
+                                                                    "Posuw roboczy freza w mm/min (domyślnie 13000).",
+                                                                    "mm/min",
+                                                                    &mut cfg.cix_chip_wsp,
+                                                                    def.cix_chip_wsp,
+                                                                    1000.0..=30000.0,
+                                                                );
+                                                                path_like_text_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Frez — MDF (TNM)",
+                                                                    "Dokładna nazwa freza w bSolid (np. ROZ-12X24-Z3) dla rozkroju MDF.",
+                                                                    &mut cfg.cix_mdf_tnm,
+                                                                    &def.cix_mdf_tnm,
+                                                                );
+                                                                num_row(
+                                                                    ui,
+                                                                    bufs,
+                                                                    row_w,
+                                                                    "MDF — naddatek przelotowy (DP)",
+                                                                    "Głębokość poniżej płyty przy THR=1 (domyślnie 0.15 mm).",
+                                                                    "mm",
+                                                                    &mut cfg.cix_mdf_dp,
+                                                                    def.cix_mdf_dp,
+                                                                    0.0..=3.0,
+                                                                );
+                                                                num_row(
+                                                                    ui,
+                                                                    bufs,
+                                                                    row_w,
+                                                                    "MDF — posuw roboczy (WSP)",
+                                                                    "Posuw roboczy freza w mm/min (domyślnie 14000).",
+                                                                    "mm/min",
+                                                                    &mut cfg.cix_mdf_wsp,
+                                                                    def.cix_mdf_wsp,
+                                                                    1000.0..=30000.0,
+                                                                );
+                                                                path_like_text_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Frez do rowków (CRC=5 CW)",
+                                                                    "Nazwa freza w bSolid dla rowków wewnętrznych (domyślnie ACRON_Z2).",
+                                                                    &mut cfg.cix_groove_tnm,
+                                                                    &def.cix_groove_tnm,
+                                                                );
+                                                                let mut drills_str = CixDrillEntry::format_list(&cfg.cix_drills);
+                                                                let def_drills_str = CixDrillEntry::format_list(&def.cix_drills);
+                                                                path_like_text_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Tabela wierteł (Ø:TNM:IOS:WSP;...)",
+                                                                    "Mapowanie średnic na wiertła w maszynie, np. 8:WNP-8X35:2500:2500;35:PUSZKI_35:2500:2500",
+                                                                    &mut drills_str,
+                                                                    &def_drills_str,
+                                                                );
+                                                                let parsed = CixDrillEntry::parse_list(&drills_str);
+                                                                if !parsed.is_empty() {
+                                                                    cfg.cix_drills = parsed;
+                                                                }
+                                                            }
                                                             SettingsCategory::Viewport => {
                                                                 num_row(
                                                                     ui,
@@ -1485,6 +1573,40 @@ fn reset_category(cfg: &mut AppConfig, cat: SettingsCategory) {
             cfg.pin_dx_mm = d.pin_dx_mm;
             cfg.pin_dy_mm = d.pin_dy_mm;
             cfg.pin_dia_mm = d.pin_dia_mm;
+        }
+        SettingsCategory::BiesseCix => {
+            cfg.cix_material_preset = d.cix_material_preset;
+            cfg.cix_chip_tnm = d.cix_chip_tnm;
+            cfg.cix_chip_dp = d.cix_chip_dp;
+            cfg.cix_chip_rsp = d.cix_chip_rsp;
+            cfg.cix_chip_wsp = d.cix_chip_wsp;
+            cfg.cix_chip_ios = d.cix_chip_ios;
+            cfg.cix_chip_dsp = d.cix_chip_dsp;
+            cfg.cix_chip_ims = d.cix_chip_ims;
+            cfg.cix_chip_gin = d.cix_chip_gin;
+            cfg.cix_chip_gou = d.cix_chip_gou;
+            cfg.cix_mdf_tnm = d.cix_mdf_tnm;
+            cfg.cix_mdf_dp = d.cix_mdf_dp;
+            cfg.cix_mdf_rsp = d.cix_mdf_rsp;
+            cfg.cix_mdf_wsp = d.cix_mdf_wsp;
+            cfg.cix_mdf_ios = d.cix_mdf_ios;
+            cfg.cix_mdf_dsp = d.cix_mdf_dsp;
+            cfg.cix_mdf_ims = d.cix_mdf_ims;
+            cfg.cix_mdf_gin = d.cix_mdf_gin;
+            cfg.cix_mdf_gou = d.cix_mdf_gou;
+            cfg.cix_groove_tnm = d.cix_groove_tnm;
+            cfg.cix_groove_rsp = d.cix_groove_rsp;
+            cfg.cix_groove_wsp = d.cix_groove_wsp;
+            cfg.cix_groove_ios = d.cix_groove_ios;
+            cfg.cix_drills = d.cix_drills;
+            cfg.cix_plinth_offset_mm = d.cix_plinth_offset_mm;
+            cfg.cix_plinth_max_width_mm = d.cix_plinth_max_width_mm;
+            cfg.cix_plinth_min_aspect = d.cix_plinth_min_aspect;
+            cfg.cix_ils_w_support = d.cix_ils_w_support;
+            cfg.cix_ils_w_anchor = d.cix_ils_w_anchor;
+            cfg.cix_ils_w_travel = d.cix_ils_w_travel;
+            cfg.cix_ils_iterations = d.cix_ils_iterations;
+            cfg.cix_outer_edge_support = d.cix_outer_edge_support;
         }
         SettingsCategory::Viewport => {
             cfg.grid_step_mm = d.grid_step_mm;

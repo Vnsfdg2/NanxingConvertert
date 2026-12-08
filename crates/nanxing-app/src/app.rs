@@ -2,6 +2,7 @@
 
 use crate::csv_viewer::{CsvViewerAction, CsvViewerModal};
 use crate::mill_dialog::{MillEditorAction, MillEditorState};
+use crate::cix_ui::NestSubView;
 use crate::nesting_ui::{NestUndoPayload, NestingUiState};
 use crate::settings::{SettingsAction, SettingsCategory, SettingsDialogState};
 use crate::theme::*;
@@ -1526,6 +1527,41 @@ impl NanxingStudioApp {
                                 } else {
                                     ViewMode::Dxf2D
                                 });
+                            }
+                        } else {
+                            // Obok zmiany trybu (w trybie Nesting 2D): przełącznik Układanie ↔ Rozkrój CIX
+                            let in_cix = self.nesting.cix.sub_view == NestSubView::CixCut;
+                            let (c_lbl, c_ico, c_hint) = if in_cix {
+                                (
+                                    "Układanie",
+                                    Icon::Nest,
+                                    "Aktywny podtryb Rozkrój CIX · Klik: wróć do układania płyt",
+                                )
+                            } else {
+                                (
+                                    "Rozkrój CIX",
+                                    Icon::CutOrder,
+                                    "Aktywne Układanie płyt · Klik: przełącz na podtryb Rozkrój CIX (ILS + Biesse .CIX)",
+                                )
+                            };
+                            if btn(
+                                ui,
+                                BtnSpec::new("tb_nest_cix_swap", c_lbl)
+                                    .icon(c_ico)
+                                    .height(30.0)
+                                    .min_width(126.0)
+                                    .active(in_cix)
+                                    .hint(c_hint),
+                            )
+                            .clicked()
+                            {
+                                self.nesting.cix.sub_view = if in_cix {
+                                    NestSubView::Layout
+                                } else {
+                                    self.nesting.manual_move_mode = false;
+                                    self.nesting.show_unplaced_tab = false;
+                                    NestSubView::CixCut
+                                };
                             }
                         }
                     });

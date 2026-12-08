@@ -40,6 +40,10 @@ use nanxing_core::stock_sheets::{
 };
 use nanxing_core::{LoadedStepPanel, format_num};
 
+use crate::cix_ui::{
+    CixCutState, NestSubView, draw_cix_bottom_bar, draw_cix_canvas_overlays,
+    draw_cix_corner_buttons, draw_cix_drawer_contents, draw_cix_left_panel,
+};
 use crate::rect_table_dialog::{RectTableAction, RectTableDialogState};
 use crate::theme::*;
 use crate::ui_kit::{
@@ -248,6 +252,7 @@ pub struct NestingUiState {
     pub edit_stock_len: f64,
     pub edit_stock_wid: f64,
     pub pending_undo_records: Vec<(String, NestUndoPayload)>,
+    pub cix: CixCutState,
 }
 
 #[derive(Clone)]
@@ -332,6 +337,7 @@ impl Default for NestingUiState {
             edit_stock_len: 1400.0,
             edit_stock_wid: 2070.0,
             pending_undo_records: Vec::new(),
+            cix: CixCutState::default(),
         }
     }
 }
@@ -515,6 +521,7 @@ impl NestingUiState {
                                     self.active_sheet_idx = 0;
                                 }
                                 self.result = Some(res);
+                                self.cix.invalidate_all();
                             }
                             Err(err) => {
                                 status_out = Some(format!("Błąd nestingu: {err}"));
@@ -1684,6 +1691,19 @@ impl NestingUiState {
     ) -> Option<String> {
         let mut status_msg: Option<String> = None;
         let ctx = ui.ctx().clone();
+
+        if self.cix.sub_view == NestSubView::CixCut {
+            let inputs: Vec<NestInputPart> = self.last_parts_snapshot.values().cloned().collect();
+            draw_cix_left_panel(
+                ui,
+                &mut self.cix,
+                self.result.as_ref(),
+                &inputs,
+                &mut self.active_sheet_idx,
+                cfg,
+            );
+            return status_msg;
+        }
 
         let active_step_cnt = step_panels.iter().filter(|p| !p.manual_skip).count();
         let active_dxf_cnt = self.dxf_entries.iter().filter(|d| d.enabled).count();
@@ -4201,7 +4221,19 @@ impl NestingUiState {
         let mut trigger_parts_list_export = false;
 
         let show_progress_panel = self.is_running || self.is_in_finish_hold();
-        let bottom_resp = egui::TopBottomPanel::bottom("nesting_bottom_controls")
+        let bottom_resp = if self.cix.sub_view == NestSubView::CixCut && !show_progress_panel {
+            let inputs: Vec<NestInputPart> = self.last_parts_snapshot.values().cloned().collect();
+            draw_cix_bottom_bar(
+                ui,
+                &mut self.cix,
+                self.result.as_ref(),
+                &inputs,
+                self.active_sheet_idx,
+                cfg,
+                &mut status_msg,
+            )
+        } else {
+            egui::TopBottomPanel::bottom("nesting_bottom_controls")
             .exact_height(H_NEST_BAR)
             .frame(
                 Frame::NONE
@@ -4865,7 +4897,8 @@ impl NestingUiState {
                         });
                     });
                 }
-            });
+            })
+        };
 
         if trigger_single_sheet_export {
             let def_dir = if !cfg.default_save_dir.trim().is_empty() {
@@ -5651,6 +5684,26 @@ impl NestingUiState {
                             return;
                         }
                         ui.multiply_opacity(content_alpha);
+
+                        if self.cix.sub_view == NestSubView::CixCut {
+                            let inputs: Vec<NestInputPart> =
+                                self.last_parts_snapshot.values().cloned().collect();
+                            Frame::NONE
+                                .inner_margin(Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    if draw_cix_drawer_contents(
+                                        ui,
+                                        &mut self.cix,
+                                        self.result.as_ref(),
+                                        &inputs,
+                                        self.active_sheet_idx,
+                                        cfg,
+                                    ) {
+                                        changed = true;
+                                    }
+                                });
+                            return;
+                        }
 
                         ScrollArea::vertical()
                             .id_salt("nest_adv_drawer_scroll")
@@ -6823,7 +6876,15 @@ impl NestingUiState {
         let lbls_rect = Rect::from_min_size(Pos2::new(rect.right() - 98.0_f32, fit_y), Vec2::splat(28.0_f32));
         let lyrs_rect = Rect::from_min_size(Pos2::new(rect.right() - 128.0_f32, fit_y), Vec2::splat(28.0_f32));
         let pct_rect = Rect::from_min_size(Pos2::new(rect.right() - 178.0_f32, fit_y), Vec2::new(46.0_f32, 28.0_f32));
-        let floating_bar_union = fit_rect.union(pct_rect);
+        let in_cix = self.cix.sub_view == NestSubView::CixCut;
+        let floating_bar_union = if in_cix {
+            Rect::from_min_max(
+                Pos2::new(rect.right() - 268.0_f32, fit_y),
+                Pos2::new(rect.right() - 10.0_f32, fit_y + 28.0_f32),
+            )
+        } else {
+            fit_rect.union(pct_rect)
+        };
 
         let ptr_in_drawer = response.hover_pos().is_some_and(|p| {
             occluded_bottom_rect.is_some_and(|dr| dr.contains(p))
@@ -6908,16 +6969,19 @@ impl NestingUiState {
             self.reset_camera();
         }
 
-        // Przesuwanie kamery (ŚPM, Spacja+LPM lub LPM poza trybem przesuwania)
+        // Przesuwanie kamery (ŚPM, Spacja+LPM lub LPM poza trybem przesuwania / edycji wejścia CIX)
         let mmb_drag = response.dragged_by(egui::PointerButton::Middle)
             || (ui.input(|i| i.key_down(Key::Space)) && response.dragged());
+        let cix_lead_edit = in_cix && self.cix.lead_in_edit_mode;
         if !ptr_in_drawer
             && (mmb_drag
                 || (self.clipboard_carry.is_none()
                     && !self.manual_move_mode
+                    && !cix_lead_edit
                     && response.dragged_by(egui::PointerButton::Primary))
                 || (self.clipboard_carry.is_none()
                     && self.manual_move_mode
+                    && !cix_lead_edit
                     && self.active_drag.is_none()
                     && self.hovered_instance_idx.is_none()
                     && response.dragged_by(egui::PointerButton::Primary)))
@@ -7436,7 +7500,13 @@ impl NestingUiState {
 
                 if pts.len() >= 3 {
                     let base_tint = part_color_tint(inst.part_id);
-                    let fill_col = if let Some(is_red) = ghost_drag_state {
+                    let fill_col = if in_cix {
+                        if is_hov {
+                            Color32::from_rgb(66, 71, 78)
+                        } else {
+                            Color32::from_rgb(54, 58, 64)
+                        }
+                    } else if let Some(is_red) = ghost_drag_state {
                         if is_red {
                             Color32::from_rgba_unmultiplied(235, 52, 52, 118)
                         } else {
@@ -7476,8 +7546,8 @@ impl NestingUiState {
                     }
                 }
 
-                // Warstwy wewnętrzne (z pełnym wsparciem odbicia lustrzanego `inst.reflected`!)
-                if self.show_inner_layers {
+                // Warstwy wewnętrzne (ukryte w trybie Rozkrój CIX)
+                if self.show_inner_layers && !in_cix {
                     let inner_alpha: u8 = if ghost_drag_state.is_some() { 105 } else { 205 };
                     if let Some(part) = self.last_parts_snapshot.get(&inst.part_id) {
                         let rot_rad = inst.rotation_deg.to_radians();
@@ -7555,7 +7625,13 @@ impl NestingUiState {
                         };
                         draw_dashed_polygon(&painter, &pts, Stroke::new(2.2_f32, dash_col));
                     } else {
-                        let stroke = if drag_blocked_here {
+                        let stroke = if in_cix {
+                            if is_hov {
+                                Stroke::new(1.5_f32, Color32::from_rgb(155, 165, 178))
+                            } else {
+                                Stroke::new(1.0_f32, Color32::from_rgb(92, 98, 108))
+                            }
+                        } else if drag_blocked_here {
                             Stroke::new(2.4_f32, Color32::from_rgb(255, 146, 48))
                         } else if is_dragging_here {
                             Stroke::new(2.2_f32, ACC_2)
@@ -7574,8 +7650,8 @@ impl NestingUiState {
                     }
                 }
 
-                // Etykieta nazwy + #kopia + symbol ⇋ przy odbiciu lustrzanym
-                if self.show_part_labels {
+                // Etykieta nazwy (ukryta w trybie Rozkrój CIX)
+                if self.show_part_labels && !in_cix {
                     let px_w = inst.bbox_w as f32 * scale;
                     let px_h = inst.bbox_h as f32 * scale;
                     if px_w >= 34.0 && px_h >= 16.0 {
@@ -7747,6 +7823,7 @@ impl NestingUiState {
                 }
             }
 
+            if !in_cix {
             if let (Some(pos), Some(h_idx)) = (pointer_pos, self.hovered_instance_idx) {
                 let inst = &sheet.placed[h_idx];
                 let mut tags = Vec::new();
@@ -7793,6 +7870,7 @@ impl NestingUiState {
                 );
                 draw_nest_tooltip(&painter, pos + Vec2::new(14.0, 14.0), &tip);
             }
+            }
         } else {
             if response.secondary_clicked() && !ptr_in_drawer {
                 self.ctx_menu_canvas_empty = pointer_pos;
@@ -7813,6 +7891,38 @@ impl NestingUiState {
                 Stroke::new(1.5_f32, ACC_2),
                 StrokeKind::Inside,
             );
+        }
+
+        if in_cix {
+            if let Some(sheet_cloned) = self
+                .result
+                .as_ref()
+                .and_then(|r| r.sheets.get(self.active_sheet_idx))
+                .cloned()
+            {
+                let inputs: Vec<NestInputPart> =
+                    self.last_parts_snapshot.values().cloned().collect();
+                draw_cix_canvas_overlays(
+                    ui,
+                    &painter,
+                    &response,
+                    ptr_in_drawer,
+                    &mut self.cix,
+                    self.active_sheet_idx,
+                    &sheet_cloned,
+                    &inputs,
+                    cfg,
+                    ox_left,
+                    oy_bottom,
+                    scale,
+                );
+            }
+            let (_bar_u, want_reset) =
+                draw_cix_corner_buttons(ui, &painter, rect, fit_y, self.zoom, &mut self.cix);
+            if want_reset {
+                self.reset_camera();
+            }
+            return;
         }
 
         // Pływający pasek widoku w prawym dolnym rogu: [% Zoom] [Warstwy 2D] [Etykiety] [Przesuwanie] [Dopasuj]

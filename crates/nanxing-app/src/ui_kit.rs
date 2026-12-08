@@ -387,6 +387,12 @@ pub enum Icon {
     Swap,
     Cube,
     Link,
+    Pause,
+    CutOrder,
+    SupportEdge,
+    Heatmap,
+    RapidPath,
+    LeadInEdit,
 }
 
 /// Rysuje ostrą ikonę wektorową (1.25–1.4 px) wewnątrz `rect` w stylu `nanxing-makieta.html`.
@@ -945,6 +951,73 @@ pub fn draw_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32) {
                 ],
                 st,
             ));
+        }
+        Icon::Pause => {
+            painter.rect_filled(Rect::from_min_max(map(0.24, 0.18), map(0.42, 0.82)), 0.0, color);
+            painter.rect_filled(Rect::from_min_max(map(0.58, 0.18), map(0.76, 0.82)), 0.0, color);
+        }
+        Icon::CutOrder => {
+            // Ścieżka z 3 ponumerowanymi węzłami (kolejność + wejścia)
+            painter.line_segment([map(0.22, 0.26), map(0.76, 0.26)], st);
+            painter.line_segment([map(0.76, 0.26), map(0.26, 0.74)], st);
+            painter.line_segment([map(0.26, 0.74), map(0.78, 0.74)], st);
+            painter.circle_filled(map(0.22, 0.26), s * 0.11, color);
+            painter.circle_filled(map(0.76, 0.26), s * 0.09, color);
+            painter.circle_filled(map(0.78, 0.74), s * 0.11, color);
+        }
+        Icon::SupportEdge => {
+            // Prostokąt formatki z belkami podparcia wokół krawędzi
+            painter.rect_stroke(
+                Rect::from_min_max(map(0.26, 0.26), map(0.74, 0.74)),
+                0.0,
+                st,
+                StrokeKind::Middle,
+            );
+            let st2 = Stroke::new(sw * 1.4, color);
+            painter.line_segment([map(0.24, 0.12), map(0.76, 0.12)], st2);
+            painter.line_segment([map(0.12, 0.24), map(0.12, 0.76)], st2);
+            painter.line_segment([map(0.24, 0.88), map(0.54, 0.88)], st2);
+        }
+        Icon::Heatmap => {
+            // Siatka 2x2 o różnych intensywnościach (mapa cieplna kar)
+            painter.rect_filled(Rect::from_min_max(map(0.14, 0.14), map(0.46, 0.46)), 0.0, color);
+            painter.rect_filled(
+                Rect::from_min_max(map(0.54, 0.14), map(0.86, 0.46)),
+                0.0,
+                with_alpha(color, 0.55),
+            );
+            painter.rect_filled(
+                Rect::from_min_max(map(0.14, 0.54), map(0.46, 0.86)),
+                0.0,
+                with_alpha(color, 0.30),
+            );
+            painter.rect_stroke(
+                Rect::from_min_max(map(0.54, 0.54), map(0.86, 0.86)),
+                0.0,
+                st,
+                StrokeKind::Middle,
+            );
+        }
+        Icon::RapidPath => {
+            // Przerywana strzałka jazdy jałowej (G0)
+            painter.line_segment([map(0.14, 0.82), map(0.32, 0.64)], st);
+            painter.line_segment([map(0.42, 0.54), map(0.60, 0.36)], st);
+            painter.line_segment([map(0.70, 0.26), map(0.84, 0.14)], st);
+            painter.line_segment([map(0.84, 0.14), map(0.64, 0.16)], st);
+            painter.line_segment([map(0.84, 0.14), map(0.82, 0.34)], st);
+        }
+        Icon::LeadInEdit => {
+            // Krawędź formatki + punkt wejścia + skośna strzałka wejścia (TIN=4)
+            painter.rect_stroke(
+                Rect::from_min_max(map(0.16, 0.30), map(0.84, 0.84)),
+                0.0,
+                st,
+                StrokeKind::Middle,
+            );
+            painter.circle_filled(map(0.50, 0.30), s * 0.11, color);
+            painter.line_segment([map(0.28, 0.10), map(0.46, 0.26)], st);
+            painter.line_segment([map(0.46, 0.26), map(0.34, 0.26)], st);
+            painter.line_segment([map(0.46, 0.26), map(0.46, 0.14)], st);
         }
     }
 }
