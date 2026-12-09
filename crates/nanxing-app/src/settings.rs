@@ -557,8 +557,8 @@ impl SettingsDialogState {
                                                                 path_like_text_row(
                                                                     ui,
                                                                     row_w,
-                                                                    "Ścieżka bazowa Biesse (dysk C:)",
-                                                                    "Folder bazowy wpisywany do LabelGraphicsFolderPath i OUTPATH w plikach .mno/.xml dla maszyny Biesse.",
+                                                                    "Ścieżka bazowa Biesse (UNC / dysk C:)",
+                                                                    "Ścieżka bazowa dla Draw_1 i OUTPATH przy eksporcie lokalnym (np. \\\\Bs1000034765\\csv\\ZLECENIA). Przy eksporcie bezpośrednio na ścieżkę UNC (\\\\...) używana jest automatycznie docelowa ścieżka zapisu.",
                                                                     &mut cfg.nest_biesse_base_dir,
                                                                     &def.nest_biesse_base_dir,
                                                                 );

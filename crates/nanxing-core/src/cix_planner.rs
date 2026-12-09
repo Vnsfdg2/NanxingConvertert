@@ -832,19 +832,40 @@ fn evaluate_order(
             // Gdy wokół kotwicy zostały już tylko inne kotwice lub puste miejsca -> kotwica UWOLNIONA (anch == 0)!
         }
 
-        // R2: Jazda jałowa zaczyna się od 1. formatki (k == 0 ma travel = 0.0, nie od rogu (0,0) płyty!)
-        let travel = if k == 0 { 0.0 } else { dist_pt(li.start, pos) };
-        cost.total_travel_mm += travel;
-        if k > 0 && travel > 650.0 {
-            let skipped_nearby_front = parts.iter().enumerate().any(|(j, q)| {
+        // R10: Kara za wycięcie krótszego cokołu brzegowego przed dłuższym cokołem brzegowym
+        if part.class == PartCutClass::Plinth && part.touches_sheet_edge {
+            let my_len = part.w.max(part.h);
+            let longer_uncut_border_plinth = parts.iter().enumerate().any(|(j, q)| {
                 j != idx
                     && !cut_mask[j]
-                    && q.class == part.class
-                    && dist_pt([q.cx, q.cy], pos) < 480.0
-                    && (q.touches_sheet_edge || q.neighbors.iter().any(|&nb| cut_mask[nb]))
+                    && q.class == PartCutClass::Plinth
+                    && q.touches_sheet_edge
+                    && q.w.max(q.h) > my_len + 150.0
             });
-            if skipped_nearby_front {
-                cost.pen_travel += (travel - 650.0) * 0.025 * cfg.w_travel;
+            if longer_uncut_border_plinth {
+                pen += 55.0 * cfg.w_support;
+            }
+        }
+
+        // R2 & R11: Jazda jałowa zaczyna się od 1. formatki + progresywna (kwadratowa) kara za odległość od obecnego końca
+        let travel = if k == 0 { 0.0 } else { dist_pt(li.start, pos) };
+        cost.total_travel_mm += travel;
+        if k > 0 {
+            if travel > 380.0 {
+                let excess = (travel - 380.0) / 500.0;
+                cost.pen_travel += 14.0 * excess * excess * cfg.w_travel;
+            }
+            if travel > 650.0 {
+                let skipped_nearby_front = parts.iter().enumerate().any(|(j, q)| {
+                    j != idx
+                        && !cut_mask[j]
+                        && q.class == part.class
+                        && dist_pt([q.cx, q.cy], pos) < 480.0
+                        && (q.touches_sheet_edge || q.neighbors.iter().any(|&nb| cut_mask[nb]))
+                });
+                if skipped_nearby_front {
+                    cost.pen_travel += (travel - 650.0) * 0.030 * cfg.w_travel;
+                }
             }
         }
         pos = li.start;
@@ -882,7 +903,7 @@ fn evaluate_order(
         cut_mask[idx] = true;
     }
 
-    cost.pen_travel += cost.total_travel_mm * 0.010 * cfg.w_travel;
+    cost.pen_travel += cost.total_travel_mm * 0.008 * cfg.w_travel;
     cost.total = cost.pen_small
         + cost.pen_plinth
         + cost.pen_medium
@@ -910,16 +931,22 @@ fn build_peel_serpentine(
     let mut used = vec![false; n];
     let mut out = Vec::with_capacity(n);
 
-    // 1. Opcjonalnie: najpierw zewnętrzne cokoły (od najbliższego krawędzi płyty) + małe elementy przy nich
+    // 1. Opcjonalnie: najpierw zewnętrzne cokoły — R10: od najdłuższego do najkrótszego
+    //    (przy zbliżonej długości: od najbardziej zewnętrznego do wewnętrznego — R9) + małe elementy przy nich
     if plinths_first {
         let mut plinths: Vec<usize> = (0..n)
             .filter(|&i| parts[i].class == PartCutClass::Plinth && parts[i].touches_sheet_edge)
             .collect();
-        // Sortuj cokoły od najbardziej zewnętrznego (najbliżej krawędzi arkusza) do wewnętrznego (R9)
         plinths.sort_by(|&a, &b| {
-            let da = dist_to_nearest_border(&parts[a], sheet_len, sheet_wid);
-            let db = dist_to_nearest_border(&parts[b], sheet_len, sheet_wid);
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            let la = parts[a].w.max(parts[a].h);
+            let lb = parts[b].w.max(parts[b].h);
+            if (la - lb).abs() > 150.0 {
+                lb.partial_cmp(&la).unwrap_or(std::cmp::Ordering::Equal)
+            } else {
+                let da = dist_to_nearest_border(&parts[a], sheet_len, sheet_wid);
+                let db = dist_to_nearest_border(&parts[b], sheet_len, sheet_wid);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            }
         });
         for pi in plinths {
             if used[pi] {
@@ -1025,6 +1052,100 @@ fn dist_to_nearest_border(p: &EvalPart, sheet_len: f64, sheet_wid: f64) -> f64 {
         .max(0.0)
 }
 
+/// R12: Konstrukcja startowa „Fala od frontu” (Nearest-Front Peeling):
+/// 1) Cokoły brzegowe od najdłuższego do najkrótszego (R10) + równoległe od zewnątrz (R9).
+/// 2) Następnie krok po kroku najbliższa bezpieczna formatka leżąca na aktualnym froncie cięcia
+///    (z preferencją dla drobnicy w pobliżu i poszanowaniem lokalnych kotwic R3/R8).
+fn build_nearest_front_peel(
+    parts: &[EvalPart],
+    sheet_len: f64,
+    sheet_wid: f64,
+) -> Vec<usize> {
+    let n = parts.len();
+    let mut used = vec![false; n];
+    let mut out = Vec::with_capacity(n);
+
+    let mut plinths: Vec<usize> = (0..n)
+        .filter(|&i| parts[i].class == PartCutClass::Plinth && parts[i].touches_sheet_edge)
+        .collect();
+    plinths.sort_by(|&a, &b| {
+        let la = parts[a].w.max(parts[a].h);
+        let lb = parts[b].w.max(parts[b].h);
+        if (la - lb).abs() > 150.0 {
+            lb.partial_cmp(&la).unwrap_or(std::cmp::Ordering::Equal)
+        } else {
+            let da = dist_to_nearest_border(&parts[a], sheet_len, sheet_wid);
+            let db = dist_to_nearest_border(&parts[b], sheet_len, sheet_wid);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        }
+    });
+    for pi in plinths {
+        if used[pi] {
+            continue;
+        }
+        for &nb in &parts[pi].neighbors {
+            if !used[nb] && parts[nb].class == PartCutClass::Small && parts[nb].touches_sheet_edge {
+                used[nb] = true;
+                out.push(nb);
+            }
+        }
+        used[pi] = true;
+        out.push(pi);
+    }
+
+    let mut cur_pos = out
+        .last()
+        .map(|&i| [parts[i].cx, parts[i].cy])
+        .unwrap_or([sheet_len, sheet_wid]);
+
+    while out.len() < n {
+        let mut best_i: Option<usize> = None;
+        let mut best_score = f64::INFINITY;
+        for i in 0..n {
+            if used[i] {
+                continue;
+            }
+            let p = &parts[i];
+            let on_front = p.touches_sheet_edge || p.neighbors.iter().any(|&nb| used[nb]);
+            let blocks_small = p
+                .neighbors
+                .iter()
+                .any(|&nb| !used[nb] && parts[nb].local_anchor == Some(i));
+            let active_anchor = p.class == PartCutClass::Anchor
+                && p.neighbors
+                    .iter()
+                    .any(|&nb| !used[nb] && parts[nb].class != PartCutClass::Anchor);
+
+            let d = dist_pt([p.cx, p.cy], cur_pos);
+            let mut score = d;
+            if !on_front {
+                score += 1800.0;
+            }
+            if blocks_small {
+                score += 2400.0;
+            }
+            if active_anchor {
+                score += 1400.0;
+            }
+            if p.class == PartCutClass::Small && on_front {
+                score -= 220.0; // lekki bonus dla drobnicy leżącej w pobliżu frontu
+            }
+            if score < best_score {
+                best_score = score;
+                best_i = Some(i);
+            }
+        }
+        if let Some(chosen) = best_i {
+            used[chosen] = true;
+            cur_pos = [parts[chosen].cx, parts[chosen].cy];
+            out.push(chosen);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 fn build_starts(
     parts: &[EvalPart],
     sheet_len: f64,
@@ -1035,6 +1156,10 @@ fn build_starts(
 ) -> Vec<(&'static str, Vec<usize>)> {
     let n = parts.len();
     let mut starts = vec![
+        (
+            "Fala od frontu (nearest-front)",
+            build_nearest_front_peel(parts, sheet_len, sheet_wid),
+        ),
         (
             "Serpentyna góra → dół",
             build_peel_serpentine(parts, true, true, true, sheet_len, sheet_wid),
@@ -1605,6 +1730,32 @@ mod tests {
         assert_eq!(
             last.lead_in.edge_idx, 1,
             "R4: Ostatnia formatka powinna wejść na krawędzi najbliższej poprzedniej pozycji freza (prawa krawędź = edge 1)"
+        );
+    }
+
+    #[test]
+    fn r10_longer_border_plinths_are_cut_before_shorter_ones() {
+        let inputs = vec![
+            mk_input(1, "CokolDlugi", 2700.0, 100.0),
+            mk_input(2, "TrawersKrotki", 764.0, 100.0),
+            mk_input(3, "Srednia", 700.0, 500.0),
+        ];
+        let sheet = mk_sheet(vec![
+            mk_inst(1, "CokolDlugi", 20.0, 20.0, 2700.0, 100.0),
+            mk_inst(2, "TrawersKrotki", 20.0, 1950.0, 764.0, 100.0),
+            mk_inst(3, "Srednia", 20.0, 140.0, 700.0, 500.0),
+        ]);
+        let plan = plan_sheet_cix_cut(
+            &sheet,
+            &inputs,
+            &CixPlannerConfig::default(),
+            &SheetCutOverrides::default(),
+        );
+        let pos_long = plan.steps.iter().position(|s| s.name == "CokolDlugi").unwrap();
+        let pos_short = plan.steps.iter().position(|s| s.name == "TrawersKrotki").unwrap();
+        assert!(
+            pos_long < pos_short,
+            "R10: Dłuższy cokół brzegowy (2700 mm) powinien być cięty przed krótszym (764 mm)"
         );
     }
 }

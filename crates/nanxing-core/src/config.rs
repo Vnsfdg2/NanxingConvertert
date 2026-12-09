@@ -193,6 +193,8 @@ pub struct AppConfig {
     pub cix_ils_w_travel: f64,
     pub cix_ils_iterations: usize,
     pub cix_outer_edge_support: f64,
+    pub cix_export_drills: bool,
+    pub cix_export_grooves: bool,
 }
 
 impl Default for AppConfig {
@@ -329,6 +331,8 @@ impl Default for AppConfig {
             cix_ils_w_travel: 1.0,
             cix_ils_iterations: 360,
             cix_outer_edge_support: 0.25,
+            cix_export_drills: true,
+            cix_export_grooves: false,
         }
     }
 }
@@ -558,7 +562,9 @@ impl AppConfig {
              cix_ils_w_anchor = {}\r\n\
              cix_ils_w_travel = {}\r\n\
              cix_ils_iterations = {}\r\n\
-             cix_outer_edge_support = {}\r\n",
+             cix_outer_edge_support = {}\r\n\
+             cix_export_drills = {}\r\n\
+             cix_export_grooves = {}\r\n",
             self.default_open_dir,
             self.default_save_dir,
             self.default_csv_dir,
@@ -682,6 +688,8 @@ impl AppConfig {
             self.cix_ils_w_travel,
             self.cix_ils_iterations,
             self.cix_outer_edge_support,
+            self.cix_export_drills,
+            self.cix_export_grooves,
         )
     }
 
@@ -1266,6 +1274,12 @@ impl AppConfig {
                 }
                 "cix_outer_edge_support" => {
                     if let Ok(n) = val.parse() { cfg.cix_outer_edge_support = n; }
+                }
+                "cix_export_drills" => {
+                    if let Ok(b) = val.parse() { cfg.cix_export_drills = b; }
+                }
+                "cix_export_grooves" => {
+                    if let Ok(b) = val.parse() { cfg.cix_export_grooves = b; }
                 }
                 _ => {}
             }

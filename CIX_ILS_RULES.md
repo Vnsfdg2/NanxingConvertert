@@ -160,7 +160,42 @@ Rozróżnić **4 poziomy podparcia próbki** zamiast 3:
 
 ---
 
-## Kolejne przypadki do sprawdzenia (miejsce na R10...)
+## R10. Cokoły / listwy brzegowe sortowane od najdłuższej do najkrótszej
+
+**Zaobserwowany błąd (zdjęcia 5 i 6):**
+* Na arkuszu z kilkoma listwami/cokołami różnej długości (`2700×100`, `1800×100`, `764×100`), silnik zaczynał od krótkich górnych trawersów (`#1`, `#2`), potem pionowej listwy `#3`, a dopiero na końcu ciął dwa najdłuższe dolne cokoły (`#4`, `#5`).
+* Wzorzec operatora (zdjęcie 6): najpierw **najdłuższe cokoły przy brzegu (`#1`, `#2` — 2700 mm, zewnętrzny przed wewnętrznym)** → potem średni **`#3` (1800 mm)** → potem krótsze **`#4`, `#5` (764 mm)**. Cokół w środku płyty (`#21`) czeka zgodnie z R5, aż dotrze do niego front cięcia.
+
+**Docelowa reguła R10:**
+* Cokoły/listwy brzegowe (`Plinth` dotykające krawędzi arkusza) są wycinane w kolejności **od najdłuższej do najkrótszej** (`max(w, h)` malejąco); dla równoległych listew o zbliżonej długości (`|ΔL| < 150 mm`) — od najbardziej zewnętrznej do wewnętrznej.
+* Dodatkowa kara w funkcji celu za wycinanie krótszego cokołu brzegowego, gdy dłuższy cokół brzegowy nadal nie został wycięty.
+
+---
+
+## R11. Progresywna (kwadratowa) kara za odległość od obecnej pozycji freza
+
+**Zaobserwowany błąd (zdjęcia 1–2, 3–4, 5–6):**
+* W pasie małych formatek (`#5–#8` na zdj. 1) oraz na dużych arkuszach (`zdj. 3`, `zdj. 5`) silnik wciąż potrafił robić długie, zbędne skoki przez pół/cały arkusz (np. `4 → 5 (dół) → 6 (sam dół) → 7 (góra)` albo z prawego dołu na lewy środek).
+
+**Przyczyna:**
+* Liniowa kara za dojazd (`0.010 / mm`) była zbyt płaska — skok o `1200 mm` kosztował tylko `12 pkt`, co łatwo przegrywało z drobną różnicą podparcia.
+
+**Docelowa reguła R11:**
+* **Progresywna (kwadratowa) kara za odległość:**
+  * Krótki ruch sąsiedni (`dist <= 380 mm`): niski koszt liniowy (`0.008 * dist`).
+  * Dłuższy przelot (`dist > 380 mm`): narastająca kwadratowo kara `14.0 * ((dist - 380) / 500)^2 * w_travel`, dzięki czemu każda formatka leżąca dalej od obecnego końca ścieżki jest coraz silniej karana, a ILS naturalnie bierze kolejną bezpieczną formatkę **w pobliżu**.
+
+---
+
+## R12. Konstrukcja startowa „Fala od frontu” (Nearest-Front Peeling)
+
+**Wzorzec z arkuszy 4 i 6:**
+* Po wycięciu cokołów brzegowych (R10) front cięcia idzie płynnie **z miejsca zakończenia ostatniego cokołu** — w każdym kroku wybierając spośród dostępnych na froncie formatek (dotykających brzegu płyty lub już wyciętego sąsiada, z priorytetem dla drobnicy i bez łamania lokalnych kotwic) formatkę **najbliższą aktualnej pozycji freza**.
+* Dodać ten konstruktor do puli Multi-Start w `cix_planner.rs`.
+
+---
+
+## Kolejne przypadki do sprawdzenia (miejsce na R13...)
 * [ ] Układy z długimi cokołami (`2700×100`) ułożonymi obok siebie (dwa cokoły równolegle).
 * [ ] Formatki w otworach ram (`inside_frame` — zawsze przed ramą zewnętrzną!).
 * [ ] Formatki ukośne / nieprostokątne (trapezy, poddasza, łuki).

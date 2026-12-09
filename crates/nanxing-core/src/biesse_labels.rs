@@ -58,6 +58,8 @@ impl Default for BiesseLabelExportOptions {
 /// Podsumowanie wygenerowanego zestawu naklejek BiessePrint.
 #[derive(Debug, Clone)]
 pub struct BiesseLabelExportStats {
+    pub group_dir: PathBuf,
+    pub lbl_xml_path: PathBuf,
     pub out_dir: PathBuf,
     pub mno_path: PathBuf,
     pub xml_path: PathBuf,
@@ -113,10 +115,11 @@ struct PlacedForMno<'a> {
     inst: &'a NestedPartInstance,
 }
 
-/// Generuje kompletny zestaw naklejek BiessePrint w `<parent_dir>\<project_name>\OUT\`:
-/// - `<project_name>.xml`
-/// - `<project_name>.mno`
-/// - `StdGrafic\DrwP1.jpg` … `DrwPN.jpg`
+/// Generuje kompletny zestaw naklejek BiessePrint w `<parent_dir>\<project_name>_GROUP\`:
+/// - `<project_name>_lbl.xml` (wykaz dla `LPrint` do wklejenia do `progetti`)
+/// - `<project_name>\OUT\<project_name>.xml`
+/// - `<project_name>\OUT\<project_name>.mno`
+/// - `<project_name>\OUT\StdGrafic\DrwP1.jpg` … `DrwPN.jpg`
 ///
 /// Wymaga podpiętego pliku `.csv` (bez niego zwraca błąd).
 pub fn export_biesse_labels_package(
@@ -146,7 +149,9 @@ pub fn export_biesse_labels_package(
     }
 
     let project_name = sanitize_project_name(&opts.project_name);
-    let out_dir = parent_dir.join(&project_name).join("OUT");
+    let group_folder_name = format!("{project_name}_GROUP");
+    let group_dir = parent_dir.join(&group_folder_name);
+    let out_dir = group_dir.join(&project_name).join("OUT");
     let graphics_dir = out_dir.join("StdGrafic");
     fs::create_dir_all(&graphics_dir).map_err(|e| {
         format!(
@@ -162,16 +167,16 @@ pub fn export_biesse_labels_package(
         .collect();
     let nest_pattern = detect_batch_code_pattern(&nest_names);
 
-    // Zbuduj unikalną listę DrwP1..N oraz przypisania per płyta
+    // Zbuduj unikalną listę DrwP1..N oraz przypisania per płyta (z globalnym licznikiem instancji jak w bNest)
     let mut drwp_index: HashMap<DrwpKey, usize> = HashMap::new();
     let mut drwp_entries: Vec<DrwpEntry<'_>> = Vec::new();
     let mut per_sheet_placed: Vec<Vec<PlacedForMno<'_>>> = Vec::with_capacity(sheets.len());
+    let mut global_drwp_inst_counter: HashMap<usize, usize> = HashMap::new();
     let mut total_parts = 0usize;
     let mut matched_csv_count = 0usize;
 
     for sheet in sheets {
         let mut sheet_list = Vec::with_capacity(sheet.placed.len());
-        let mut sheet_drwp_inst_counter: HashMap<usize, usize> = HashMap::new();
 
         for inst in &sheet.placed {
             total_parts += 1;
@@ -215,7 +220,7 @@ pub fn export_biesse_labels_package(
                 new_id
             };
 
-            let inst_counter = sheet_drwp_inst_counter.entry(drwp_id).or_insert(0);
+            let inst_counter = global_drwp_inst_counter.entry(drwp_id).or_insert(0);
             *inst_counter += 1;
             sheet_list.push(PlacedForMno {
                 drwp_id,
@@ -226,26 +231,38 @@ pub fn export_biesse_labels_package(
         per_sheet_placed.push(sheet_list);
     }
 
-    // 1. Wyrenderuj grafiki DrwP1.jpg .. DrwPN.jpg w StdGrafic\
+    // 1. Wyrenderuj grafiki DrwP1.jpg .. DrwPN.jpg w <PROJEKT>_GROUP\<PROJEKT>\OUT\StdGrafic\
     for entry in &drwp_entries {
         let img_path = graphics_dir.join(format!("DrwP{}.jpg", entry.drwp_id));
         render_drwp_jpeg(entry, &img_path)?;
     }
 
-    // Ścieżki pod dysk C: maszyny Biesse wpisywane do .xml i .mno
-    let base_trimmed = opts
-        .biesse_base_dir
-        .trim()
-        .trim_end_matches(['\\', '/']);
-    let biesse_base = if base_trimmed.is_empty() {
-        r"C:\WNC\home\d_xnc\p_p\prog\bNest"
+    // Ścieżki widziane przez maszynę Biesse (LPrint):
+    // Jeśli eksportujemy bezpośrednio na udział sieciowy UNC (\\...), używamy jego dokładnej ścieżki;
+    // w przeciwnym razie składamy z konfigurowalnej ścieżki bazowej `biesse_base_dir`.
+    let parent_str = parent_dir.to_string_lossy();
+    let (biesse_out_path, biesse_graphics_path) = if parent_str.starts_with(r"\\") {
+        let out_s = out_dir.to_string_lossy().to_string();
+        let gr_s = graphics_dir.to_string_lossy().to_string();
+        (out_s, gr_s)
     } else {
-        base_trimmed
+        let base_trimmed = opts
+            .biesse_base_dir
+            .trim()
+            .trim_end_matches(['\\', '/']);
+        if base_trimmed.is_empty() {
+            (
+                out_dir.to_string_lossy().to_string(),
+                graphics_dir.to_string_lossy().to_string(),
+            )
+        } else {
+            let out_s = format!(r"{base_trimmed}\{group_folder_name}\{project_name}\OUT");
+            let gr_s = format!(r"{out_s}\StdGrafic");
+            (out_s, gr_s)
+        }
     };
-    let biesse_out_path = format!(r"{biesse_base}\{project_name}\OUT");
-    let biesse_graphics_path = format!(r"{biesse_out_path}\StdGrafic");
 
-    // 2. Zapisz <PROJEKT>.xml (<PROGETTO>)
+    // 2. Zapisz <PROJEKT>_GROUP\<PROJEKT>\OUT\<PROJEKT>.xml (<PROGETTO>)
     let xml_content = build_progetto_xml(
         &project_name,
         &biesse_out_path,
@@ -258,7 +275,7 @@ pub fn export_biesse_labels_package(
     fs::write(&xml_path, xml_content.as_bytes())
         .map_err(|e| format!("Błąd zapisu '{}': {e}", xml_path.display()))?;
 
-    // 3. Zapisz <PROJEKT>.mno (<NESTING_RESULT>)
+    // 3. Zapisz <PROJEKT>_GROUP\<PROJEKT>\OUT\<PROJEKT>.mno (<NESTING_RESULT>)
     let mno_content = build_nesting_result_mno(
         &project_name,
         &biesse_out_path,
@@ -272,7 +289,22 @@ pub fn export_biesse_labels_package(
     fs::write(&mno_path, mno_content.as_bytes())
         .map_err(|e| format!("Błąd zapisu '{}': {e}", mno_path.display()))?;
 
+    // 4. Zapisz <PROJEKT>_GROUP\<PROJEKT>_lbl.xml (<CutList> dla LPrint -> progetti)
+    let lbl_xml_content = build_cutlist_lbl_xml(
+        &project_name,
+        &biesse_graphics_path,
+        opts,
+        sheets,
+        &drwp_entries,
+        &per_sheet_placed,
+    );
+    let lbl_xml_path = group_dir.join(format!("{project_name}_lbl.xml"));
+    fs::write(&lbl_xml_path, lbl_xml_content.as_bytes())
+        .map_err(|e| format!("Błąd zapisu '{}': {e}", lbl_xml_path.display()))?;
+
     Ok(BiesseLabelExportStats {
+        group_dir,
+        lbl_xml_path,
         out_dir,
         mno_path,
         xml_path,
@@ -1618,6 +1650,159 @@ fn build_nesting_result_mno(
     mno
 }
 
+/// Generuje plik wykazu etykiet `<PROJEKT>_lbl.xml` (`<CutList>`) dla programu Biesse `LPrint`.
+/// Wskazuje bezpośrednio na grafiki `DrwP1.jpg`..`DrwPN.jpg` przez pełną ścieżkę `biesse_graphics_path`.
+fn build_cutlist_lbl_xml(
+    project_name: &str,
+    biesse_graphics_path: &str,
+    opts: &BiesseLabelExportOptions,
+    sheets: &[NestedSheet],
+    drwp_entries: &[DrwpEntry<'_>],
+    per_sheet_placed: &[Vec<PlacedForMno<'_>>],
+) -> String {
+    let mut xml = String::with_capacity(32 * 1024);
+    let default_mat = drwp_entries
+        .first()
+        .map(|e| {
+            if e.meta.material_base.is_empty() {
+                "WIOROWA"
+            } else {
+                e.meta.material_base.as_str()
+            }
+        })
+        .unwrap_or("WIOROWA");
+
+    xml.push_str("<CutList>\r\n");
+
+    // 1. <Part id="P1" ... /> dla każdej unikalnej formatki DrwP1..N
+    for entry in drwp_entries {
+        let id = entry.drwp_id;
+        let tmpl = if entry.meta.template_name.is_empty() {
+            "FORMATKA_WIOR"
+        } else {
+            entry.meta.template_name.as_str()
+        };
+        let mat = if entry.meta.material_base.is_empty() {
+            default_mat
+        } else {
+            entry.meta.material_base.as_str()
+        };
+        let draw1 = format!(r"{biesse_graphics_path}\DrwP{id}.jpg");
+        let info2 = format!(
+            "LPX={} LPY={} LPZ={}",
+            fmt_coord(entry.length),
+            fmt_coord(entry.width),
+            fmt_coord(entry.thickness)
+        );
+        let _ = write!(
+            xml,
+            "  <Part id=\"P{id}\" qMin=\"{}\" L=\"{}\" W=\"{}\" MatNo=\"1\" Material=\"{}\" \
+             Draw_1=\"{}\" Draw_2=\"\" IDesc=\"P{id}\" InfoDraw_1=\"{}\" InfoDraw_2=\"{}\" \
+             ClientNest=\"{}\" JobNest=\"{}\" CabInfo=\"{}\" CabCode=\"{}\" StackingLayout=\"\" \
+             MatEdgeUp=\"{}\" MatEdgeLo=\"{}\" MatEdgeL=\"{}\" MatEdgeR=\"{}\" ComplPrgName01=\"\" />\r\n",
+            entry.total_qty,
+            fmt_coord(entry.length),
+            fmt_coord(entry.width),
+            xml_escape(mat),
+            xml_escape(&draw1),
+            xml_escape(tmpl),
+            xml_escape(&info2),
+            xml_escape(&entry.meta.client),
+            xml_escape(&entry.meta.order_id),
+            xml_escape(tmpl),
+            xml_escape(&entry.meta.order_no),
+            xml_escape(&entry.meta.actual_material),
+            xml_escape(&entry.meta.file_name),
+            xml_escape(&entry.meta.cabinet_no),
+            xml_escape(&entry.meta.zakladka),
+        );
+    }
+
+    // 2. <Board id="B1..BN" ... /> z faktyczną grubością z danej płyty
+    for (s_idx, sheet) in sheets.iter().enumerate() {
+        let sheet_no = s_idx + 1;
+        let sheet_thk = per_sheet_placed
+            .get(s_idx)
+            .and_then(|list| list.first())
+            .map(|p| drwp_entries[p.drwp_id - 1].thickness)
+            .unwrap_or(18.0);
+        let _ = write!(
+            xml,
+            "  <Board id=\"B{sheet_no}\" L=\"{}\" W=\"{}\" Thickness=\"{}\" MatNo=\"1\" />\r\n",
+            fmt_coord(sheet.sheet_length),
+            fmt_coord(sheet.sheet_width),
+            fmt_coord(sheet_thk)
+        );
+    }
+
+    let first_thk = drwp_entries.first().map(|e| e.thickness).unwrap_or(18.0);
+    let _ = write!(
+        xml,
+        "  <Material Code=\"{}\" Thickness=\"{}\" id=\"1\" />\r\n",
+        xml_escape(default_mat),
+        fmt_coord(first_thk)
+    );
+
+    // 3. <Solution NPatterns="..."> z <Pattern> per płyta oraz <Piece> per DrwP
+    let _ = write!(xml, "  <Solution NPatterns=\"{}\">\r\n", sheets.len());
+    let mut part_sheets: HashMap<usize, Vec<usize>> = HashMap::new();
+
+    for (s_idx, sheet) in sheets.iter().enumerate() {
+        let sheet_no = s_idx + 1;
+        let descr_schema = format!("{project_name}_{sheet_no:04}(1)");
+        let draw_layout = format!(r"{biesse_graphics_path}\Sch{descr_schema}.jpg");
+        let ul = (sheet.sheet_width * 100.0).round() as i64;
+        let uw = (sheet.sheet_length * 100.0).round() as i64;
+
+        let mut seq_nums: Vec<String> = Vec::new();
+        if let Some(placed_list) = per_sheet_placed.get(s_idx) {
+            for p in placed_list {
+                seq_nums.push(p.drwp_id.to_string());
+                let entry_sheets = part_sheets.entry(p.drwp_id).or_default();
+                if !entry_sheets.contains(&sheet_no) {
+                    entry_sheets.push(sheet_no);
+                }
+            }
+        }
+        let str_seq = format!("L(Y,{})", seq_nums.join(","));
+
+        let _ = write!(
+            xml,
+            "    <Pattern id=\"S{sheet_no}\" DescrSchema=\"{}\" Draw_Layout=\"{}\" \
+             PartInSheet=\"\" Rep=\"1\" BrdNo=\"B{sheet_no}\" UL=\"{ul}\" UW=\"{uw}\" Str=\"{str_seq}\" />\r\n",
+            xml_escape(&descr_schema),
+            xml_escape(&draw_layout),
+        );
+    }
+
+    for entry in drwp_entries {
+        let id = entry.drwp_id;
+        let _ = write!(
+            xml,
+            "    <Piece N=\"{id}\" L=\"{}\" W=\"{}\" Q=\"{}\">\r\n",
+            fmt_coord(entry.length),
+            fmt_coord(entry.width),
+            entry.total_qty
+        );
+        let _ = write!(xml, "      <Pid id=\"P{id}\" />\r\n");
+        if let Some(s_list) = part_sheets.get(&id) {
+            for sn in s_list {
+                let _ = write!(xml, "      <Sid id=\"S{sn}\" />\r\n");
+            }
+        }
+        xml.push_str("    </Piece>\r\n");
+    }
+
+    xml.push_str("  </Solution>\r\n");
+    let _ = write!(
+        xml,
+        "  <Labeling LabelLayout=\"{}\" PrintDrop=\"0\" PrintPattern=\"0\" />\r\n",
+        xml_escape(&opts.layout_name)
+    );
+    xml.push_str("</CutList>");
+    xml
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1810,6 +1995,8 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
         assert_eq!(stats.parts_count, 2);
         assert_eq!(stats.unique_drwp_count, 2);
         assert_eq!(stats.matched_csv_count, 2);
+        assert!(stats.group_dir.ends_with("TEST_ACRON_01_GROUP"));
+        assert!(stats.lbl_xml_path.exists());
         assert!(stats.mno_path.exists());
         assert!(stats.xml_path.exists());
         assert!(stats.graphics_dir.join("DrwP1.jpg").exists());
@@ -1832,7 +2019,7 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
 
         // Sprawdź treść .mno
         let mno = fs::read_to_string(&stats.mno_path).unwrap();
-        assert!(mno.contains(r#"LabelGraphicsFolderPath="C:\WNC\home\d_xnc\p_p\prog\bNest\TEST_ACRON_01\OUT\StdGrafic""#));
+        assert!(mno.contains(r#"LabelGraphicsFolderPath="C:\WNC\home\d_xnc\p_p\prog\bNest\TEST_ACRON_01_GROUP\TEST_ACRON_01\OUT\StdGrafic""#));
         assert!(mno.contains(r#"LabelGraphicsSubFolderName="""#));
         assert!(mno.contains(r#"data="TEST_ACRON_01;1;1;1""#));
         assert!(mno.contains(r#"data="TEST_ACRON_01;1;2;2""#));
@@ -1840,6 +2027,15 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
         assert!(mno.contains(r#"name="CUSTOM_DESCR_8" value="S1_03_Bok_prawy""#));
         assert!(mno.contains(r#"name="CUSTOM_DESCR_10" value="2K1D""#));
         assert!(mno.contains("<ARC "));
+
+        // Sprawdź treść _lbl.xml
+        let lbl = fs::read_to_string(&stats.lbl_xml_path).unwrap();
+        assert!(lbl.contains("<CutList>"));
+        assert!(lbl.contains(r#"<Part id="P1""#));
+        assert!(lbl.contains(r#"Draw_1="C:\WNC\home\d_xnc\p_p\prog\bNest\TEST_ACRON_01_GROUP\TEST_ACRON_01\OUT\StdGrafic\DrwP1.jpg""#));
+        assert!(lbl.contains(r#"MatEdgeLo="S1_03_Bok_prawy""#));
+        assert!(lbl.contains(r#"<Solution NPatterns="2">"#));
+        assert!(lbl.contains(r#"<Labeling LabelLayout="ACRON_1" PrintDrop="0" PrintPattern="0" />"#));
 
         let _ = fs::remove_dir_all(&tmp);
     }

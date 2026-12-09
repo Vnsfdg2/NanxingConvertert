@@ -16,7 +16,8 @@ use nanxing_core::biesse_labels::{BiesseLabelExportOptions, export_biesse_labels
 use nanxing_core::config::AppConfig;
 use nanxing_core::csv_edges::{
     ManualRectCsvRow, build_manual_order_csv_string, export_in_memory_csv_with_nesting,
-    export_split_csv_per_sheet_files, update_csv_with_nesting_file,
+    export_split_csv_per_sheet_files, load_manual_rect_rows_from_csv_file,
+    update_csv_with_nesting_file,
 };
 use nanxing_core::dxf_writer::{
     DxfEntity, aci_to_rgb, sync_scene_grain_arrow, tessellate_dxf_open_polyline,
@@ -974,6 +975,91 @@ impl NestingUiState {
         )
     }
 
+    /// Wczytuje prostokątne formatki bezpośrednio z pliku `.csv` (np. `LUMENA_GARBARCZYK_pelny.csv`)
+    /// od razu na listę w lewym panelu i podpina ten plik jako aktywny CSV projektu.
+    pub fn import_manual_rects_from_csv_dialog(
+        &mut self,
+        default_dir: &str,
+        cfg: &AppConfig,
+    ) -> Option<String> {
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Wczytaj prostokątne formatki bezpośrednio z pliku .CSV")
+            .add_filter("CSV (*.csv)", &["csv", "CSV"]);
+        if let Some(ref prev) = self.loaded_csv_path {
+            if let Some(parent) = prev.parent() {
+                if parent.is_dir() {
+                    dlg = dlg.set_directory(parent);
+                }
+            }
+        } else if let Some(dir) = existing_dir(default_dir) {
+            dlg = dlg.set_directory(dir);
+        }
+        let file = dlg.pick_file()?;
+
+        let (client, rows) = match load_manual_rect_rows_from_csv_file(&file) {
+            Ok(v) => v,
+            Err(e) => return Some(format!("Błąd CSV: {e}")),
+        };
+
+        let dxf_opts = cfg.to_dxf_options();
+        self.dxf_entries.retain(|e| !e.is_manual_rect);
+
+        let mut total_pcs = 0usize;
+        for row in &rows {
+            let id = self.next_dxf_id;
+            self.next_dxf_id += 1;
+            let edges = EdgeBanding {
+                face1_bottom: if row.edges[0] { 1.0 } else { 0.0 },
+                face2_top: if row.edges[1] { 1.0 } else { 0.0 },
+                face3_left: if row.edges[2] { 1.0 } else { 0.0 },
+                face4_right: if row.edges[3] { 1.0 } else { 0.0 },
+            };
+            let mut part = NestInputPart::from_manual_rect(
+                id,
+                row.name.clone(),
+                &row.material,
+                row.length,
+                row.width,
+                row.thickness,
+                row.quantity,
+                row.grain,
+                edges,
+                &dxf_opts,
+            );
+            part.mirror_override = Some(false);
+            total_pcs += part.quantity;
+            self.selected_part_id = Some(id);
+            self.dxf_entries.push(StandaloneDxfEntry {
+                id,
+                source_path: file.clone(),
+                is_manual_rect: true,
+                raw_manual_row: Some(row.clone()),
+                enabled: true,
+                rotation_override: None,
+                frozen_flag: false,
+                status_reset: true,
+                part,
+            });
+        }
+
+        let fname = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plik.csv")
+            .to_string();
+        if !client.trim().is_empty() {
+            self.rect_table_dlg.client = client.clone();
+        }
+        self.loaded_csv_path = Some(file);
+        self.in_memory_csv = None;
+        self.left_tab = NestLeftTab::Parts;
+
+        Some(format!(
+            "Wczytano {} poz. ({total_pcs} szt.) z CSV {fname} bezpośrednio do nestingu",
+            rows.len()
+        ))
+    }
+
     pub fn collect_active_parts(
         &self,
         step_panels: &[LoadedStepPanel],
@@ -1434,7 +1520,11 @@ impl NestingUiState {
                         .in_memory_csv
                         .as_ref()
                         .map(|c| c.client.clone())
-                        .filter(|s| !s.trim().is_empty()),
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            let c = self.rect_table_dlg.client.trim();
+                            if c.is_empty() { None } else { Some(c.to_string()) }
+                        }),
                     show_inner_ops: self.show_inner_layers,
                     print_bw_default: true,
                 },
@@ -1490,7 +1580,7 @@ impl NestingUiState {
                     &biesse_opts,
                 )?;
                 csv_note.push_str(&format!(
-                    " + Biesse (.mno + {}×DrwP)",
+                    " + Biesse_GROUP (_lbl.xml + .mno + {}×DrwP)",
                     b_stats.unique_drwp_count
                 ));
             }
@@ -1631,12 +1721,12 @@ impl NestingUiState {
             &biesse_opts,
         )?;
         Ok(format!(
-            "Zapisano naklejki BiessePrint: {} płyt, {}×DrwP.jpg (CSV {}/{}) w {}",
+            "Zapisano naklejki BiessePrint ({} płyt, _lbl.xml + .mno + {}×DrwP.jpg, CSV {}/{}) w {}",
             stats.sheets_count,
             stats.unique_drwp_count,
             stats.matched_csv_count,
             stats.parts_count,
-            stats.out_dir.display()
+            stats.group_dir.display()
         ))
     }
 
@@ -1983,16 +2073,37 @@ impl NestingUiState {
                                 status_msg = self.open_dxf_folder_dialog(&cfg.default_open_dir);
                             }
 
-                            if btn(
+                            let mut open_rect_table = false;
+                            let mut import_rect_csv = false;
+                            let tbl_r = split_button(
                                 ui,
+                                "nest_add_rect_split",
                                 BtnSpec::new("nest_add_rect_table_btn", "+ Tabela")
                                     .height(25.0)
                                     .active(self.rect_table_dlg.open)
-                                    .hint("Wpisz prostokątne formatki w szybkiej tabelce (Klient, Materiał, Obrzeża -> wirtualny CSV)"),
-                            )
-                            .clicked()
-                            {
+                                    .hint("Wpisz prostokątne formatki w tabelce · ▾: wczytaj formatki bezpośrednio z CSV"),
+                                true,
+                                |m| {
+                                    if m.item(Some(Icon::Plus), "Wpisz formatki ręcznie…", "", true) {
+                                        open_rect_table = true;
+                                    }
+                                    if m.item(Some(Icon::Csv), "Wczytaj formatki z CSV…", "", true) {
+                                        import_rect_csv = true;
+                                    }
+                                },
+                            );
+                            if tbl_r.clicked() {
+                                open_rect_table = true;
+                            }
+                            if open_rect_table {
                                 self.open_rect_table_dialog();
+                            } else if import_rect_csv {
+                                let csv_dir = if !cfg.default_csv_dir.trim().is_empty() {
+                                    &cfg.default_csv_dir
+                                } else {
+                                    &cfg.default_open_dir
+                                };
+                                status_msg = self.import_manual_rects_from_csv_dialog(csv_dir, cfg);
                             }
 
                             if !search_query.trim().is_empty() {
@@ -6133,7 +6244,7 @@ impl NestingUiState {
         };
         let extra_parts_list = usize::from(cfg.nest_export_parts_list);
         let extra_biesse = if self.loaded_csv_path.is_some() && cfg.nest_export_biesse_labels {
-            2
+            3
         } else {
             0
         };
@@ -6332,7 +6443,7 @@ impl NestingUiState {
                             ui.painter().text(
                                 Pos2::new(rr.left() + 6.0, rr.center().y),
                                 Align2::LEFT_CENTER,
-                                format!(r"{preview_pfx}\OUT\{preview_pfx}.mno"),
+                                format!(r"{preview_pfx}_GROUP\{preview_pfx}_lbl.xml"),
                                 FontId::monospace(11.0),
                                 TX_2,
                             );
@@ -6346,7 +6457,7 @@ impl NestingUiState {
                             ui.painter().text(
                                 Pos2::new(rr.left() + col_file_w + col_cnt_w + 6.0, rr.center().y),
                                 Align2::LEFT_CENTER,
-                                "Naklejki Biesse (.mno + .xml + DrwP)",
+                                "Naklejki Biesse (_lbl.xml + .mno + DrwP)",
                                 FontId::monospace(11.0),
                                 ACC_2,
                             );
@@ -6407,7 +6518,7 @@ impl NestingUiState {
                         }
                         ui.label(
                             RichText::new(
-                                "Zestaw naklejek BiessePrint (.mno + .xml + StdGrafic\\DrwP*.jpg)",
+                                "Zestaw naklejek BiessePrint (<NAZWA>_GROUP: _lbl.xml + .mno + DrwP*.jpg)",
                             )
                             .size(FS_SM)
                             .color(TX_2),

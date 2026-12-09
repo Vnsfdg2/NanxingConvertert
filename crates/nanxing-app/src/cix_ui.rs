@@ -635,15 +635,18 @@ pub fn draw_cix_left_panel(
                             &format!("Wiercenia B_GEO ({})", ops.drills.len()),
                         );
                         for d in &ops.drills {
-                            let thr = if d.through {
-                                "PRZELOT".to_string()
-                            } else {
-                                format!("DP {:.1}", d.depth_mm)
-                            };
                             draw_ops_row(
                                 ui,
-                                &format!("{}  Ø{:.1}  {}", d.tnm, d.dia_mm, thr),
+                                &format!("{}  ·  {}", d.op_id, d.tnm),
                                 &format!("{}  ({:.0}, {:.0})", d.part_name, d.x, d.y),
+                            );
+                        }
+
+                        if !ops.ref_geoms.is_empty() {
+                            draw_ops_section_hdr(
+                                ui,
+                                Icon::Circle,
+                                &format!("Sama geometria GEO bez operacji ({})", ops.ref_geoms.len()),
                             );
                         }
 
@@ -668,7 +671,7 @@ pub fn draw_cix_left_panel(
                         for c in &ops.cutouts {
                             draw_ops_row(
                                 ui,
-                                &format!("#{}  {}  DP {}", c.order_idx, c.tnm, c.dp),
+                                &format!("#{}  [{}]  {}  DP {}", c.order_idx, c.part_code, c.tnm, c.dp),
                                 &format!("{}  ({} odc.)", c.part_name, c.ccw_path.len().saturating_sub(1)),
                             );
                         }
@@ -1044,6 +1047,23 @@ pub fn draw_cix_drawer_contents(
                     24.0,
                     true,
                 ) {
+                    cfg_changed = true;
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut cfg.cix_export_drills, "Wiercenia B_GEO (tylko pionowe)")
+                    .on_hover_text("Formatki wyłącznie z otworami pionowymi (np. fronty) dostają operacje B_GEO; pozostałe otwory zapisywane są jako sama geometria GEO.")
+                    .changed()
+                {
+                    cfg_changed = true;
+                }
+                if ui
+                    .checkbox(&mut cfg.cix_export_grooves, "Rowki (CRC=5)")
+                    .on_hover_text("Włącz generowanie operacji ROUTG CRC=5 CW dla rowków; gdy wyłączone, rowki zapisywane są jako sama geometria GEO.")
+                    .changed()
+                {
                     cfg_changed = true;
                 }
             });

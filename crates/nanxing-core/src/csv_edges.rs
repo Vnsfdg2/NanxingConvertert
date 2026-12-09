@@ -912,6 +912,223 @@ pub fn parse_manual_rect_clipboard(
     out
 }
 
+/// Parsuje kod oklejania w stylu `2K1D`, `1D0K`, `2K2D`, `2D0K`, `0D0K`
+/// na tablicę 4 krawędzi `[F1_Dół, F2_Góra, F3_Lewo, F4_Prawo]` z uwzględnieniem,
+/// które boki formatki (`length × width`) są długie (`D`), a które krótkie (`K`).
+fn parse_zakladka_edges(code: &str, length: f64, width: f64) -> [bool; 4] {
+    let up = code.trim().to_ascii_uppercase();
+    if up.is_empty() {
+        return [false; 4];
+    }
+    let bytes = up.as_bytes();
+    let mut n_d: usize = 0;
+    let mut n_k: usize = 0;
+    for i in 0..bytes.len() {
+        if bytes[i].is_ascii_digit() && i + 1 < bytes.len() {
+            let cnt = (bytes[i] - b'0') as usize;
+            match bytes[i + 1] {
+                b'D' => n_d = cnt.min(2),
+                b'K' => n_k = cnt.min(2),
+                _ => {}
+            }
+        }
+    }
+    let mut edges = [false; 4];
+    let (long_pair, short_pair) = if length >= width {
+        ([0usize, 1usize], [2usize, 3usize])
+    } else {
+        ([2usize, 3usize], [0usize, 1usize])
+    };
+    for &idx in long_pair.iter().take(n_d) {
+        edges[idx] = true;
+    }
+    for &idx in short_pair.iter().take(n_k) {
+        edges[idx] = true;
+    }
+    edges
+}
+
+/// Wczytuje prostokątne formatki bezpośrednio z pliku `.csv` (obsługuje zarówno standardowy
+/// format produkcyjny typu `LUMENA_GARBARCZYK_pelny.csv` z kolumnami `Kolumna2..5`,
+/// `Zakladka`, `Faktyczny_Material`, `Nazwa_Pliku`, jak i prosty CSV z naszej tabelki).
+/// Zwraca `(wykryty_klient, lista_wierszy)`.
+pub fn load_manual_rect_rows_from_csv_file(
+    path: &Path,
+) -> Result<(String, Vec<ManualRectCsvRow>), String> {
+    let bytes = fs::read(path)
+        .map_err(|e| format!("Nie można odczytać pliku CSV '{}': {e}", path.display()))?;
+    let (raw, _enc) = decode_csv_bytes(&bytes);
+    parse_manual_rect_rows_from_csv_str(&raw)
+}
+
+pub fn parse_manual_rect_rows_from_csv_str(
+    csv_text: &str,
+) -> Result<(String, Vec<ManualRectCsvRow>), String> {
+    let first_line = csv_text.lines().next().unwrap_or("");
+    let delimiter = if first_line.contains(';') {
+        b';'
+    } else if first_line.contains('\t') {
+        b'\t'
+    } else {
+        b','
+    };
+
+    let mut rdr = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .flexible(true)
+        .has_headers(false)
+        .from_reader(csv_text.as_bytes());
+
+    let records: Vec<csv::StringRecord> = rdr.records().flatten().collect();
+    if records.len() < 2 {
+        return Err("Plik CSV nie zawiera wierszy danych formatek".to_string());
+    }
+
+    let header: Vec<String> = records[0]
+        .iter()
+        .map(|s| s.trim().trim_start_matches('\u{feff}').to_string())
+        .collect();
+    let find_col = |names: &[&str]| -> Option<usize> {
+        header.iter().position(|h| {
+            let low = h.to_ascii_lowercase();
+            names.iter().any(|&n| low == n)
+        })
+    };
+
+    let parse_f = |s: Option<&str>| -> Option<f64> {
+        let t = s?.trim().replace(',', ".");
+        if t.is_empty() {
+            return None;
+        }
+        t.parse::<f64>().ok()
+    };
+    let parse_edge_bool = |s: Option<&str>| -> bool {
+        let t = s.unwrap_or("").trim().to_ascii_lowercase();
+        if t.is_empty() || t == "0" || t == "-" || t == "nie" || t == "false" || t == "brak" {
+            return false;
+        }
+        if let Ok(v) = t.replace(',', ".").parse::<f64>() {
+            return v > 0.01;
+        }
+        true
+    };
+
+    // Wykryj układ kolumn (standardowy produkcyjny `Kolumna1..22;Zakladka;Faktyczny_Material;...;Nazwa_Pliku`
+    // vs prosty CSV `Nazwa;Dlugosc;Szerokosc;Ilosc;F1_Dol...`).
+    let is_standard_prod = find_col(&["kolumna2"]).is_some()
+        && find_col(&["kolumna3"]).is_some()
+        && (find_col(&["nazwa_pliku"]).is_some() || find_col(&["faktyczny_material"]).is_some());
+
+    let col_len = find_col(&["dlugosc", "długość", "length", "lpx", "kolumna2"]).unwrap_or(1);
+    let col_wid = find_col(&["szerokosc", "szerokość", "width", "lpy", "kolumna3"]).unwrap_or(2);
+    let col_thk = find_col(&["grubosc", "grubość", "thickness", "lpz", "kolumna4"]);
+    let col_qty = find_col(&["ilosc", "ilość", "szt", "qty", "quantity", "kolumna5"]);
+    let col_name = find_col(&["nazwa_pliku", "nazwa", "name", "kod", "id"]).or_else(|| {
+        if is_standard_prod {
+            Some(5)
+        } else {
+            Some(0)
+        }
+    });
+    let col_desc = if is_standard_prod { Some(5) } else { None };
+    let col_mat = find_col(&["faktyczny_material", "material", "materiał", "dekor"]);
+    let col_client = find_col(&["klient", "client", "projekt", "kolumna18"]);
+    let col_zakladka = find_col(&["zakladka", "zakładka", "oklejanie"]);
+    let col_grain = find_col(&["sloj", "słój", "grain", "uslojenie"]);
+    let col_f1 = find_col(&["f1_dol", "f1", "dol", "dół"]);
+    let col_f2 = find_col(&["f2_gora", "f2", "gora", "góra"]);
+    let col_f3 = find_col(&["f3_lewo", "f3", "lewo"]);
+    let col_f4 = find_col(&["f4_prawo", "f4", "prawo"]);
+
+    let mut detected_client = String::new();
+    let mut rows = Vec::new();
+
+    for rec in records.iter().skip(1) {
+        let Some(length) = parse_f(rec.get(col_len)) else {
+            continue;
+        };
+        let Some(width) = parse_f(rec.get(col_wid)) else {
+            continue;
+        };
+        if length <= 1.0 || width <= 1.0 {
+            continue;
+        }
+        let thickness = col_thk
+            .and_then(|c| parse_f(rec.get(c)))
+            .filter(|&v| v > 0.5)
+            .unwrap_or(18.0);
+        let quantity = col_qty
+            .and_then(|c| rec.get(c))
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+
+        let raw_name = col_name
+            .and_then(|c| rec.get(c))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| col_desc.and_then(|c| rec.get(c)).map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("F{:02}", rows.len() + 1));
+
+        let material = col_mat
+            .and_then(|c| rec.get(c))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Płyta")
+            .to_string();
+
+        if detected_client.is_empty() {
+            if let Some(cl) = col_client
+                .and_then(|c| rec.get(c))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                detected_client = cl.to_string();
+            }
+        }
+
+        let edges = if let Some(cz) = col_zakladka {
+            parse_zakladka_edges(rec.get(cz).unwrap_or(""), length, width)
+        } else if col_f1.is_some() || col_f2.is_some() || col_f3.is_some() || col_f4.is_some() {
+            [
+                col_f1.is_some_and(|c| parse_edge_bool(rec.get(c))),
+                col_f2.is_some_and(|c| parse_edge_bool(rec.get(c))),
+                col_f3.is_some_and(|c| parse_edge_bool(rec.get(c))),
+                col_f4.is_some_and(|c| parse_edge_bool(rec.get(c))),
+            ]
+        } else {
+            [false; 4]
+        };
+
+        let grain = col_grain
+            .and_then(|c| rec.get(c))
+            .map(|s| match s.trim().to_ascii_uppercase().as_str() {
+                "X" | "L" | "LENGTH" | "DLUGOSC" => crate::model::GrainDirection::Length,
+                "Y" | "W" | "WIDTH" | "SZEROKOSC" => crate::model::GrainDirection::Width,
+                _ => crate::model::GrainDirection::None,
+            })
+            .unwrap_or(crate::model::GrainDirection::None);
+
+        rows.push(ManualRectCsvRow {
+            name: raw_name,
+            length,
+            width,
+            thickness,
+            quantity,
+            material,
+            grain,
+            edges,
+        });
+    }
+
+    if rows.is_empty() {
+        return Err("Nie znaleziono poprawnych wierszy formatek (Długość × Szerokość) w CSV".to_string());
+    }
+
+    Ok((detected_client, rows))
+}
+
 fn detect_csv_name_column(header: &[String]) -> usize {
     for (idx, h) in header.iter().enumerate() {
         let low = h.trim().to_ascii_lowercase();
@@ -1312,5 +1529,34 @@ FORMATKA_WIOR;784;482;18;1;Wieniec dolny;;;;;;;;6950;;;WIOROWA;LUMENA;;;;0;1D0K;
         let split = split_csv_per_sheet_str(&csv_mem, &[sheet]).unwrap();
         assert_eq!(split.len(), 1);
         assert_eq!(split[0].1, 2);
+    }
+
+    #[test]
+    fn parses_standard_production_csv_into_manual_rect_rows() {
+        let sample = "\
+Kolumna1;Kolumna2;Kolumna3;Kolumna4;Kolumna5;Kolumna6;Kolumna7;Kolumna8;Kolumna9;Kolumna10;Kolumna11;Kolumna12;Kolumna13;Kolumna14;Kolumna15;Kolumna16;Kolumna17;Kolumna18;Kolumna19;Kolumna20;Kolumna21;Kolumna22;Zakladka;Faktyczny_Material;Nr_Szafki;Wiercenia;Obrot_Nesting;Nazwa_Pliku;;;;;;;Nest_Plyta;Nest_X;Nest_Y;Nest_Obrot
+FORMATKA_WIOR;1900;482;18;1;Bok lewy;;;;;;;PCV krótka: obie;6950;;;WIOROWA;LUMENA_GARBARCZYK;;;;0;2K1D;BIALA 18;S1;NIE;0;S1_02_Bok_lewy;;;;;;;1;2160;132;90
+FORMATKA_WIOR;340;298;18;2;Szuflada – dno;;;;;;;dno;6950;;;WIOROWA;LUMENA_GARBARCZYK;;;;0;0D0K;BIALA 18;S1;NIE;0;S1_12_Szuflada_dno;;;;;;;3;18;1704;0
+FORMATKA_WIOR;1897;407;18;1;Drzwi;;;;;;;;6950;;;WIOROWA;LUMENA_GARBARCZYK;;;;0;2K2D;BIALA 18;S1;NIE;0;S1_08_Drzwi;;;;;;;2;2757;18;90
+";
+        let (client, rows) = parse_manual_rect_rows_from_csv_str(sample).expect("parse prod csv");
+        assert_eq!(client, "LUMENA_GARBARCZYK");
+        assert_eq!(rows.len(), 3);
+
+        assert_eq!(rows[0].name, "S1_02_Bok_lewy");
+        assert_eq!(rows[0].length, 1900.0);
+        assert_eq!(rows[0].width, 482.0);
+        assert_eq!(rows[0].thickness, 18.0);
+        assert_eq!(rows[0].quantity, 1);
+        assert_eq!(rows[0].material, "BIALA 18");
+        // 2K1D przy length=1900 > width=482: 1 długa (F1) + 2 krótkie (F3, F4)
+        assert_eq!(rows[0].edges, [true, false, true, true]);
+
+        assert_eq!(rows[1].name, "S1_12_Szuflada_dno");
+        assert_eq!(rows[1].quantity, 2);
+        assert_eq!(rows[1].edges, [false, false, false, false]);
+
+        assert_eq!(rows[2].name, "S1_08_Drzwi");
+        assert_eq!(rows[2].edges, [true, true, true, true]);
     }
 }
