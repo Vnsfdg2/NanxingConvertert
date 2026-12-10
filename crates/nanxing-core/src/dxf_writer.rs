@@ -537,6 +537,7 @@ pub fn build_dxf_scene(panel: &PanelProgram, opts: &DxfExportOptions) -> DxfScen
                 y: dy,
                 radius2: pt.radius2,
                 bulge: pt.bulge,
+                banded: pt.banded,
             }
         })
         .collect();
@@ -925,6 +926,7 @@ fn map_loop_to_dxf_vertices(panel: &PanelProgram, loop_pts: &[Point2]) -> Vec<Dx
                 y: dy,
                 radius2: pt.radius2,
                 bulge: pt.bulge,
+                banded: pt.banded,
             }
         })
         .collect();

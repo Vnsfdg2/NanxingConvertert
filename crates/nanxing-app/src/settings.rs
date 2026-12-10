@@ -31,6 +31,7 @@ const COL_GAP: f32 = 16.0;
 pub enum SettingsCategory {
     Paths,
     DxfBsolid,
+    Stickers,
     BiesseCix,
     RulesDrilling,
     Lamello,
@@ -39,9 +40,10 @@ pub enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    pub const ALL: [SettingsCategory; 7] = [
+    pub const ALL: [SettingsCategory; 8] = [
         SettingsCategory::Paths,
         SettingsCategory::DxfBsolid,
+        SettingsCategory::Stickers,
         SettingsCategory::BiesseCix,
         SettingsCategory::RulesDrilling,
         SettingsCategory::Lamello,
@@ -53,6 +55,7 @@ impl SettingsCategory {
         match self {
             Self::Paths => "Ścieżki i Eksport",
             Self::DxfBsolid => "Eksport DXF",
+            Self::Stickers => "Naklejki",
             Self::BiesseCix => "Biesse CIX",
             Self::RulesDrilling => "Reguły i Wiercenie",
             Self::Lamello => "Lamello P14",
@@ -64,7 +67,8 @@ impl SettingsCategory {
     pub fn heading_upper(self) -> &'static str {
         match self {
             Self::Paths => "ŚCIEŻKI I EKSPORT (PODFOLDERY SCX / DXF)",
-            Self::DxfBsolid => "EKSPORT 2D DXF (BSOLID / NAKLEJKI)",
+            Self::DxfBsolid => "EKSPORT 2D DXF (BSOLID / NESTING)",
+            Self::Stickers => "NAKLEJKI I OBRZEŻA (DRWP / BIESSEPRINT)",
             Self::BiesseCix => "BIESSE CIX (NARZĘDZIA BSOLID I WIERTŁA)",
             Self::RulesDrilling => "REGUŁY I WIERCENIE",
             Self::Lamello => "LAMELLO P14",
@@ -554,6 +558,82 @@ impl SettingsDialogState {
                                                                     &mut cfg.dxf_layer_strzalka,
                                                                     &def.dxf_layer_strzalka,
                                                                 );
+                                                            }
+                                                            SettingsCategory::Stickers => {
+                                                                toggle_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Szuflady: kolejność D→K (krótki bok dominuje)",
+                                                                    "Dla elementów z 'szuflad'/'szuf' w nazwie generuje kolejność D→K (np. 2D2K) zamiast domyślnej K→D (2K2D). Zmienia również nakładanie pasków na rogach DrwP.",
+                                                                    &mut cfg.sticker_drawer_order_dk,
+                                                                    def.sticker_drawer_order_dk,
+                                                                );
+                                                                let mut bar_thk = cfg.sticker_bar_thickness_px as f64;
+                                                                num_row(
+                                                                    ui,
+                                                                    bufs,
+                                                                    row_w,
+                                                                    "Grubość paska obrzeża (DrwP)",
+                                                                    "Grubość pełnego czarnego paska symbolizującego okleinę na grafice DrwP*.jpg.",
+                                                                    "px",
+                                                                    &mut bar_thk,
+                                                                    def.sticker_bar_thickness_px as f64,
+                                                                    2.0..=40.0,
+                                                                );
+                                                                cfg.sticker_bar_thickness_px = bar_thk.round().clamp(2.0, 40.0) as i32;
+
+                                                                let mut bar_off = cfg.sticker_bar_offset_px as f64;
+                                                                num_row(
+                                                                    ui,
+                                                                    bufs,
+                                                                    row_w,
+                                                                    "Odstęp paska od konturu formatki",
+                                                                    "Przerwa między zewnętrzną krawędzią rysunku formatki a paskiem obrzeża.",
+                                                                    "px",
+                                                                    &mut bar_off,
+                                                                    def.sticker_bar_offset_px as f64,
+                                                                    0.0..=30.0,
+                                                                );
+                                                                cfg.sticker_bar_offset_px = bar_off.round().clamp(0.0, 30.0) as i32;
+
+                                                                num_row(
+                                                                    ui,
+                                                                    bufs,
+                                                                    row_w,
+                                                                    "Cofnięcie paska podrzędnego na rogu",
+                                                                    "Skrócenie końca boku oklejanego jako pierwszy (np. K przy 2K2D), by wizualnie pokazać nakładanie boku dominującego.",
+                                                                    "px",
+                                                                    &mut cfg.sticker_corner_setback_px,
+                                                                    def.sticker_corner_setback_px,
+                                                                    0.0..=80.0,
+                                                                );
+
+                                                                num_row(
+                                                                    ui,
+                                                                    bufs,
+                                                                    row_w,
+                                                                    "Próg krótkiego boku (bez zwężania)",
+                                                                    "Poniżej tej długości formatki/boku pasek podrzędny nie jest nadmiernie skracany na rogach.",
+                                                                    "mm",
+                                                                    &mut cfg.sticker_short_edge_thresh_mm,
+                                                                    def.sticker_short_edge_thresh_mm,
+                                                                    0.0..=600.0,
+                                                                );
+
+                                                                let mut margin_px = cfg.sticker_margin_px as f64;
+                                                                num_row(
+                                                                    ui,
+                                                                    bufs,
+                                                                    row_w,
+                                                                    "Margines płótna DrwP (400×400)",
+                                                                    "Wolny margines wokół konturu formatki i pasków obrzeży na obrazku DrwP*.jpg.",
+                                                                    "px",
+                                                                    &mut margin_px,
+                                                                    def.sticker_margin_px as f64,
+                                                                    10.0..=100.0,
+                                                                );
+                                                                cfg.sticker_margin_px = margin_px.round().clamp(10.0, 100.0) as i32;
+
                                                                 path_like_text_row(
                                                                     ui,
                                                                     row_w,
@@ -565,7 +645,7 @@ impl SettingsDialogState {
                                                                 path_like_text_row(
                                                                     ui,
                                                                     row_w,
-                                                                    "Nazwa etykiety Biesse (LabelName)",
+                                                                    "Nazwa etykiety (LabelName)",
                                                                     "Atrybut LabelName w pliku .mno/.xml (np. ACRON_01).",
                                                                     &mut cfg.nest_biesse_label_name,
                                                                     &def.nest_biesse_label_name,
@@ -1528,10 +1608,18 @@ fn reset_category(cfg: &mut AppConfig, cat: SettingsCategory) {
             cfg.dxf_layer_cabineo = d.dxf_layer_cabineo;
             cfg.dxf_layer_widmo = d.dxf_layer_widmo;
             cfg.dxf_layer_strzalka = d.dxf_layer_strzalka;
+        }
+        SettingsCategory::Stickers => {
             cfg.nest_export_biesse_labels = d.nest_export_biesse_labels;
             cfg.nest_biesse_base_dir = d.nest_biesse_base_dir;
             cfg.nest_biesse_label_name = d.nest_biesse_label_name;
             cfg.nest_biesse_layout_name = d.nest_biesse_layout_name;
+            cfg.sticker_bar_thickness_px = d.sticker_bar_thickness_px;
+            cfg.sticker_bar_offset_px = d.sticker_bar_offset_px;
+            cfg.sticker_corner_setback_px = d.sticker_corner_setback_px;
+            cfg.sticker_short_edge_thresh_mm = d.sticker_short_edge_thresh_mm;
+            cfg.sticker_margin_px = d.sticker_margin_px;
+            cfg.sticker_drawer_order_dk = d.sticker_drawer_order_dk;
         }
         SettingsCategory::RulesDrilling => {
             cfg.compensate_drill_cone = d.compensate_drill_cone;

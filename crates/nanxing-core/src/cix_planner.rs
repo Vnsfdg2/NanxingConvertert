@@ -1595,6 +1595,7 @@ mod tests {
             mirror_override: None,
             rotation_90_override: None,
             edges: EdgeBanding::default(),
+            banded_outline: Vec::new(),
             scene: DxfScene {
                 width_x: w,
                 height_y: h,

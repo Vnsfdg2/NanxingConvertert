@@ -49,6 +49,8 @@ pub struct Point2 {
     pub radius2: Option<f64>,
     /// Parametr łuku CAD/DXF `tan(sweep / 4)` na odcinku od tego wierzchołka do następnego (`0.0` = odcinek prosty).
     pub bulge: f64,
+    /// Czy odcinek od tego wierzchołka do następnego w `outline` jest oklejony obrzeżem (wykryte ze STEP — także dla skosów i 5. boku).
+    pub banded: bool,
 }
 
 impl Point2 {
@@ -58,6 +60,7 @@ impl Point2 {
             y,
             radius2: None,
             bulge: 0.0,
+            banded: false,
         }
     }
 
@@ -67,6 +70,7 @@ impl Point2 {
             y,
             radius2: None,
             bulge,
+            banded: false,
         }
     }
 }
@@ -143,6 +147,7 @@ pub fn reverse_loop_same_coords(pts: &mut [Point2]) {
             y: src_v.y,
             radius2: src_v.radius2,
             bulge: -orig[prev_edge_idx].bulge,
+            banded: orig[prev_edge_idx].banded,
         };
     }
 }
@@ -163,6 +168,7 @@ pub fn reverse_loop_after_reflection(pts: &mut [Point2]) {
             y: src_v.y,
             radius2: src_v.radius2,
             bulge: orig[prev_edge_idx].bulge,
+            banded: orig[prev_edge_idx].banded,
         };
     }
 }

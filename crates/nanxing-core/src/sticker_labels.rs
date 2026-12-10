@@ -19,10 +19,60 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage};
 
 use crate::code_pattern::{detect_batch_code_pattern, normalize_equivalent_code};
+use crate::config::AppConfig;
 use crate::csv_edges::CsvTableDocument;
 use crate::dxf_writer::{DxfEntity, tessellate_dxf_open_polyline, tessellate_dxf_polyline};
-use crate::model::EdgeBanding;
+use crate::edge_code::{
+    EdgeBandOrder, EdgeCodeResult, SegmentEdgeKind, classify_segment,
+    default_part_edge_templates, format_edge_code, parse_edge_code_dominance,
+};
+use crate::model::{EdgeBanding, Point2};
 use crate::nesting::{NestInputPart, NestedPartInstance, NestedSheet};
+
+/// Parametry graficzne rysowania pasków obrzeży na obrazkach `DrwP*.jpg`.
+#[derive(Debug, Clone, Copy)]
+pub struct StickerGraphicParams {
+    pub bar_thickness_px: i32,
+    pub bar_offset_px: i32,
+    pub corner_setback_px: f64,
+    pub short_edge_thresh_mm: f64,
+    pub margin_px: i32,
+    pub drawer_order_dk: bool,
+}
+
+impl Default for StickerGraphicParams {
+    fn default() -> Self {
+        Self {
+            bar_thickness_px: 12,
+            bar_offset_px: 6,
+            corner_setback_px: 32.0,
+            short_edge_thresh_mm: 180.0,
+            margin_px: 35,
+            drawer_order_dk: true,
+        }
+    }
+}
+
+impl StickerGraphicParams {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            bar_thickness_px: cfg.sticker_bar_thickness_px.clamp(4, 40),
+            bar_offset_px: cfg.sticker_bar_offset_px.clamp(0, 30),
+            corner_setback_px: cfg.sticker_corner_setback_px.clamp(0.0, 120.0),
+            short_edge_thresh_mm: cfg.sticker_short_edge_thresh_mm.clamp(40.0, 600.0),
+            margin_px: cfg.sticker_margin_px.clamp(10, 100),
+            drawer_order_dk: cfg.sticker_drawer_order_dk,
+        }
+    }
+}
+
+/// Ręczne metadane zlecenia podawane w oknie eksportu, gdy generujemy naklejki bez pliku CSV.
+#[derive(Debug, Clone, Default)]
+pub struct BiesseManualMeta {
+    pub client: String,
+    pub order_no: String,
+    pub material: String,
+}
 
 /// Opcje eksportu zestawu naklejek BiessePrint.
 #[derive(Debug, Clone)]
@@ -40,6 +90,10 @@ pub struct BiesseLabelExportOptions {
     pub label_width_mm: f64,
     /// Wysokość etykiety w mm (domyślnie `80.0`).
     pub label_height_mm: f64,
+    /// Metadane używane w trybie bez CSV (lub jako uzupełnienie pustych pól z CSV).
+    pub manual_meta: BiesseManualMeta,
+    /// Parametry graficzne rysowania pasków obrzeży i szablonów kolejności.
+    pub gfx: StickerGraphicParams,
 }
 
 impl Default for BiesseLabelExportOptions {
@@ -51,8 +105,75 @@ impl Default for BiesseLabelExportOptions {
             layout_name: "ACRON_1".to_string(),
             label_width_mm: 100.0,
             label_height_mm: 80.0,
+            manual_meta: BiesseManualMeta::default(),
+            gfx: StickerGraphicParams::default(),
         }
     }
+}
+
+/// Maksymalna długość pola tekstowego na naklejce BiessePrint.
+pub const MAX_LABEL_FIELD_LEN: usize = 40;
+
+/// Filtruje pole tekstowe na naklejkę:
+/// - zamienia polskie znaki diakrytyczne na podstawowe ASCII (`ą->a`, `ł->l` itd.),
+/// - zamienia znaki specjalne na `_` lub spację (zostawia `A-Z`, `a-z`, `0-9`, spację, `-`, `_`, `.`, `:`),
+/// - skraca wynik do maksymalnie 40 znaków.
+pub fn sanitize_label_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_LABEL_FIELD_LEN));
+    let mut prev_space = false;
+    let mut prev_under = false;
+
+    for ch in raw.trim().chars() {
+        let mapped: Option<char> = match ch {
+            'ą' => Some('a'),
+            'ć' => Some('c'),
+            'ę' => Some('e'),
+            'ł' => Some('l'),
+            'ń' => Some('n'),
+            'ó' => Some('o'),
+            'ś' => Some('s'),
+            'ź' | 'ż' => Some('z'),
+            'Ą' => Some('A'),
+            'Ć' => Some('C'),
+            'Ę' => Some('E'),
+            'Ł' => Some('L'),
+            'Ń' => Some('N'),
+            'Ó' => Some('O'),
+            'Ś' => Some('S'),
+            'Ź' | 'Ż' => Some('Z'),
+            '×' => Some('x'),
+            '–' | '—' => Some('-'),
+            c if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':') => Some(c),
+            '_' => Some('_'),
+            c if c.is_whitespace() => Some(' '),
+            _ => Some('_'),
+        };
+
+        if let Some(c) = mapped {
+            if c == ' ' {
+                if prev_space || out.is_empty() {
+                    continue;
+                }
+                prev_space = true;
+                prev_under = false;
+            } else if c == '_' {
+                if prev_under {
+                    continue;
+                }
+                prev_under = true;
+                prev_space = false;
+            } else {
+                prev_space = false;
+                prev_under = false;
+            }
+            out.push(c);
+            if out.len() >= MAX_LABEL_FIELD_LEN {
+                break;
+            }
+        }
+    }
+
+    out.trim_matches(|c: char| c == ' ' || c == '_').to_string()
 }
 
 /// Podsumowanie wygenerowanego zestawu naklejek BiessePrint.
@@ -121,10 +242,11 @@ struct PlacedForMno<'a> {
 /// - `<project_name>\OUT\<project_name>.mno`
 /// - `<project_name>\OUT\StdGrafic\DrwP1.jpg` … `DrwPN.jpg`
 ///
-/// Wymaga podpiętego pliku `.csv` (bez niego zwraca błąd).
+/// Działa zarówno z wczytanym plikiem `.csv` (`Some(path)`), jak i w szybkim trybie
+/// bez CSV (`None` — wtedy używa `opts.manual_meta` + nazw i wymiarów formatek).
 pub fn export_biesse_labels_package(
     parent_dir: &Path,
-    csv_path: &Path,
+    csv_path: Option<&Path>,
     sheets: &[NestedSheet],
     parts_map: &HashMap<u64, NestInputPart>,
     opts: &BiesseLabelExportOptions,
@@ -132,21 +254,19 @@ pub fn export_biesse_labels_package(
     if sheets.is_empty() {
         return Err("Brak ułożonych płyt do wygenerowania naklejek BiessePrint".to_string());
     }
-    if !csv_path.exists() {
-        return Err(format!(
-            "Wymagany jest plik CSV zamówienia — nie znaleziono '{}'",
-            csv_path.display()
-        ));
-    }
 
-    let csv_doc = CsvTableDocument::load_from_file(csv_path)?;
-    let csv_rows = parse_erp_csv_rows(&csv_doc);
-    if csv_rows.is_empty() {
-        return Err(format!(
-            "Plik CSV '{}' nie zawiera żadnych wierszy formatek",
-            csv_path.display()
-        ));
-    }
+    let csv_rows = if let Some(path) = csv_path {
+        if !path.exists() {
+            return Err(format!(
+                "Nie znaleziono pliku CSV zamówienia '{}'",
+                path.display()
+            ));
+        }
+        let csv_doc = CsvTableDocument::load_from_file(path)?;
+        parse_erp_csv_rows(&csv_doc)
+    } else {
+        Vec::new()
+    };
 
     let project_name = sanitize_project_name(&opts.project_name);
     let group_folder_name = format!("{project_name}_GROUP");
@@ -166,6 +286,17 @@ pub fn export_biesse_labels_package(
         .flat_map(|s| s.placed.iter().map(|i| i.name.clone()))
         .collect();
     let nest_pattern = detect_batch_code_pattern(&nest_names);
+
+    let templates = default_part_edge_templates(opts.gfx.drawer_order_dk);
+    let has_project_edge_source = csv_rows.iter().any(|r| {
+        !r.zakladka.trim().is_empty()
+            || r.edge_top.is_some()
+            || r.edge_bottom.is_some()
+            || r.edge_left.is_some()
+            || r.edge_right.is_some()
+    }) || parts_map.values().any(|p| {
+        p.edges.active_count() > 0 || p.banded_outline.iter().any(|pt| pt.banded)
+    });
 
     // Zbuduj unikalną listę DrwP1..N oraz przypisania per płyta (z globalnym licznikiem instancji jak w bNest)
     let mut drwp_index: HashMap<DrwpKey, usize> = HashMap::new();
@@ -187,13 +318,56 @@ pub fn export_biesse_labels_package(
                 (inst.bbox_w.max(1.0), inst.bbox_h.max(1.0), 18.0)
             };
 
-            let csv_idx = match_instance_to_csv(inst, lpx, lpy, &nest_pattern, &csv_rows);
+            let csv_idx = if !csv_rows.is_empty() {
+                match_instance_to_csv(inst, lpx, lpy, &nest_pattern, &csv_rows)
+            } else {
+                None
+            };
             if csv_idx.is_some() {
                 matched_csv_count += 1;
             }
-            let meta = csv_idx
+            let mut meta = csv_idx
                 .map(|idx| csv_rows[idx].clone())
-                .unwrap_or_else(|| fallback_meta_from_part(inst, part, sheet));
+                .unwrap_or_else(|| fallback_meta_from_part(inst, part, sheet, &opts.manual_meta));
+
+            // Uzupełnij pełny kod formatki (np. S1_03, SZ-06-12, SZ2-50) w polu CUSTOM_DESCR_9 / MatEdgeL
+            let stem_for_code = if !meta.file_name.trim().is_empty() {
+                strip_known_ext(&meta.file_name)
+            } else {
+                strip_known_ext(&inst.name)
+            };
+            let extracted_full_code = nest_pattern.extract(stem_for_code);
+            meta.cabinet_no = resolve_full_part_code(&meta.cabinet_no, &extracted_full_code);
+
+            // Uzupełnij puste pola z manual_meta (przydatne w trybie bez CSV lub przy brakach w CSV)
+            if meta.client.trim().is_empty() && !opts.manual_meta.client.trim().is_empty() {
+                meta.client = opts.manual_meta.client.trim().to_string();
+            }
+            if meta.order_no.trim().is_empty() && !opts.manual_meta.order_no.trim().is_empty() {
+                meta.order_no = opts.manual_meta.order_no.trim().to_string();
+            }
+            if meta.actual_material.trim().is_empty() && !opts.manual_meta.material.trim().is_empty() {
+                meta.actual_material = opts.manual_meta.material.trim().to_string();
+            }
+            // Gdy brak Zakladka z CSV -> użyj modułu edge_code (obsługuje skosy 1S/2S, szablony K→D/D→K, BRAK vs 0D0K)
+            if meta.zakladka.trim().is_empty() {
+                let empty_outline: &[Point2] = &[];
+                let outline_ref = part
+                    .map(|p| p.banded_outline.as_slice())
+                    .unwrap_or(empty_outline);
+                let edges_ref = part.map(|p| &p.edges);
+                let fallback_e = EdgeBanding::default();
+                let ec = format_edge_code(
+                    stem_for_code,
+                    outline_ref,
+                    edges_ref.unwrap_or(&fallback_e),
+                    lpx,
+                    lpy,
+                    has_project_edge_source,
+                    &templates,
+                );
+                meta.zakladka = ec.code;
+            }
 
             let key = DrwpKey {
                 part_id: inst.part_id,
@@ -234,7 +408,7 @@ pub fn export_biesse_labels_package(
     // 1. Wyrenderuj grafiki DrwP1.jpg .. DrwPN.jpg w <PROJEKT>_GROUP\<PROJEKT>\OUT\StdGrafic\
     for entry in &drwp_entries {
         let img_path = graphics_dir.join(format!("DrwP{}.jpg", entry.drwp_id));
-        render_drwp_jpeg(entry, &img_path)?;
+        render_drwp_jpeg(entry, &opts.gfx, &img_path)?;
     }
 
     // Ścieżki widziane przez maszynę Biesse (LPrint):
@@ -327,6 +501,7 @@ fn sanitize_project_name(raw: &str) -> String {
                 '_'
             }
         })
+        .take(MAX_LABEL_FIELD_LEN)
         .collect();
     let trimmed = cleaned.trim_matches('_');
     if trimmed.is_empty() {
@@ -534,16 +709,44 @@ fn fallback_meta_from_part(
     inst: &NestedPartInstance,
     part: Option<&NestInputPart>,
     sheet: &NestedSheet,
+    manual: &BiesseManualMeta,
 ) -> CsvPartMeta {
-    let mat = part
-        .map(|p| p.material_group.clone())
-        .unwrap_or_else(|| sheet.material_group.clone());
+    let mat = if !manual.material.trim().is_empty() {
+        manual.material.trim().to_string()
+    } else {
+        part.map(|p| p.material_group.clone())
+            .unwrap_or_else(|| sheet.material_group.clone())
+    };
+    let mat_base = if mat.to_ascii_uppercase().contains("MDF") {
+        "MDF".to_string()
+    } else {
+        "WIOROWA".to_string()
+    };
     CsvPartMeta {
         template_name: "FORMATKA_WIOR".to_string(),
-        material_base: "WIOROWA".to_string(),
+        material_base: mat_base,
+        client: manual.client.trim().to_string(),
+        order_no: manual.order_no.trim().to_string(),
         actual_material: mat,
         file_name: strip_known_ext(&inst.name).to_string(),
         ..Default::default()
+    }
+}
+
+/// Zwraca pełny kod formatki (np. `S1_03`, `SZ-06-12`, `SZ2-50`) do pola `CUSTOM_DESCR_9` / `MatEdgeL`.
+/// Jeśli `extracted` zawiera pełny kod (np. zawiera separator `_`/`-` lub 2 grupy cyfr), ma pierwszeństwo
+/// nad skróconym numerem szafki z CSV (`S1`, `SZ1`).
+fn resolve_full_part_code(csv_cabinet: &str, extracted: &str) -> String {
+    let ex = extracted.trim();
+    let cv = csv_cabinet.trim();
+    let ex_has_sep = ex.contains('_') || ex.contains('-');
+    let cv_has_sep = cv.contains('_') || cv.contains('-');
+    if !ex.is_empty() && (ex_has_sep || cv.is_empty() || (!cv_has_sep && ex.len() > cv.len())) {
+        ex.to_string()
+    } else if !cv.is_empty() {
+        cv.to_string()
+    } else {
+        ex.to_string()
     }
 }
 
@@ -672,7 +875,63 @@ fn calc_effective_setback(edge_len: f64, base_setback: f64, threshold: f64) -> i
     (base_setback * ratio).round().max(4.0) as i32
 }
 
-fn render_drwp_jpeg(entry: &DrwpEntry<'_>, out_path: &Path) -> Result<(), String> {
+/// Renderuje na żywo podgląd grafiki `DrwP` w pamięci (RGB) wraz z wyliczonym kodem obrzeży
+/// — używane w okienku podglądu z menu `…` w lewym panelu Nestingu.
+pub fn render_part_sticker_preview_rgb(
+    part: &NestInputPart,
+    has_edge_source: bool,
+    gfx: &StickerGraphicParams,
+) -> (RgbImage, EdgeCodeResult) {
+    let templates = default_part_edge_templates(gfx.drawer_order_dk);
+    let ec = format_edge_code(
+        strip_known_ext(&part.name),
+        &part.banded_outline,
+        &part.edges,
+        part.length,
+        part.width,
+        has_edge_source,
+        &templates,
+    );
+    let meta = CsvPartMeta {
+        zakladka: ec.code.clone(),
+        file_name: strip_known_ext(&part.name).to_string(),
+        ..Default::default()
+    };
+    let entry = DrwpEntry {
+        drwp_id: 1,
+        part: Some(part),
+        reflected: false,
+        length: part.length.max(10.0),
+        width: part.width.max(10.0),
+        thickness: part.thickness.max(1.0),
+        meta,
+        total_qty: part.quantity.max(1),
+    };
+    let img = render_drwp_image(&entry, gfx);
+    (img, ec)
+}
+
+fn render_drwp_jpeg(
+    entry: &DrwpEntry<'_>,
+    gfx: &StickerGraphicParams,
+    out_path: &Path,
+) -> Result<(), String> {
+    let img = render_drwp_image(entry, gfx);
+    let file = fs::File::create(out_path)
+        .map_err(|e| format!("Nie można utworzyć '{}': {e}", out_path.display()))?;
+    let mut writer = BufWriter::new(file);
+    let mut enc = JpegEncoder::new_with_quality(&mut writer, 95);
+    enc.encode(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(|e| format!("Błąd kodowania JPEG '{}': {e}", out_path.display()))?;
+    Ok(())
+}
+
+fn render_drwp_image(entry: &DrwpEntry<'_>, gfx: &StickerGraphicParams) -> RgbImage {
     let w = entry.length.max(10.0);
     let h = entry.width.max(10.0);
 
@@ -687,16 +946,19 @@ fn render_drwp_jpeg(entry: &DrwpEntry<'_>, out_path: &Path) -> Result<(), String
 
     let pw = (w * scale).round().max(20.0) as i32;
     let ph = (h * scale).round().max(20.0) as i32;
-    let margin: i32 = 35;
+    let margin: i32 = gfx.margin_px.clamp(10, 100);
 
     let min_dim = w.min(h);
     let (bar_th, bar_offset): (i32, i32) = if min_dim < 60.0 {
-        (9, 4)
+        (
+            ((gfx.bar_thickness_px as f64) * 0.75).round().max(4.0) as i32,
+            ((gfx.bar_offset_px as f64) * 0.75).round().max(2.0) as i32,
+        )
     } else {
-        (12, 6)
+        (gfx.bar_thickness_px.max(4), gfx.bar_offset_px.max(0))
     };
-    let base_corner_setback = 32.0 * scale;
-    let short_edge_thresh = 180.0;
+    let base_corner_setback = gfx.corner_setback_px.max(0.0) * scale;
+    let short_edge_thresh = gfx.short_edge_thresh_mm.max(40.0);
 
     let img_w = (pw + 2 * margin) as u32;
     let img_h = (ph + 2 * margin) as u32;
@@ -708,11 +970,15 @@ fn render_drwp_jpeg(entry: &DrwpEntry<'_>, out_path: &Path) -> Result<(), String
     let px1 = margin + pw;
     let py1 = margin + ph;
 
-    let map_pt = |x: f64, y: f64| -> (i32, i32) {
+    let map_pt_f = |x: f64, y: f64| -> (f64, f64) {
         let lx = if entry.reflected { w - x } else { x };
-        let ix = px0 + (lx * scale).round() as i32;
-        let iy = py0 + ((h - y) * scale).round() as i32;
+        let ix = px0 as f64 + lx * scale;
+        let iy = py0 as f64 + (h - y) * scale;
         (ix, iy)
+    };
+    let map_pt = |x: f64, y: f64| -> (i32, i32) {
+        let (fx, fy) = map_pt_f(x, y);
+        (fx.round() as i32, fy.round() as i32)
     };
 
     // 1. Kontur zewnętrzny i geometria wewnętrzna ze sceny DXF
@@ -770,26 +1036,53 @@ fn render_drwp_jpeg(entry: &DrwpEntry<'_>, out_path: &Path) -> Result<(), String
         draw_rect_outline(&mut img, px0, py0, px1, py1, 2, black);
     }
 
-    // 2. Paski obrzeży (orientacja z NanxingConvertert + reguła dominacji jak w Generator_Naklejek)
-    let part_edges = entry.part.map(|p| p.edges.clone()).unwrap_or_default();
-    let (edges, zakladka) = resolve_edges_for_drwp(part_edges, &entry.meta, w, h, entry.reflected);
+    // 2. Paski obrzeży:
+    // Jeśli formatka ma pełny kontur `banded_outline` ze STEP (w tym skosy, 5. bok, łuki) -> rysuj wektorowo!
+    let has_poly_banded = entry
+        .part
+        .is_some_and(|p| p.banded_outline.len() >= 3 && p.banded_outline.iter().any(|pt| pt.banded));
 
-    let (dom_tb, dom_lr) = if zakladka == "GD" || zakladka.ends_with('D') {
-        if w >= h {
-            (true, false)
-        } else {
-            (false, true)
+    let dom_order = parse_edge_code_dominance(&entry.meta.zakladka, EdgeBandOrder::ShortThenLong);
+
+    if has_poly_banded {
+        if let Some(part) = entry.part {
+            draw_polygon_edge_bars(
+                &mut img,
+                &part.banded_outline,
+                w,
+                h,
+                entry.reflected,
+                dom_order,
+                bar_th as f64,
+                bar_offset as f64,
+                base_corner_setback,
+                short_edge_thresh,
+                &map_pt_f,
+                black,
+            );
         }
-    } else if zakladka == "LP" || zakladka.ends_with('K') {
-        if w >= h {
-            (false, true)
-        } else {
-            (true, false)
+        return img;
+    }
+
+    // Fallback 4-krawędziowy (dla formatek DXF bez STEP lub z ręcznego CSV)
+    let part_edges = entry.part.map(|p| p.edges.clone()).unwrap_or_default();
+    let (edges, _zakladka) = resolve_edges_for_drwp(part_edges, &entry.meta, w, h, entry.reflected);
+
+    let (dom_tb, dom_lr) = match dom_order {
+        EdgeBandOrder::ShortThenLong => {
+            if w >= h {
+                (true, false)
+            } else {
+                (false, true)
+            }
         }
-    } else if w >= h {
-        (true, false)
-    } else {
-        (false, true)
+        EdgeBandOrder::LongThenShort => {
+            if w >= h {
+                (false, true)
+            } else {
+                (true, false)
+            }
+        }
     };
 
     let ext = bar_th + bar_offset;
@@ -876,18 +1169,166 @@ fn render_drwp_jpeg(entry: &DrwpEntry<'_>, out_path: &Path) -> Result<(), String
         }
     }
 
-    let file = fs::File::create(out_path)
-        .map_err(|e| format!("Nie można utworzyć '{}': {e}", out_path.display()))?;
-    let mut writer = BufWriter::new(file);
-    let mut enc = JpegEncoder::new_with_quality(&mut writer, 95);
-    enc.encode(
-        img.as_raw(),
-        img.width(),
-        img.height(),
-        image::ExtendedColorType::Rgb8,
-    )
-    .map_err(|e| format!("Błąd kodowania JPEG '{}': {e}", out_path.display()))?;
-    Ok(())
+    img
+}
+
+/// Rysuje wektorowe, pełne czarne paski obrzeży równolegle do KAŻDEGO oklejonego odcinka
+/// wielokąta (`Point2::banded == true`) — działa dla boków prostych, skośnych (`S`) oraz łuków,
+/// z zakładką narożników sterowaną przez `dom_order` (`K→D` vs `D→K`).
+#[allow(clippy::too_many_arguments)]
+fn draw_polygon_edge_bars<F>(
+    img: &mut RgbImage,
+    outline: &[Point2],
+    w: f64,
+    h: f64,
+    reflected: bool,
+    dom_order: EdgeBandOrder,
+    bar_th: f64,
+    bar_offset: f64,
+    base_corner_setback: f64,
+    short_edge_thresh: f64,
+    map_pt_f: &F,
+    color: Rgb<u8>,
+) where
+    F: Fn(f64, f64) -> (f64, f64),
+{
+    let n = outline.len();
+    if n < 3 {
+        return;
+    }
+
+    // Wyznacz orientację pętli w przestrzeni pikseli (Y w dół!) za pomocą pola ze znakiem
+    let pix_pts: Vec<(f64, f64)> = outline.iter().map(|p| map_pt_f(p.x, p.y)).collect();
+    let mut area2 = 0.0_f64;
+    for i in 0..n {
+        let (x0, y0) = pix_pts[i];
+        let (x1, y1) = pix_pts[(i + 1) % n];
+        area2 += x0 * y1 - x1 * y0;
+    }
+    // W układzie Y-w-dół: area2 > 0 oznacza kolejność CW (na zewnątrz po LEWEJ stronie wektora A->B, czyli (dy, -dx)),
+    // a area2 < 0 oznacza CCW (na zewnątrz po PRAWEJ stronie wektora A->B, czyli (-dy, dx)).
+    let out_sign = if area2 >= 0.0 { 1.0 } else { -1.0 };
+    let _ = reflected;
+
+    let ext = bar_th + bar_offset;
+
+    for i in 0..n {
+        let a = outline[i];
+        if !a.banded {
+            continue;
+        }
+        let b = outline[(i + 1) % n];
+        let seg_len_mm = (b.x - a.x).hypot(b.y - a.y);
+        if seg_len_mm < 1.0 {
+            continue;
+        }
+
+        let kind = classify_segment(a, b, w, h);
+        let is_dominant = match (dom_order, kind) {
+            (EdgeBandOrder::ShortThenLong, SegmentEdgeKind::Long) => true,
+            (EdgeBandOrder::LongThenShort, SegmentEdgeKind::Short) => true,
+            _ => false,
+        };
+
+        let prev_banded = outline[(i + n - 1) % n].banded;
+        let next_banded = outline[(i + 1) % n].banded;
+
+        let setback = calc_effective_setback(seg_len_mm, base_corner_setback, short_edge_thresh) as f64;
+        let start_delta = if prev_banded {
+            if is_dominant { -ext } else { setback }
+        } else {
+            0.0
+        };
+        let end_delta = if next_banded {
+            if is_dominant { ext } else { -setback }
+        } else {
+            0.0
+        };
+
+        let (ax, ay) = pix_pts[i];
+        let (bx, by) = pix_pts[(i + 1) % n];
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len_px = dx.hypot(dy);
+        if len_px < 1.0 {
+            continue;
+        }
+        let ux = dx / len_px;
+        let uy = dy / len_px;
+        let nx = out_sign * uy;
+        let ny = out_sign * (-ux);
+
+        // Zabezpieczenie przed odwróceniem odcinka przy bardzo krótkim boku
+        let max_trim = (len_px * 0.42).max(0.0);
+        let s_shift = start_delta.clamp(-ext, max_trim);
+        let e_shift = end_delta.clamp(-max_trim, ext);
+
+        let sx = ax + ux * s_shift;
+        let sy = ay + uy * s_shift;
+        let ex = bx + ux * e_shift;
+        let ey = by + uy * e_shift;
+
+        let p0 = (sx + nx * bar_offset, sy + ny * bar_offset);
+        let p1 = (ex + nx * bar_offset, ey + ny * bar_offset);
+        let p2 = (ex + nx * (bar_offset + bar_th), ey + ny * (bar_offset + bar_th));
+        let p3 = (sx + nx * (bar_offset + bar_th), sy + ny * (bar_offset + bar_th));
+
+        fill_convex_quad(img, [p0, p1, p2, p3], color);
+    }
+}
+
+/// Wypełnia dowolny wypukły czworokąt (np. równoległy pasek obrzeża na boku skośnym) w `RgbImage`.
+fn fill_convex_quad(img: &mut RgbImage, quad: [(f64, f64); 4], color: Rgb<u8>) {
+    let min_x = quad
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::INFINITY, f64::min)
+        .floor()
+        .max(0.0) as i32;
+    let max_x = quad
+        .iter()
+        .map(|p| p.0)
+        .fold(f64::NEG_INFINITY, f64::max)
+        .ceil()
+        .min(img.width() as f64 - 1.0) as i32;
+    let min_y = quad
+        .iter()
+        .map(|p| p.1)
+        .fold(f64::INFINITY, f64::min)
+        .floor()
+        .max(0.0) as i32;
+    let max_y = quad
+        .iter()
+        .map(|p| p.1)
+        .fold(f64::NEG_INFINITY, f64::max)
+        .ceil()
+        .min(img.height() as f64 - 1.0) as i32;
+
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    for y in min_y..=max_y {
+        let py = y as f64 + 0.5;
+        for x in min_x..=max_x {
+            let px = x as f64 + 0.5;
+            let mut pos = false;
+            let mut neg = false;
+            for k in 0..4 {
+                let (x0, y0) = quad[k];
+                let (x1, y1) = quad[(k + 1) % 4];
+                let cross = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0);
+                if cross > 1e-6 {
+                    pos = true;
+                } else if cross < -1e-6 {
+                    neg = true;
+                }
+            }
+            if !(pos && neg) {
+                img.put_pixel(x as u32, y as u32, color);
+            }
+        }
+    }
 }
 
 fn put_px(img: &mut RgbImage, x: i32, y: i32, color: Rgb<u8>) {
@@ -1071,19 +1512,19 @@ fn write_custom_info_xml(out: &mut String, meta: &CsvPartMeta, inline: bool) {
         meta.template_name.as_str()
     };
     let pairs = [
-        ("CLIENT", meta.client.as_str()),
-        ("ORDER_ID", meta.order_id.as_str()),
-        ("CUSTOM_DESCR_4", tmpl),
-        ("CUSTOM_DESCR_3", meta.order_no.as_str()),
-        ("CUSTOM_DESCR_5", ""),
-        ("CUSTOM_DESCR_7", meta.actual_material.as_str()),
-        ("CUSTOM_DESCR_8", meta.file_name.as_str()),
-        ("CUSTOM_DESCR_9", meta.cabinet_no.as_str()),
-        ("CUSTOM_DESCR_10", meta.zakladka.as_str()),
+        ("CLIENT", sanitize_label_field(&meta.client)),
+        ("ORDER_ID", sanitize_label_field(&meta.order_id)),
+        ("CUSTOM_DESCR_4", sanitize_label_field(tmpl)),
+        ("CUSTOM_DESCR_3", sanitize_label_field(&meta.order_no)),
+        ("CUSTOM_DESCR_5", String::new()),
+        ("CUSTOM_DESCR_7", sanitize_label_field(&meta.actual_material)),
+        ("CUSTOM_DESCR_8", sanitize_label_field(&meta.file_name)),
+        ("CUSTOM_DESCR_9", sanitize_label_field(&meta.cabinet_no)),
+        ("CUSTOM_DESCR_10", sanitize_label_field(&meta.zakladka)),
     ];
     if inline {
         out.push_str("<INFO>");
-        for (k, v) in pairs {
+        for (k, v) in &pairs {
             let _ = write!(
                 out,
                 "<CUSTOM_INFO name=\"{}\" value=\"{}\" />",
@@ -1094,7 +1535,7 @@ fn write_custom_info_xml(out: &mut String, meta: &CsvPartMeta, inline: bool) {
         out.push_str("</INFO>");
     } else {
         out.push_str("    <INFO>\r\n");
-        for (k, v) in pairs {
+        for (k, v) in &pairs {
             let _ = write!(
                 out,
                 "      <CUSTOM_INFO name=\"{}\" value=\"{}\" />\r\n",
@@ -1299,7 +1740,7 @@ fn build_progetto_xml(
     let mut xml = String::with_capacity(32 * 1024);
     let first_sheet = &sheets[0];
     let thickness = drwp_entries.first().map(|e| e.thickness).unwrap_or(18.0);
-    let mat_code = drwp_entries
+    let mat_code_raw = drwp_entries
         .first()
         .map(|e| {
             if e.meta.material_base.is_empty() {
@@ -1309,6 +1750,8 @@ fn build_progetto_xml(
             }
         })
         .unwrap_or("WIOROWA");
+    let mat_code = sanitize_label_field(mat_code_raw);
+    let mat_code = if mat_code.is_empty() { "WIOROWA" } else { mat_code.as_str() };
 
     xml.push_str("<PROGETTO RETT=\"0\" INTERNI=\"1\">\r\n");
     let _ = writeln!(
@@ -1384,11 +1827,13 @@ fn build_progetto_xml(
         xml.push_str("  </BPRT>\r\n");
     }
 
-    let sheet_code = first_sheet
+    let sheet_code_raw = first_sheet
         .stock_sheet_name
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("WIOR_18");
+    let sheet_code_s = sanitize_label_field(sheet_code_raw);
+    let sheet_code = if sheet_code_s.is_empty() { "WIOR_18" } else { sheet_code_s.as_str() };
     let trim = fmt_coord(first_sheet.trim_mm);
     xml.push_str("  <BCNT>\r\n");
     let _ = writeln!(xml, "    <PATH>{}</PATH>", xml_escape(sheet_code));
@@ -1447,7 +1892,7 @@ fn build_nesting_result_mno(
 ) -> String {
     let mut mno = String::with_capacity(64 * 1024);
     let thickness = drwp_entries.first().map(|e| e.thickness).unwrap_or(18.0);
-    let mat_code = drwp_entries
+    let mat_code_raw = drwp_entries
         .first()
         .map(|e| {
             if e.meta.material_base.is_empty() {
@@ -1457,6 +1902,8 @@ fn build_nesting_result_mno(
             }
         })
         .unwrap_or("WIOROWA");
+    let mat_code = sanitize_label_field(mat_code_raw);
+    let mat_code = if mat_code.is_empty() { "WIOROWA" } else { mat_code.as_str() };
 
     mno.push_str("<NESTING_RESULT CARDINALITA_PEZZI=\"0\" MAXDIAMETER=\"109\" CUTTER_DIA=\"0\" RESOLUTION=\"0\" CLEARANCE=\"0\" ORDINE=\"0\" INTERNI=\"1\" RETT=\"0\" NOMI_UNIVOCI=\"0\" GEOM=\"0\">\r\n");
     mno.push_str("  <COMMESSA>\r\n");
@@ -1488,11 +1935,13 @@ fn build_nesting_result_mno(
 
     for (s_idx, sheet) in sheets.iter().enumerate() {
         let sheet_no = s_idx + 1;
-        let sheet_code = sheet
+        let sheet_code_raw = sheet
             .stock_sheet_name
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("WIOR_18");
+        let sheet_code_s = sanitize_label_field(sheet_code_raw);
+        let sheet_code = if sheet_code_s.is_empty() { "WIOR_18" } else { sheet_code_s.as_str() };
         let dx = sheet.sheet_length;
         let dy = sheet.sheet_width;
         let trim = sheet.trim_mm;
@@ -1703,18 +2152,18 @@ fn build_cutlist_lbl_xml(
             entry.total_qty,
             fmt_coord(entry.length),
             fmt_coord(entry.width),
-            xml_escape(mat),
+            xml_escape(&sanitize_label_field(mat)),
             xml_escape(&draw1),
-            xml_escape(tmpl),
-            xml_escape(&info2),
-            xml_escape(&entry.meta.client),
-            xml_escape(&entry.meta.order_id),
-            xml_escape(tmpl),
-            xml_escape(&entry.meta.order_no),
-            xml_escape(&entry.meta.actual_material),
-            xml_escape(&entry.meta.file_name),
-            xml_escape(&entry.meta.cabinet_no),
-            xml_escape(&entry.meta.zakladka),
+            xml_escape(&sanitize_label_field(tmpl)),
+            xml_escape(&sanitize_label_field(&info2)),
+            xml_escape(&sanitize_label_field(&entry.meta.client)),
+            xml_escape(&sanitize_label_field(&entry.meta.order_id)),
+            xml_escape(&sanitize_label_field(tmpl)),
+            xml_escape(&sanitize_label_field(&entry.meta.order_no)),
+            xml_escape(&sanitize_label_field(&entry.meta.actual_material)),
+            xml_escape(&sanitize_label_field(&entry.meta.file_name)),
+            xml_escape(&sanitize_label_field(&entry.meta.cabinet_no)),
+            xml_escape(&sanitize_label_field(&entry.meta.zakladka)),
         );
     }
 
@@ -1739,7 +2188,7 @@ fn build_cutlist_lbl_xml(
     let _ = write!(
         xml,
         "  <Material Code=\"{}\" Thickness=\"{}\" id=\"1\" />\r\n",
-        xml_escape(default_mat),
+        xml_escape(&sanitize_label_field(default_mat)),
         fmt_coord(first_thk)
     );
 
@@ -1851,6 +2300,7 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
                     face3_left: 0.8,
                     face4_right: 0.8,
                 },
+                banded_outline: vec![],
                 scene: DxfScene {
                     width_x: 800.0,
                     height_y: 400.0,
@@ -1899,6 +2349,7 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
                 mirror_override: None,
                 rotation_90_override: None,
                 edges: EdgeBanding::default(),
+                banded_outline: vec![],
                 scene: DxfScene {
                     width_x: 600.0,
                     height_y: 300.0,
@@ -1986,9 +2437,11 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
             layout_name: "ACRON_1".to_string(),
             label_width_mm: 100.0,
             label_height_mm: 80.0,
+            manual_meta: BiesseManualMeta::default(),
+            gfx: StickerGraphicParams::default(),
         };
 
-        let stats = export_biesse_labels_package(&tmp, &csv_path, &sheets, &parts_map, &opts)
+        let stats = export_biesse_labels_package(&tmp, Some(&csv_path), &sheets, &parts_map, &opts)
             .expect("export should succeed");
 
         assert_eq!(stats.sheets_count, 2);
@@ -2034,9 +2487,90 @@ FORMATKA_WIOR;600;300;18;1;Półka;;;;;;;PCV przód;6950;;;WIOROWA;LUMENA_GARBAR
         assert!(lbl.contains(r#"<Part id="P1""#));
         assert!(lbl.contains(r#"Draw_1="C:\WNC\home\d_xnc\p_p\prog\bNest\TEST_ACRON_01_GROUP\TEST_ACRON_01\OUT\StdGrafic\DrwP1.jpg""#));
         assert!(lbl.contains(r#"MatEdgeLo="S1_03_Bok_prawy""#));
+        assert!(lbl.contains(r#"MatEdgeL="S1_03""#));
         assert!(lbl.contains(r#"<Solution NPatterns="2">"#));
         assert!(lbl.contains(r#"<Labeling LabelLayout="ACRON_1" PrintDrop="0" PrintPattern="0" />"#));
 
+        // Test sanityzacji 40 znaków i znaków specjalnych
+        let san = sanitize_label_field("wycięcie 170 × 225 mm – otwór/kabli (bardzo długi opis testowy)");
+        assert!(san.len() <= 40);
+        assert!(san.is_ascii());
+        assert!(san.starts_with("wyciecie 170 x 225 mm - otwor_kabli"));
+
+        // Test trybu bez CSV (manual_meta)
+        let tmp_no_csv = tmp.join("no_csv_out");
+        let opts_no_csv = BiesseLabelExportOptions {
+            project_name: "DOROBKA_01".to_string(),
+            manual_meta: BiesseManualMeta {
+                client: "KLIENT_TEST".to_string(),
+                order_no: "7777".to_string(),
+                material: "DAB HALIFAX 18".to_string(),
+            },
+            ..opts
+        };
+        let stats2 = export_biesse_labels_package(&tmp_no_csv, None, &sheets, &parts_map, &opts_no_csv)
+            .expect("no-csv export should succeed");
+        let lbl2 = fs::read_to_string(&stats2.lbl_xml_path).unwrap();
+        assert!(lbl2.contains(r#"ClientNest="KLIENT_TEST""#));
+        assert!(lbl2.contains(r#"CabCode="7777""#));
+        assert!(lbl2.contains(r#"MatEdgeUp="DAB HALIFAX 18""#));
+        assert!(lbl2.contains(r#"MatEdgeL="S1_03""#));
+        assert!(lbl2.contains(r#"MatEdgeR="2K1D""#));
+
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn renders_slanted_edge_bar_on_drwp_preview() {
+        let mut tri = vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(300.0, 0.0),
+            Point2::new(0.0, 200.0),
+        ];
+        for p in &mut tri {
+            p.banded = true;
+        }
+        let part = NestInputPart {
+            part_id: 1,
+            name: "SZ-00-02_Panel_skos".to_string(),
+            material_group: "BIALA 18".to_string(),
+            length: 300.0,
+            width: 200.0,
+            thickness: 18.0,
+            grain: GrainDirection::None,
+            quantity: 1,
+            outer_contour: vec![[0.0, 0.0], [300.0, 0.0], [0.0, 200.0]],
+            inner_holes: vec![],
+            area_mm2: 30_000.0,
+            is_rectangular: false,
+            has_slanted_edge: true,
+            has_asymmetric_ops: false,
+            mirror_override: None,
+            rotation_90_override: None,
+            edges: EdgeBanding::default(),
+            banded_outline: tri,
+            scene: DxfScene {
+                width_x: 300.0,
+                height_y: 200.0,
+                layers: vec![],
+                entities: vec![],
+            },
+        };
+        let (img, ec) = render_part_sticker_preview_rgb(&part, true, &StickerGraphicParams::default());
+        assert_eq!(ec.code, "1K1D1S");
+        // Środek przeciwprostokątnej (150, 100) w układzie pikseli (margin=35):
+        // x = 35 + 150 = 185, y = 35 + (200 - 100) = 135; normalna zewnętrzna w prawo-górę (+2, -3)
+        // Na zewnątrz w odległości ~12px (ok. x=192, y=125) powinien być czarny piksel paska obrzeża!
+        let mut found_black = false;
+        for dy in -4i32..=4 {
+            for dx in -4i32..=4 {
+                let px = (192 + dx) as u32;
+                let py = (125 + dy) as u32;
+                if img.get_pixel(px, py).0 == [0, 0, 0] {
+                    found_black = true;
+                }
+            }
+        }
+        assert!(found_black, "Powinien narysować czarny pasek równoległy do skośnego boku!");
     }
 }

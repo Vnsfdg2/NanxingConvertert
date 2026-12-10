@@ -17,7 +17,7 @@ use std::path::Path;
 
 use crate::code_pattern::{detect_batch_code_pattern, normalize_equivalent_code};
 use crate::csv_edges::CsvTableDocument;
-use crate::model::EdgeBanding;
+use crate::edge_code::{PartEdgeTemplate, default_part_edge_templates, format_edge_code};
 use crate::nesting::{NestInputPart, NestedPartInstance, NestedSheet};
 
 /// Domyślna nazwa pliku spisu formatek zapisywanego w folderze eksportu.
@@ -96,6 +96,14 @@ pub fn render_parts_list_html_report(
     let mut detected_client = String::new();
     let mut detected_order_no = String::new();
 
+    let has_edge_source = csv_rows.iter().any(|r| {
+        let z = r.zakladka.trim();
+        !z.is_empty() && !z.eq_ignore_ascii_case("BRAK")
+    }) || parts_map.values().any(|p| {
+        p.edges.active_count() > 0 || p.banded_outline.iter().any(|pt| pt.banded)
+    });
+    let edge_templates = default_part_edge_templates(true);
+
     // Agregacja identycznych formatek z całego nestingu (sumowanie sztuk)
     let mut agg_order: Vec<String> = Vec::new();
     let mut agg_map: HashMap<String, AggregatedPart> = HashMap::new();
@@ -133,7 +141,15 @@ pub fn render_parts_list_html_report(
             let material = resolve_material_label(matched_csv, part);
             let clean_name = strip_known_ext(&inst.name).to_string();
             let desc = matched_csv.map(|c| c.desc.clone()).unwrap_or_default();
-            let edge_label = resolve_edge_label(matched_csv, part.map(|p| &p.edges), lpx, lpy);
+            let edge_label = resolve_edge_label(
+                matched_csv,
+                part,
+                &clean_name,
+                lpx,
+                lpy,
+                has_edge_source,
+                &edge_templates,
+            );
 
             let key = format!(
                 "{}|{}|{}|{:.1}|{:.1}|{}",
@@ -789,9 +805,12 @@ fn resolve_material_label(csv: Option<&CsvLookupRow>, part: Option<&NestInputPar
 
 fn resolve_edge_label(
     csv: Option<&CsvLookupRow>,
-    edges: Option<&EdgeBanding>,
+    part: Option<&NestInputPart>,
+    clean_name: &str,
     lpx: f64,
     lpy: f64,
+    has_edge_source: bool,
+    templates: &[PartEdgeTemplate],
 ) -> String {
     if let Some(c) = csv {
         let z = c.zakladka.trim();
@@ -799,15 +818,15 @@ fn resolve_edge_label(
             return z.to_string();
         }
     }
-    if let Some(e) = edges {
-        if e.active_count() > 0 {
-            let horiz = usize::from(e.face1_bottom > 0.01) + usize::from(e.face2_top > 0.01);
-            let vert = usize::from(e.face3_left > 0.01) + usize::from(e.face4_right > 0.01);
-            let (d, k) = if lpx >= lpy { (horiz, vert) } else { (vert, horiz) };
-            return format!("{k}K{d}D");
-        }
+    let outline = part.map(|p| p.banded_outline.as_slice()).unwrap_or(&[]);
+    let default_edges = crate::model::EdgeBanding::default();
+    let edges = part.map(|p| &p.edges).unwrap_or(&default_edges);
+    let res = format_edge_code(clean_name, outline, edges, lpx, lpy, has_edge_source, templates);
+    if res.code == "BRAK" {
+        String::new()
+    } else {
+        res.code
     }
-    String::new()
 }
 
 fn strip_known_ext(s: &str) -> &str {
@@ -984,7 +1003,7 @@ fn match_instance_to_csv(
 mod tests {
     use super::*;
     use crate::dxf_writer::DxfScene;
-    use crate::model::GrainDirection;
+    use crate::model::{EdgeBanding, GrainDirection};
 
     #[test]
     fn renders_parts_list_without_csv_grouped_by_thickness_and_strips_step_ext() {
@@ -1009,6 +1028,7 @@ mod tests {
                 mirror_override: None,
                 rotation_90_override: None,
                 edges: EdgeBanding::default(),
+                banded_outline: vec![],
                 scene: DxfScene {
                     width_x: 784.0,
                     height_y: 482.0,
@@ -1037,6 +1057,7 @@ mod tests {
                 mirror_override: None,
                 rotation_90_override: None,
                 edges: EdgeBanding::default(),
+                banded_outline: vec![],
                 scene: DxfScene {
                     width_x: 716.0,
                     height_y: 447.0,

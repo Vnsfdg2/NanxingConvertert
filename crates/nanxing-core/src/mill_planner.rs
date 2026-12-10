@@ -87,6 +87,7 @@ pub fn reverse_open_chain_same_coords(pts: &mut [Point2]) {
             y: src_v.y,
             radius2: src_v.radius2,
             bulge: -orig[prev_seg].bulge,
+            banded: orig[prev_seg].banded,
         };
     }
     pts[n - 1] = Point2 {
@@ -94,6 +95,7 @@ pub fn reverse_open_chain_same_coords(pts: &mut [Point2]) {
         y: orig[0].y,
         radius2: orig[0].radius2,
         bulge: 0.0,
+        banded: false,
     };
 }
 
@@ -115,6 +117,7 @@ pub fn reverse_open_chain_after_reflection(pts: &mut [Point2]) {
             y: src_v.y,
             radius2: src_v.radius2,
             bulge: orig[prev_seg].bulge,
+            banded: orig[prev_seg].banded,
         };
     }
     pts[n - 1] = Point2 {
@@ -122,6 +125,7 @@ pub fn reverse_open_chain_after_reflection(pts: &mut [Point2]) {
         y: orig[0].y,
         radius2: orig[0].radius2,
         bulge: 0.0,
+        banded: false,
     };
 }
 
@@ -1128,6 +1132,7 @@ fn expand_scrap_poly_into_air(scrap: &[Point2], l: f64, w: f64, air_ext: f64) ->
                 y: ny,
                 radius2: p.radius2,
                 bulge: p.bulge,
+                banded: p.banded,
             }
         })
         .collect()

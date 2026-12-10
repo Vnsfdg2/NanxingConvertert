@@ -38,7 +38,7 @@ use crate::dxf_writer::{
     ACI_GABARYT, DxfEntity, DxfExportOptions, DxfLayerDef, DxfScene, DxfVertex, build_dxf_scene,
     serialize_dxf_scene, sync_scene_grain_arrow, tessellate_dxf_polyline, transform_dxf_entity_ex,
 };
-use crate::model::{EdgeBanding, GrainDirection, Operation};
+use crate::model::{EdgeBanding, GrainDirection, Operation, Point2};
 use crate::rect_nesting::{is_rect_pass_eligible, pack_rectangular_sheet_with_demands};
 use crate::stock_sheets::StockSheetEntry;
 
@@ -205,6 +205,8 @@ pub struct NestInputPart {
     /// `None` = domyślnie wynika ze słoja i trybu obrotu; `Some(true)` = zezwól na obrót 90°; `Some(false)` = zablokuj obrót 90°.
     pub rotation_90_override: Option<bool>,
     pub edges: EdgeBanding,
+    /// Pełny kontur ze STEP z flagą `Point2::banded` na każdym odcinku (w tym boki skośne i 5. bok).
+    pub banded_outline: Vec<Point2>,
     pub scene: DxfScene,
 }
 
@@ -318,6 +320,7 @@ impl NestInputPart {
             mirror_override: None,
             rotation_90_override: None,
             edges: panel_copy.edges,
+            banded_outline: panel_copy.outline.clone(),
             scene,
         }
     }
@@ -374,6 +377,7 @@ impl NestInputPart {
             mirror_override: None,
             rotation_90_override: None,
             edges: EdgeBanding::default(),
+            banded_outline: Vec::new(),
             scene: imp.scene,
         })
     }
@@ -455,6 +459,7 @@ impl NestInputPart {
             mirror_override: None,
             rotation_90_override: None,
             edges,
+            banded_outline: Vec::new(),
             scene,
         }
     }

@@ -216,10 +216,18 @@ impl CixCutState {
         let folder: PathBuf = dlg.pick_folder()?;
 
         let opts = CixExportOptions::from_app_config(cfg);
-        let prefix = if cfg.nest_export_prefix.trim().is_empty() {
+        let prefix_raw = if cfg.nest_export_prefix.trim().is_empty() {
             "ARKUSZ"
         } else {
             cfg.nest_export_prefix.trim()
+        };
+        let prefix = {
+            let p = sanitize_cix_ascii_token(prefix_raw);
+            if p.is_empty() {
+                "ARKUSZ".to_string()
+            } else {
+                p
+            }
         };
 
         let indices: Vec<usize> = match single_sheet_idx {
@@ -240,11 +248,7 @@ impl CixCutState {
                 continue;
             };
             let (cix_text, summary) = render_sheet_cix(sheet, inputs, plan, &opts);
-            let mat_clean: String = sheet
-                .material_group
-                .chars()
-                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .collect();
+            let mat_clean = sanitize_cix_ascii_token(&sheet.material_group);
             let fname = if mat_clean.is_empty() {
                 format!("{prefix}_{:02}.cix", idx + 1)
             } else {
@@ -271,6 +275,64 @@ impl CixCutState {
             folder.display()
         )))
     }
+}
+
+/// Filtruje fragment nazwy pliku `.CIX` do czystego ASCII (`A-Z`, `a-z`, `0-9`, `-`, `_`)
+/// wymaganego przez maszyny Biesse: zamienia polskie słowo `Płyta` na `Board`,
+/// transliteruje znaki diakrytyczne oraz redukuje powtarzające się podkreślenia.
+fn sanitize_cix_ascii_token(raw: &str) -> String {
+    let mut text = raw.to_string();
+    for pat in ["Płyta", "płyta", "PŁYTA", "Plyta", "plyta", "PLYTA"] {
+        text = text.replace(pat, "Board");
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut prev_underscore = false;
+    for ch in text.chars() {
+        let mapped: &str = match ch {
+            'ą' => "a",
+            'ć' => "c",
+            'ę' => "e",
+            'ł' => "l",
+            'ń' => "n",
+            'ó' => "o",
+            'ś' => "s",
+            'ź' | 'ż' => "z",
+            'Ą' => "A",
+            'Ć' => "C",
+            'Ę' => "E",
+            'Ł' => "L",
+            'Ń' => "N",
+            'Ó' => "O",
+            'Ś' => "S",
+            'Ź' | 'Ż' => "Z",
+            'ä' | 'á' | 'à' | 'â' => "a",
+            'ö' | 'ô' | 'ò' => "o",
+            'ü' | 'ú' | 'ù' | 'û' => "u",
+            'é' | 'è' | 'ê' | 'ë' => "e",
+            'Ä' | 'Á' | 'À' | 'Â' => "A",
+            'Ö' | 'Ô' | 'Ò' => "O",
+            'Ü' | 'Ú' | 'Ù' | 'Û' => "U",
+            'É' | 'È' | 'Ê' | 'Ë' => "E",
+            'ß' => "ss",
+            c if c.is_ascii_alphanumeric() || c == '-' => {
+                out.push(c);
+                prev_underscore = false;
+                continue;
+            }
+            _ => "_",
+        };
+        if mapped == "_" {
+            if !prev_underscore && !out.is_empty() {
+                out.push('_');
+                prev_underscore = true;
+            }
+        } else {
+            out.push_str(mapped);
+            prev_underscore = false;
+        }
+    }
+    out.trim_matches(|c| c == '_' || c == '-').to_string()
 }
 
 fn class_color(cls: PartCutClass) -> Color32 {

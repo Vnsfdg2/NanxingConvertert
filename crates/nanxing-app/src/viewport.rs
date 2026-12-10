@@ -113,6 +113,7 @@ pub fn draw_cad_viewport(
     vp: &mut ViewportState,
     selection: &mut Option<Selection>,
     external_hover_edge: Option<u8>,
+    external_hover_outline_seg: Option<usize>,
     has_user_transforms: bool,
     manual_skip: bool,
     is_upside_down_side: bool,
@@ -293,6 +294,37 @@ pub fn draw_cad_viewport(
     for (face, p1, p2, label_off) in edge_defs {
         let th = panel.edges.get(face);
         let code = panel.edges.code_label(face);
+
+        // Zbierz rzeczywiste proste odcinki konturu leżące na tym boku (pomijamy łuki)
+        let mut face_segs: Vec<[Pos2; 2]> = Vec::new();
+        if panel.outline.len() >= 3 {
+            let n = panel.outline.len();
+            let tol = 1.0_f64;
+            for i in 0..n {
+                let a = &panel.outline[i];
+                if a.bulge.abs() > 1e-4 {
+                    continue;
+                }
+                let b = &panel.outline[(i + 1) % n];
+                if (b.x - a.x).hypot(b.y - a.y) < 5.0 {
+                    continue;
+                }
+                let on_face = match face {
+                    1 => (a.y - panel.width).abs() < tol && (b.y - panel.width).abs() < tol,
+                    2 => a.y.abs() < tol && b.y.abs() < tol,
+                    3 => (a.x - panel.length).abs() < tol && (b.x - panel.length).abs() < tol,
+                    4 => a.x.abs() < tol && b.x.abs() < tol,
+                    _ => false,
+                };
+                if on_face {
+                    face_segs.push([Pos2::new(sx(a.x), sy(a.y)), Pos2::new(sx(b.x), sy(b.y))]);
+                }
+            }
+        }
+        if panel.outline.len() >= 3 && face_segs.is_empty() && th <= 0.01 {
+            continue;
+        }
+
         let is_sel = *selection == Some(Selection::Edge(face));
         let edge_hit = Rect::from_two_pos(p1, p2).expand(7.0);
         if let Some(pos) = pointer_pos {
@@ -313,16 +345,26 @@ pub fn draw_cad_viewport(
         };
 
         if is_sel || is_hov {
-            painter.line_segment(
-                [p1, p2],
-                Stroke::new(
-                    sw + 5.0_f32,
-                    Color32::from_rgba_unmultiplied(ACC_2.r(), ACC_2.g(), ACC_2.b(), 140),
-                ),
+            let hi_stroke = Stroke::new(
+                sw + 5.0_f32,
+                Color32::from_rgba_unmultiplied(ACC_2.r(), ACC_2.g(), ACC_2.b(), 140),
             );
+            if !face_segs.is_empty() {
+                for seg in &face_segs {
+                    painter.line_segment(*seg, hi_stroke);
+                }
+            } else {
+                painter.line_segment([p1, p2], hi_stroke);
+            }
         }
         if th > 0.01 && vp.is_layer_visible(LayerKind::Edge) {
-            painter.line_segment([p1, p2], Stroke::new(sw, COL_EDGE));
+            if !face_segs.is_empty() {
+                for seg in &face_segs {
+                    painter.line_segment(*seg, Stroke::new(sw, COL_EDGE));
+                }
+            } else {
+                painter.line_segment([p1, p2], Stroke::new(sw, COL_EDGE));
+            }
         }
 
         let mid = Pos2::new((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5) + label_off;
@@ -342,6 +384,72 @@ pub fn draw_cad_viewport(
                 TX_3
             },
         );
+    }
+
+    // 3b. Skośne i 5-te (ścięty narożnik) proste krawędzie konturu (bez łuków)
+    if panel.outline.len() >= 3 {
+        let n = panel.outline.len();
+        let tol = 1.0_f64;
+        let mut slanted_indices: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let a = &panel.outline[i];
+            if a.bulge.abs() > 1e-4 {
+                continue; // łuków nie oklejamy
+            }
+            let b = &panel.outline[(i + 1) % n];
+            if (b.x - a.x).hypot(b.y - a.y) < 5.0 {
+                continue;
+            }
+            let is_bbox_straight = ((a.y - panel.width).abs() < tol && (b.y - panel.width).abs() < tol)
+                || (a.y.abs() < tol && b.y.abs() < tol)
+                || ((a.x - panel.length).abs() < tol && (b.x - panel.length).abs() < tol)
+                || (a.x.abs() < tol && b.x.abs() < tol);
+            if !is_bbox_straight {
+                slanted_indices.push(i);
+            }
+        }
+        let center_scr = board_rect.center();
+        for (ord, i) in slanted_indices.into_iter().enumerate() {
+            let a = &panel.outline[i];
+            let b = &panel.outline[(i + 1) % n];
+            let sp1 = Pos2::new(sx(a.x), sy(a.y));
+            let sp2 = Pos2::new(sx(b.x), sy(b.y));
+            let is_hov = external_hover_outline_seg == Some(i);
+            let sw = if a.banded { 3.5_f32 } else { 1.0_f32 };
+            if is_hov {
+                painter.line_segment(
+                    [sp1, sp2],
+                    Stroke::new(
+                        sw + 5.0_f32,
+                        Color32::from_rgba_unmultiplied(ACC_2.r(), ACC_2.g(), ACC_2.b(), 140),
+                    ),
+                );
+            }
+            if a.banded && vp.is_layer_visible(LayerKind::Edge) {
+                painter.line_segment([sp1, sp2], Stroke::new(3.5_f32, COL_EDGE));
+            }
+            // Etykieta na zewnątrz skośnego boku (S1, S2, ...)
+            let mid = Pos2::new((sp1.x + sp2.x) * 0.5, (sp1.y + sp2.y) * 0.5);
+            let dir = sp2 - sp1;
+            let nrm = Vec2::new(-dir.y, dir.x).normalized();
+            let to_out = if (mid - center_scr).dot(nrm) >= 0.0 {
+                nrm
+            } else {
+                -nrm
+            };
+            let lbl = format!("S{}", ord + 1);
+            painter.text(
+                mid + to_out * 14.0,
+                Align2::CENTER_CENTER,
+                lbl,
+                FontId::monospace(10.0_f32),
+                if a.banded {
+                    Color32::from_rgb(174, 180, 184)
+                } else {
+                    TX_3
+                },
+            );
+        }
     }
 
     // 4. Wymiary X / Y + napis pod formatką dla drugiej strony

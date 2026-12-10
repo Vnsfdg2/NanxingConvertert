@@ -2136,7 +2136,7 @@ dependencies = [
 
 [[package]]
 name = "nanxing-app"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "eframe",
@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "nanxing-core"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "csv",

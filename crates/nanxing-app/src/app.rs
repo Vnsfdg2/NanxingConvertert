@@ -86,6 +86,7 @@ pub struct NanxingStudioApp {
     pub active_scx_pass: usize,
     pub selection: Option<Selection>,
     pub hover_edge_from_inspector: Option<u8>,
+    pub hover_outline_seg_from_inspector: Option<usize>,
     pub hover_dxf_layer: Option<String>,
     pub search_query: String,
     pub viewport: ViewportState,
@@ -133,6 +134,7 @@ impl NanxingStudioApp {
             active_scx_pass: 0,
             selection: None,
             hover_edge_from_inspector: None,
+            hover_outline_seg_from_inspector: None,
             hover_dxf_layer: None,
             search_query: String::new(),
             viewport: ViewportState::default(),
@@ -420,6 +422,107 @@ impl NanxingStudioApp {
         match self.attach_csv_file(file) {
             Ok(msg) => self.set_status(msg),
             Err(err) => self.set_status(format!("Błąd CSV: {err}")),
+        }
+    }
+
+    fn create_production_csv_from_parts_dialog(&mut self) {
+        let mut items: Vec<nanxing_core::csv_edges::ProductionCsvPartInput> = Vec::new();
+        for loaded in &self.panels {
+            if loaded.manual_skip {
+                continue;
+            }
+            let ov = self.nesting.step_overrides.get(&loaded.file_stem);
+            let qty = ov.map(|o| o.quantity).unwrap_or(1);
+            if qty == 0 {
+                continue;
+            }
+            let thk = ov
+                .and_then(|o| o.thickness_override)
+                .unwrap_or(loaded.dxf_program.thickness);
+            let mat = loaded
+                .dxf_program
+                .material
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("BIALA 18")
+                .to_string();
+            items.push(nanxing_core::csv_edges::ProductionCsvPartInput {
+                file_name: loaded.file_stem.clone(),
+                length: loaded.dxf_program.length,
+                width: loaded.dxf_program.width,
+                thickness: thk,
+                quantity: qty,
+                material: mat,
+                has_drills: !loaded.dxf_program.operations.is_empty(),
+                edges: loaded.program.edges.clone(),
+                banded_outline: loaded.dxf_program.outline.clone(),
+            });
+        }
+        for entry in &self.nesting.dxf_entries {
+            if !entry.enabled || entry.part.quantity == 0 {
+                continue;
+            }
+            let p = &entry.part;
+            let mat = if p.material_group.trim().is_empty()
+                || p.material_group.eq_ignore_ascii_case("DXF · Rozkrój")
+            {
+                self.nesting.export_manual_material.clone()
+            } else {
+                p.material_group.clone()
+            };
+            items.push(nanxing_core::csv_edges::ProductionCsvPartInput {
+                file_name: p.name.clone(),
+                length: p.length,
+                width: p.width,
+                thickness: p.thickness,
+                quantity: p.quantity,
+                material: mat,
+                has_drills: p.has_asymmetric_ops,
+                edges: p.edges.clone(),
+                banded_outline: p.banded_outline.clone(),
+            });
+        }
+
+        if items.is_empty() {
+            self.set_status("Brak wczytanych formatek STEP/DXF do utworzenia CSV produkcyjnego");
+            return;
+        }
+
+        let pfx = self.cfg.nest_export_prefix.trim();
+        let default_name = if pfx.is_empty() {
+            "zlecenie_produkcyjne.csv".to_string()
+        } else {
+            format!("{pfx}_produkcyjne.csv")
+        };
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Utwórz produkcyjny plik CSV z wczytanych formatek")
+            .add_filter("Plik CSV (*.csv)", &["csv"])
+            .set_file_name(&default_name);
+        if !self.cfg.default_csv_dir.trim().is_empty()
+            && Path::new(self.cfg.default_csv_dir.trim()).exists()
+        {
+            dlg = dlg.set_directory(self.cfg.default_csv_dir.trim());
+        }
+        let Some(out_path) = dlg.save_file() else {
+            return;
+        };
+
+        let doc = nanxing_core::csv_edges::build_production_csv_from_parts(
+            &items,
+            &self.nesting.export_manual_client,
+            &self.nesting.export_manual_order_no,
+        );
+        if let Err(err) = doc.save_to_file(&out_path) {
+            self.set_status(format!("Błąd zapisu CSV produkcyjnego: {err}"));
+            return;
+        }
+        match self.attach_csv_file(out_path) {
+            Ok(msg) => {
+                self.set_status(format!("Utworzono CSV produkcyjny ({} poz.) · {msg}", items.len()));
+                self.open_csv_viewer();
+            }
+            Err(err) => self.set_status(format!("Zapisano CSV, ale błąd podpięcia: {err}")),
         }
     }
 
@@ -881,6 +984,7 @@ impl eframe::App for NanxingStudioApp {
         }
 
         self.hover_edge_from_inspector = None;
+        self.hover_outline_seg_from_inspector = None;
         self.hover_dxf_layer = None;
 
         self.handle_shortcuts(ctx);
@@ -991,6 +1095,7 @@ impl NanxingStudioApp {
         let mut act_open_dxf_dir = false;
         let mut act_open_rect_table = false;
         let mut act_open_csv = false;
+        let mut act_create_csv = false;
         let mut act_preview_csv = false;
         let mut act_clear_csv = false;
         let mut act_export: Option<ExportModalKind> = None;
@@ -1316,6 +1421,16 @@ impl NanxingStudioApp {
                                     if m.item(Some(Icon::Csv), "Wczytaj inny plik…", "Ctrl+L", true) {
                                         act_open_csv = true;
                                     }
+                                    let has_any_parts = !self.panels.is_empty()
+                                        || !self.nesting.dxf_entries.is_empty();
+                                    if m.item(
+                                        Some(Icon::File),
+                                        "Utwórz CSV produkcyjny z formatek…",
+                                        "",
+                                        has_any_parts,
+                                    ) {
+                                        act_create_csv = true;
+                                    }
                                     m.item(Some(Icon::Link), &matched_info, "", false);
                                     m.separator();
                                     if m.danger_item(Some(Icon::Close), "Usuń CSV z projektu", "", true) {
@@ -1324,6 +1439,16 @@ impl NanxingStudioApp {
                                 } else {
                                     if m.item(Some(Icon::Csv), "Wczytaj CSV zamówienia…", "Ctrl+L", true) {
                                         act_open_csv = true;
+                                    }
+                                    let has_any_parts = !self.panels.is_empty()
+                                        || !self.nesting.dxf_entries.is_empty();
+                                    if m.item(
+                                        Some(Icon::File),
+                                        "Utwórz CSV produkcyjny z formatek…",
+                                        "",
+                                        has_any_parts,
+                                    ) {
+                                        act_create_csv = true;
                                     }
                                     m.item(Some(Icon::Eye), "Podgląd i edycja CSV…", "", false);
                                     m.danger_item(Some(Icon::Close), "Usuń CSV z projektu", "", false);
@@ -1594,6 +1719,9 @@ impl NanxingStudioApp {
         if act_open_csv {
             self.open_csv_edges_dialog();
         }
+        if act_create_csv {
+            self.create_production_csv_from_parts_dialog();
+        }
         if act_preview_csv {
             self.open_csv_viewer();
         }
@@ -1674,6 +1802,24 @@ impl NanxingStudioApp {
         let mut cfg_changed = false;
         let mut new_grain_opt: Option<GrainDirection> = None;
         let mut toggle_edge_opt: Option<(u8, usize)> = None;
+        let mut toggle_outline_seg_opt: Option<usize> = None;
+
+        enum EdgeBarItem {
+            Face {
+                face: u8,
+                short_lbl: &'static str,
+                hint: &'static str,
+                on: bool,
+                manual: bool,
+                m_idx: usize,
+            },
+            Slanted {
+                seg_idx: usize,
+                label: String,
+                hint: String,
+                on: bool,
+            },
+        }
 
         // Odczyt gabarytów i stanu aktywnej formatki przed rysowaniem paska
         let active_info = self.panels.get(self.selected_idx).map(|loaded| {
@@ -1683,18 +1829,75 @@ impl NanxingStudioApp {
             let active_pass = &passes[pass_idx];
             let prog = &active_pass.scx_program;
             let is_sec = active_pass.is_second_side_pass;
-            let edges_on = [
-                prog.edges.get(1) > 0.01,
-                prog.edges.get(2) > 0.01,
-                prog.edges.get(3) > 0.01,
-                prog.edges.get(4) > 0.01,
-            ];
             let edge_manual_mapped = [
                 loaded.edge_manual[(map_pass_edge_face(&loaded.program, is_sec, 1) - 1) as usize],
                 loaded.edge_manual[(map_pass_edge_face(&loaded.program, is_sec, 2) - 1) as usize],
                 loaded.edge_manual[(map_pass_edge_face(&loaded.program, is_sec, 3) - 1) as usize],
                 loaded.edge_manual[(map_pass_edge_face(&loaded.program, is_sec, 4) - 1) as usize],
             ];
+
+            // Dynamiczna lista prostych i skośnych boków konturu (bez łuków)
+            let mut face_present = [false; 4];
+            let mut slanted_segs: Vec<(usize, bool)> = Vec::new();
+            if prog.outline.len() < 3 {
+                face_present = [true; 4];
+            } else {
+                let n = prog.outline.len();
+                let tol = 1.0_f64;
+                for i in 0..n {
+                    let a = &prog.outline[i];
+                    if a.bulge.abs() > 1e-4 {
+                        continue; // łuków nie oklejamy
+                    }
+                    let b = &prog.outline[(i + 1) % n];
+                    if (b.x - a.x).hypot(b.y - a.y) < 5.0 {
+                        continue;
+                    }
+                    if (a.y - prog.width).abs() < tol && (b.y - prog.width).abs() < tol {
+                        face_present[0] = true;
+                    } else if a.y.abs() < tol && b.y.abs() < tol {
+                        face_present[1] = true;
+                    } else if (a.x - prog.length).abs() < tol && (b.x - prog.length).abs() < tol {
+                        face_present[2] = true;
+                    } else if a.x.abs() < tol && b.x.abs() < tol {
+                        face_present[3] = true;
+                    } else {
+                        slanted_segs.push((i, a.banded));
+                    }
+                }
+            }
+
+            let mut edge_items: Vec<EdgeBarItem> = Vec::new();
+            for (face, short_lbl, hint, m_idx) in [
+                (1u8, "Dół", "Obrzeże F1 (Dół) · klik: włącz / wyłącz", 0usize),
+                (2u8, "Góra", "Obrzeże F2 (Góra) · klik: włącz / wyłącz", 1usize),
+                (3u8, "Lew", "Obrzeże F3 (Lewo) · klik: włącz / wyłącz", 2usize),
+                (4u8, "Prw", "Obrzeże F4 (Prawo) · klik: włącz / wyłącz", 3usize),
+            ] {
+                let on = prog.edges.get(face) > 0.01;
+                if face_present[m_idx] || on {
+                    edge_items.push(EdgeBarItem::Face {
+                        face,
+                        short_lbl,
+                        hint,
+                        on,
+                        manual: edge_manual_mapped[m_idx],
+                        m_idx,
+                    });
+                }
+            }
+            for (idx, (seg_idx, on)) in slanted_segs.into_iter().enumerate() {
+                let s_num = idx + 1;
+                let label = format!("S{s_num}");
+                let hint = format!("Obrzeże S{s_num} (skośne) · klik: włącz / wyłącz");
+                edge_items.push(EdgeBarItem::Slanted {
+                    seg_idx,
+                    label,
+                    hint,
+                    on,
+                });
+            }
+
             let cur_grain = if self.cfg.dxf_hide_grain_arrow {
                 GrainDirection::None
             } else {
@@ -1704,8 +1907,7 @@ impl NanxingStudioApp {
                 prog.length,
                 prog.width,
                 prog.thickness,
-                edges_on,
-                edge_manual_mapped,
+                edge_items,
                 cur_grain,
                 is_sec,
             )
@@ -1723,8 +1925,8 @@ impl NanxingStudioApp {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0_f32;
 
-                    // ── Lewa strona: Gabaryty + kompaktowe obrzeża (bez grubości) ──
-                    if let Some((len, wid, thk, edges_on, edge_manual, cur_grain, _is_sec)) = active_info {
+                    // ── Lewa strona: Gabaryty + kompaktowe obrzeża (dynamiczna liczba boków) ──
+                    if let Some((len, wid, thk, edge_items, cur_grain, _is_sec)) = active_info {
                         // 1. Wielkość formatki (kompaktowy chip monospace)
                         let dim_txt = format!(
                             "{} × {} × {} mm",
@@ -1768,52 +1970,74 @@ impl NanxingStudioApp {
                         ui.painter().rect_filled(s1, 0.0_f32, LINE_2);
 
                         if !is_dxf {
-                            // 2. Kompaktowe przyciski obrzeża (WŁ/WYŁ bez podziału na grubość)
+                            // 2. Dynamiczne przyciski obrzeża (tylko realne proste/skośne boki formatki, bez łuków)
                             ui.scope(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0_f32;
-                                for (face, short_lbl, full_lbl, m_idx) in [
-                                    (1u8, "Dół", "F1 Dół", 0usize),
-                                    (2u8, "Góra", "F2 Góra", 1usize),
-                                    (3u8, "Lew", "F3 Lewo", 2usize),
-                                    (4u8, "Prw", "F4 Prawo", 3usize),
-                                ] {
-                                    let on = edges_on[m_idx];
-                                    let manual = edge_manual[m_idx];
-                                    let resp = btn(
-                                        ui,
-                                        BtnSpec::new(
-                                            match face {
+                                for item in &edge_items {
+                                    match item {
+                                        EdgeBarItem::Face {
+                                            face,
+                                            short_lbl,
+                                            hint,
+                                            on,
+                                            manual,
+                                            m_idx,
+                                        } => {
+                                            let id_str = match *face {
                                                 1 => "bb_edge_1",
                                                 2 => "bb_edge_2",
                                                 3 => "bb_edge_3",
                                                 _ => "bb_edge_4",
-                                            },
-                                            short_lbl,
-                                        )
-                                        .height(30.0)
-                                        .min_width(44.0)
-                                        .active(on)
-                                        .hint(match face {
-                                            1 => "Obrzeże F1 (Dół) · klik: włącz / wyłącz",
-                                            2 => "Obrzeże F2 (Góra) · klik: włącz / wyłącz",
-                                            3 => "Obrzeże F3 (Lewo) · klik: włącz / wyłącz",
-                                            _ => "Obrzeże F4 (Prawo) · klik: włącz / wyłącz",
-                                        }),
-                                    );
-                                    if manual && ui.is_rect_visible(resp.rect) {
-                                        let dot_r = egui::Rect::from_center_size(
-                                            egui::pos2(resp.rect.right() - 5.0, resp.rect.top() + 5.0),
-                                            Vec2::splat(4.0),
-                                        );
-                                        ui.painter().rect_filled(dot_r, 0.0_f32, WARN);
+                                            };
+                                            let resp = btn(
+                                                ui,
+                                                BtnSpec::new(id_str, short_lbl)
+                                                    .height(30.0)
+                                                    .min_width(44.0)
+                                                    .active(*on)
+                                                    .hint(*hint),
+                                            );
+                                            if *manual && ui.is_rect_visible(resp.rect) {
+                                                let dot_r = egui::Rect::from_center_size(
+                                                    egui::pos2(
+                                                        resp.rect.right() - 5.0,
+                                                        resp.rect.top() + 5.0,
+                                                    ),
+                                                    Vec2::splat(4.0),
+                                                );
+                                                ui.painter().rect_filled(dot_r, 0.0_f32, WARN);
+                                            }
+                                            if resp.hovered() {
+                                                self.hover_edge_from_inspector = Some(*face);
+                                            }
+                                            if resp.clicked() {
+                                                toggle_edge_opt = Some((*face, *m_idx));
+                                            }
+                                        }
+                                        EdgeBarItem::Slanted {
+                                            seg_idx,
+                                            label,
+                                            hint,
+                                            on,
+                                        } => {
+                                            let id_str = format!("bb_edge_seg_{seg_idx}");
+                                            let resp = btn(
+                                                ui,
+                                                BtnSpec::new(id_str.as_str(), label.as_str())
+                                                    .height(30.0)
+                                                    .min_width(44.0)
+                                                    .active(*on)
+                                                    .hint(hint.as_str()),
+                                            );
+                                            if resp.hovered() {
+                                                self.hover_outline_seg_from_inspector =
+                                                    Some(*seg_idx);
+                                            }
+                                            if resp.clicked() {
+                                                toggle_outline_seg_opt = Some(*seg_idx);
+                                            }
+                                        }
                                     }
-                                    if resp.hovered() {
-                                        self.hover_edge_from_inspector = Some(face);
-                                    }
-                                    if resp.clicked() {
-                                        toggle_edge_opt = Some((face, m_idx));
-                                    }
-                                    let _ = full_lbl;
                                 }
                             });
                         } else {
@@ -1945,9 +2169,58 @@ impl NanxingStudioApp {
             if let Some(panel) = self.panels.get_mut(self.selected_idx) {
                 let real_face = map_pass_edge_face(&panel.program, is_sec, face);
                 let cur = panel.program.edges.get(real_face);
-                panel.program.edges.set(real_face, if cur > 0.01 { 0.0 } else { 0.8 });
+                let new_on = cur <= 0.01;
+                panel.program.edges.set(real_face, if new_on { 0.8 } else { 0.0 });
                 panel.edge_manual[(real_face - 1) as usize] = true;
+                // Synchronizuj flagę `banded` na odcinkach konturu leżących na tym boku
+                let n = panel.program.outline.len();
+                let l = panel.program.length;
+                let w = panel.program.width;
+                if n >= 3 {
+                    let tol = 1.0_f64;
+                    for i in 0..n {
+                        if panel.program.outline[i].bulge.abs() > 1e-4 {
+                            continue;
+                        }
+                        let a = panel.program.outline[i];
+                        let b = panel.program.outline[(i + 1) % n];
+                        let on_face = match real_face {
+                            1 => (a.y - w).abs() < tol && (b.y - w).abs() < tol,
+                            2 => a.y.abs() < tol && b.y.abs() < tol,
+                            3 => (a.x - l).abs() < tol && (b.x - l).abs() < tol,
+                            4 => a.x.abs() < tol && b.x.abs() < tol,
+                            _ => false,
+                        };
+                        if on_face {
+                            panel.program.outline[i].banded = new_on;
+                        }
+                    }
+                }
                 self.selection = Some(Selection::Edge(face));
+            }
+        }
+        if let Some(seg_idx) = toggle_outline_seg_opt {
+            self.push_undo("obrzeże skośne");
+            let is_sec = self
+                .panels
+                .get(self.selected_idx)
+                .map(|p| {
+                    let passes = build_scx_passes(&p.program, &self.cfg.to_convert_options());
+                    let pi = self.active_scx_pass.min(passes.len().saturating_sub(1));
+                    passes[pi].is_second_side_pass
+                })
+                .unwrap_or(false);
+            if let Some(panel) = self.panels.get_mut(self.selected_idx) {
+                let n = panel.program.outline.len();
+                if n >= 3 && seg_idx < n {
+                    let real_idx = if is_sec {
+                        (2 * n - 2 - seg_idx) % n
+                    } else {
+                        seg_idx
+                    };
+                    panel.program.outline[real_idx].banded =
+                        !panel.program.outline[real_idx].banded;
+                }
             }
         }
         if let Some(ng) = new_grain_opt {
@@ -3965,6 +4238,7 @@ impl NanxingStudioApp {
                             &mut self.viewport,
                             &mut self.selection,
                             self.hover_edge_from_inspector,
+                            self.hover_outline_seg_from_inspector,
                             !loaded.user_transforms.is_empty(),
                             loaded.manual_skip,
                             is_upside_down_side,

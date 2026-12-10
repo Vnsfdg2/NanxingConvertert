@@ -22,6 +22,8 @@ pub struct StepCylinderFace {
     pub radius: f64,
     pub vertices: Vec<Vec3>,
     pub circle_edges: Vec<StepCircleEdge>,
+    /// Czy ściana ma przypisane obrzeże w STEP (`STYLED_ITEM` / kolor `COLOUR_RGB`, np. `'PCV'`).
+    pub has_edge_banding: bool,
 }
 
 /// Zamknięta pętla 2D na poziomej ścianie `PLANE` (`Z = const`), zorientowana CCW w układzie `(x, y)` bryły.
@@ -47,6 +49,8 @@ pub struct StepPlaneFace {
     pub outer_loop_2d: Option<StepLoop2D>,
     /// Pętle wewnętrzne `FACE_BOUND` (np. wycięcia przelotowe i otwory na ścianach głównych `Z=0` i `Z=T`).
     pub inner_loops_2d: Vec<StepLoop2D>,
+    /// Czy ściana ma przypisane obrzeże w STEP (`STYLED_ITEM` / kolor `COLOUR_RGB`, np. `'PCV'`).
+    pub has_edge_banding: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -331,6 +335,7 @@ impl PanelFrame {
 
 pub fn parse_and_normalize_step(content: &str) -> Result<NormalizedStepSolid, String> {
     let doc = StepDoc::parse(content)?;
+    let banded_face_ids = extract_banded_face_ids(&doc);
 
     // 1. Collect all vertices and raw planar faces to compute a true 3D Oriented Bounding Box (AutoAlign)
     let mut all_verts = Vec::new();
@@ -341,7 +346,7 @@ pub fn parse_and_normalize_step(content: &str) -> Result<NormalizedStepSolid, St
             }
         }
     }
-    if all_verts.len() < 8 {
+    if all_verts.len() < 6 {
         return Err("Za mało wierzchołków w pliku STEP, aby zidentyfikować formatkę.".to_string());
     }
 
@@ -716,6 +721,7 @@ pub fn parse_and_normalize_step(content: &str) -> Result<NormalizedStepSolid, St
                 radius,
                 vertices: verts,
                 circle_edges,
+                has_edge_banding: banded_face_ids.contains(&face_id),
             });
         } else if sty == "PLANE" {
             let sp = StepDoc::split_top_level(sargs);
@@ -763,6 +769,18 @@ pub fn parse_and_normalize_step(content: &str) -> Result<NormalizedStepSolid, St
                 }
             }
 
+            // Niektóre systemy CAD (np. TopSolid'Wood) zapisują nawet kontur zewnętrzny jako `FACE_BOUND`
+            // zamiast `FACE_OUTER_BOUND`. W takim przypadku pętla o największym polu to kontur zewnętrzny ściany.
+            if is_horiz && outer_loop_2d.is_none() && !inner_loops_2d.is_empty() {
+                if let Some((max_idx, _)) = inner_loops_2d
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.area_abs.total_cmp(&b.area_abs))
+                {
+                    outer_loop_2d = Some(inner_loops_2d.remove(max_idx));
+                }
+            }
+
             // Pick the skin face (Z ≈ 0 or Z ≈ T) with the largest actual 2D polygon area of FACE_OUTER_BOUND.
             // When one skin has blind edge pockets (Cabineo / Wręg) and the opposite skin is intact,
             // the intact skin has strictly larger area and gives the clean through-thickness panel silhouette!
@@ -783,11 +801,12 @@ pub fn parse_and_normalize_step(content: &str) -> Result<NormalizedStepSolid, St
                 vertices: verts,
                 outer_loop_2d,
                 inner_loops_2d,
+                has_edge_banding: banded_face_ids.contains(&face_id),
             });
         }
     }
 
-    let outline = best_skin_outline.unwrap_or_else(|| {
+    let mut outline = best_skin_outline.unwrap_or_else(|| {
         vec![
             Point2::new(length, 0.0),
             Point2::new(length, width),
@@ -795,6 +814,7 @@ pub fn parse_and_normalize_step(content: &str) -> Result<NormalizedStepSolid, St
             Point2::new(0.0, 0.0),
         ]
     });
+    mark_banded_outline_segments(&mut outline, &planes);
 
     // Extract internal STEP PRODUCT name (if present) for ID parsing fallback
     let product_name = doc
@@ -1076,4 +1096,202 @@ fn polygon_area_3d(pts: &[Vec3], normal: Vec3) -> f64 {
         sum = Vec3::new(sum.x + c.x, sum.y + c.y, sum.z + c.z);
     }
     0.5 * sum.dot(normal).abs()
+}
+
+/// Wykrywa identyfikatory ścian `ADVANCED_FACE`, które w pliku STEP mają przypisane obrzeże
+/// (np. TopSolid'Wood: `STYLED_ITEM('PCV', (#364), #237)` + `COLOUR_RGB('PCV', 1.0, 0.0, 0.0)`
+/// lub inny nasycony kolor dla innej grubości obrzeża).
+fn extract_banded_face_ids(doc: &StepDoc) -> std::collections::HashSet<u32> {
+    use std::collections::{HashMap, HashSet};
+
+    // 1. Zbierz wszystkie `COLOUR_RGB ( 'nazwa', r, g, b )`
+    let mut colours: HashMap<u32, (String, f64, f64, f64)> = HashMap::new();
+    for (&id, (ty, args)) in &doc.entities {
+        if ty == "COLOUR_RGB" {
+            let parts = StepDoc::split_top_level(args);
+            if parts.len() >= 4 {
+                let name = parts[0].trim().trim_matches('\'').to_ascii_uppercase();
+                let r = parts[1].trim().parse::<f64>().unwrap_or(0.0);
+                let g = parts[2].trim().parse::<f64>().unwrap_or(0.0);
+                let b = parts[3].trim().parse::<f64>().unwrap_or(0.0);
+                colours.insert(id, (name, r, g, b));
+            }
+        }
+    }
+
+    let is_banding_name = |name: &str| -> bool {
+        let up = name.trim().to_ascii_uppercase();
+        if up.is_empty() || up.contains("PLYTA") || up.contains("BOARD") || up.contains("PANEL") {
+            return false;
+        }
+        up.contains("PCV")
+            || up.contains("PVC")
+            || up.contains("ABS")
+            || up.contains("OBRZEZ")
+            || up.contains("OKLEIN")
+            || up.contains("EDGE")
+            || up.contains("BAND")
+    };
+
+    let is_saturated_edge_color = |r: f64, g: f64, b: f64| -> bool {
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        (max_c - min_c) > 0.20
+    };
+
+    // Rekurencyjne szukanie `COLOUR_RGB` w grafie stylów (`PRESENTATION_STYLE_ASSIGNMENT` -> `SURFACE_STYLE_USAGE` -> ...)
+    fn extract_all_refs(s: &str) -> Vec<u32> {
+        let mut refs = Vec::new();
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'#' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > start {
+                    if let Ok(id) = s[start..end].parse::<u32>() {
+                        refs.push(id);
+                    }
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        refs
+    }
+
+    fn collect_colours(
+        doc: &StepDoc,
+        colours: &HashMap<u32, (String, f64, f64, f64)>,
+        ref_id: u32,
+        depth: usize,
+        out: &mut Vec<(String, f64, f64, f64)>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        if let Some(c) = colours.get(&ref_id) {
+            out.push(c.clone());
+            return;
+        }
+        if let Some((_ty, args)) = doc.entities.get(&ref_id) {
+            for r in extract_all_refs(args) {
+                collect_colours(doc, colours, r, depth + 1, out);
+            }
+        }
+    }
+
+    let mut banded = HashSet::new();
+    for (_id, (ty, args)) in &doc.entities {
+        if ty != "STYLED_ITEM" {
+            continue;
+        }
+        let parts = StepDoc::split_top_level(args);
+        if parts.len() < 3 {
+            continue;
+        }
+        let style_name = parts[0].trim().trim_matches('\'').to_string();
+        let Some(target_id) = StepDoc::parse_ref(&parts[2]) else {
+            continue;
+        };
+        // Interesują nas wyłącznie style przypięte bezpośrednio do ściany `ADVANCED_FACE` (nie do całej bryły `MANIFOLD_SOLID_BREP`)
+        let is_face = doc
+            .entities
+            .get(&target_id)
+            .is_some_and(|(t, _)| t == "ADVANCED_FACE");
+        if !is_face {
+            continue;
+        }
+
+        let mut matched = is_banding_name(&style_name);
+        if !matched {
+            let mut found_cols = Vec::new();
+            for sref in extract_all_refs(&parts[1]) {
+                collect_colours(doc, &colours, sref, 0, &mut found_cols);
+            }
+            for (cname, r, g, b) in found_cols {
+                if is_banding_name(&cname) || is_saturated_edge_color(r, g, b) {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+
+        if matched {
+            banded.insert(target_id);
+        }
+    }
+
+    banded
+}
+
+/// Mapuje oklejone pionowe ściany płaskie (`StepPlaneFace` z `has_edge_banding == true`)
+/// na konkretne proste odcinki pętli `outline` (`Point2::banded = true`) — działa dla 3, 4, 5 i dowolnej liczby boków,
+/// w tym dla skosów (trójkąt, ścięty narożnik). Krawędzie łukowe są pomijane.
+fn mark_banded_outline_segments(
+    outline: &mut [Point2],
+    planes: &[StepPlaneFace],
+) {
+    let n = outline.len();
+    if n < 3 {
+        return;
+    }
+
+    for i in 0..n {
+        let a = outline[i];
+        if a.bulge.abs() > 1e-4 {
+            continue;
+        }
+        let b = outline[(i + 1) % n];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let len = dx.hypot(dy);
+        if len < 0.5 {
+            continue;
+        }
+        let mx = 0.5 * (a.x + b.x);
+        let my = 0.5 * (a.y + b.y);
+        let ux = dx / len;
+        let uy = dy / len;
+        let hit = planes.iter().any(|pl| {
+            if !pl.has_edge_banding || pl.normal.z.abs() > 0.25 {
+                return false;
+            }
+            let n2_len = pl.normal.x.hypot(pl.normal.y);
+            if n2_len < 1e-6 {
+                return false;
+            }
+            let nx = pl.normal.x / n2_len;
+            let ny = pl.normal.y / n2_len;
+            // Odcinek musi być równoległy do ściany (prostopadły do normalnej)
+            if (ux * nx + uy * ny).abs() > 0.12 {
+                return false;
+            }
+            // Odległość punktu środkowego odcinka od płaszczyzny ściany
+            let dist = ((mx - pl.origin.x) * nx + (my - pl.origin.y) * ny).abs();
+            if dist > 1.2 {
+                return false;
+            }
+            // Sprawdź, czy środek odcinka mieści się w 2D bbox wierzchołków ściany
+            if pl.vertices.is_empty() {
+                return true;
+            }
+            let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for v in &pl.vertices {
+                if v.x < min_x { min_x = v.x; }
+                if v.y < min_y { min_y = v.y; }
+                if v.x > max_x { max_x = v.x; }
+                if v.y > max_y { max_y = v.y; }
+            }
+            mx >= min_x - 4.0 && mx <= max_x + 4.0 && my >= min_y - 4.0 && my <= max_y + 4.0
+        });
+        if hit {
+            outline[i].banded = true;
+        }
+    }
 }

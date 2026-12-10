@@ -598,15 +598,58 @@ fn fill_nest_columns(row: &mut [String], all_placed: &[PlacedInstanceCsv], indic
     }
 }
 
+/// Uzupełnia kolumnę 25 (`Nr_Szafki`, indeks 24) pełnym kodem formatki (np. `S1_03`, `SZ-06-12`, `SZ2-50`)
+/// wyciągniętym z nazwy pliku (`Nazwa_Pliku`), zachowując niezmienioną pełną nazwę w kolumnie 28.
+fn update_col25_full_part_code(
+    header: &[String],
+    row: &mut [String],
+    name_col: usize,
+    pattern: &crate::code_pattern::BatchCodePattern,
+) {
+    let col25_idx = header
+        .iter()
+        .position(|h| h.trim().eq_ignore_ascii_case("Nr_Szafki"))
+        .or_else(|| if header.len() >= 28 { Some(24) } else { None });
+    let Some(idx25) = col25_idx else {
+        return;
+    };
+    if idx25 >= row.len() || name_col >= row.len() {
+        return;
+    }
+    let stem = strip_known_ext(row[name_col].trim());
+    if stem.is_empty() {
+        return;
+    }
+    let extracted = pattern.extract(stem);
+    let ex = extracted.trim();
+    let cur = row[idx25].trim();
+    let ex_has_sep = ex.contains('_') || ex.contains('-');
+    let cur_has_sep = cur.contains('_') || cur.contains('-');
+    if !ex.is_empty() && (ex_has_sep || cur.is_empty() || (!cur_has_sep && ex.len() > cur.len())) {
+        row[idx25] = ex.to_string();
+    }
+}
+
 /// Wersja operująca w pamięci na treści CSV (aktualizacja 1 wspólnego pliku CSV).
 pub fn update_csv_with_nesting_str(
     csv_text: &str,
     sheets: &[NestedSheet],
 ) -> Result<(String, CsvNestUpdateStats), String> {
     let job = match_csv_rows_to_sheets(csv_text, sheets)?;
+    let name_col = detect_csv_name_column(&job.header);
+    let names_pool: Vec<String> = job
+        .matched_rows
+        .iter()
+        .filter_map(|(r, _)| r.get(name_col).map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let csv_pat = detect_batch_code_pattern(&names_pool);
+
     let mut out_rows = Vec::with_capacity(job.matched_rows.len() + 1);
+    let header_ref = job.header.clone();
     out_rows.push(job.header);
     for (mut row, indices) in job.matched_rows {
+        update_col25_full_part_code(&header_ref, &mut row, name_col, &csv_pat);
         fill_nest_columns(&mut row, &job.all_placed, &indices);
         out_rows.push(row);
     }
@@ -621,6 +664,15 @@ pub fn split_csv_per_sheet_str(
     sheets: &[NestedSheet],
 ) -> Result<Vec<(String, usize)>, String> {
     let job = match_csv_rows_to_sheets(csv_text, sheets)?;
+    let name_col = detect_csv_name_column(&job.header);
+    let names_pool: Vec<String> = job
+        .matched_rows
+        .iter()
+        .filter_map(|(r, _)| r.get(name_col).map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let csv_pat = detect_batch_code_pattern(&names_pool);
+
     let mut result = Vec::with_capacity(sheets.len());
 
     for s_idx in 0..sheets.len() {
@@ -638,6 +690,7 @@ pub fn split_csv_per_sheet_str(
                 continue;
             }
             let mut r = base_row.clone();
+            update_col25_full_part_code(&job.header, &mut r, name_col, &csv_pat);
             fill_nest_columns(&mut r, &job.all_placed, &on_this_sheet);
             sheet_rows.push(r);
         }
@@ -649,6 +702,103 @@ pub fn split_csv_per_sheet_str(
     }
 
     Ok(result)
+}
+
+/// Dane wejściowe pojedynczej formatki do wygenerowania produkcyjnego pliku CSV (28 kolumn ERP).
+#[derive(Debug, Clone)]
+pub struct ProductionCsvPartInput {
+    pub file_name: String,
+    pub length: f64,
+    pub width: f64,
+    pub thickness: f64,
+    pub quantity: usize,
+    pub material: String,
+    pub has_drills: bool,
+    pub edges: EdgeBanding,
+    /// Kontur 2D panelu z flagami `Point2::banded` (z parsera STEP — wykrywa również skosy `1S`/`2S`).
+    pub banded_outline: Vec<crate::model::Point2>,
+}
+
+/// Tworzy kompletny produkcyjny dokument CSV (28 kolumn ERP) z listy formatek STEP/DXF/ręcznych.
+/// W kolumnie 25 (`Nr_Szafki`) zapisuje pełny kod formatki (np. `S1_03`, `SZ-06-12`, `SZ2-50`),
+/// a w kolumnie 28 (`Nazwa_Pliku`) pełną nazwę pliku bez rozszerzenia.
+pub fn build_production_csv_from_parts(
+    parts: &[ProductionCsvPartInput],
+    client: &str,
+    order_no: &str,
+) -> CsvTableDocument {
+    let headers: Vec<String> = vec![
+        "Kolumna1", "Kolumna2", "Kolumna3", "Kolumna4", "Kolumna5", "Kolumna6", "Kolumna7",
+        "Kolumna8", "Kolumna9", "Kolumna10", "Kolumna11", "Kolumna12", "Kolumna13", "Kolumna14",
+        "Kolumna15", "Kolumna16", "Kolumna17", "Kolumna18", "Kolumna19", "Kolumna20", "Kolumna21",
+        "Kolumna22", "Zakladka", "Faktyczny_Material", "Nr_Szafki", "Wiercenia", "Obrot_Nesting",
+        "Nazwa_Pliku",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    let names_pool: Vec<String> = parts
+        .iter()
+        .map(|p| strip_known_ext(&p.file_name).to_string())
+        .collect();
+    let pat = detect_batch_code_pattern(&names_pool);
+    let has_edge_source = parts.iter().any(|p| {
+        p.edges.active_count() > 0 || p.banded_outline.iter().any(|pt| pt.banded)
+    });
+    let edge_templates = crate::edge_code::default_part_edge_templates(true);
+
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(parts.len());
+    for p in parts {
+        if p.quantity == 0 || p.length <= 0.0 || p.width <= 0.0 {
+            continue;
+        }
+        let stem = strip_known_ext(&p.file_name).to_string();
+        let full_code = pat.extract(&stem);
+        let mat_clean = p.material.trim();
+        let mat_base = if mat_clean.to_ascii_uppercase().contains("MDF") {
+            "MDF"
+        } else {
+            "WIOROWA"
+        };
+        let zakladka = crate::edge_code::format_edge_code(
+            &stem,
+            &p.banded_outline,
+            &p.edges,
+            p.length,
+            p.width,
+            has_edge_source,
+            &edge_templates,
+        )
+        .code;
+
+        let mut rec = vec![String::new(); 28];
+        rec[0] = "FORMATKA_WIOR".to_string();
+        rec[1] = fmt_csv_num_clean(p.length);
+        rec[2] = fmt_csv_num_clean(p.width);
+        rec[3] = fmt_csv_num_clean(p.thickness);
+        rec[4] = p.quantity.to_string();
+        rec[5] = stem.clone();
+        rec[13] = order_no.trim().to_string();
+        rec[16] = mat_base.to_string();
+        rec[17] = client.trim().to_string();
+        rec[21] = "0".to_string();
+        rec[22] = zakladka;
+        rec[23] = mat_clean.to_string();
+        rec[24] = full_code; // Kolumna 25: Nr_Szafki = pełny kod formatki (S1_03, SZ-06-12...)
+        rec[25] = if p.has_drills { "TAK" } else { "NIE" }.to_string();
+        rec[26] = "0".to_string();
+        rec[27] = stem; // Kolumna 28: Nazwa_Pliku (pełna nazwa bez zmian)
+        rows.push(rec);
+    }
+
+    CsvTableDocument {
+        headers,
+        rows,
+        delimiter: b';',
+        use_crlf: true,
+        encoding: CsvEncoding::Utf8Bom,
+    }
 }
 
 /// Wiersz ręcznie wpisanej formatki prostokątnej (do syntezy wirtualnego CSV w pamięci).

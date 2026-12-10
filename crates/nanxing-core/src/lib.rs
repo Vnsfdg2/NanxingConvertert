@@ -1,4 +1,3 @@
-pub mod biesse_labels;
 pub mod cix_planner;
 pub mod cix_writer;
 pub mod clamps;
@@ -8,6 +7,7 @@ pub mod csv_edges;
 pub mod detector;
 pub mod dxf_reader;
 pub mod dxf_writer;
+pub mod edge_code;
 pub mod lamello_p14;
 pub mod mill_planner;
 pub mod model;
@@ -17,6 +17,7 @@ pub mod parts_list_report;
 pub mod rect_nesting;
 pub mod scx_writer;
 pub mod step_parser;
+pub mod sticker_labels;
 pub mod stock_sheets;
 pub mod transforms;
 
@@ -98,7 +99,13 @@ impl LoadedStepPanel {
             for &xf in &self.user_transforms {
                 apply_panel_transform(&mut next, None, xf, opts);
             }
-            next.edges = prev_edges;
+            let has_prev_edges = prev_edges.face1_bottom > 0.0
+                || prev_edges.face2_top > 0.0
+                || prev_edges.face3_left > 0.0
+                || prev_edges.face4_right > 0.0;
+            if has_prev_edges || self.edge_manual.iter().any(|&m| m) {
+                next.edges = prev_edges;
+            }
 
             self.dxf_program = raw_dxf;
             self.auto_z_rot_steps = auto_steps;
@@ -476,6 +483,7 @@ mod tests {
                 Vec3::new(150.0, 14.0, 9.0),
             ],
             circle_edges: vec![],
+            has_edge_banding: false,
         };
         let solid_tenso = NormalizedStepSolid {
             product_name: None,
@@ -516,6 +524,7 @@ mod tests {
                 is_full_circle: true,
                 sweep_deg: 360.0,
             }],
+            has_edge_banding: false,
         };
         let solid_clamex = NormalizedStepSolid {
             cylinders: vec![lam_cyl, clamex_hole],
@@ -1138,5 +1147,115 @@ mod tests {
             || xml.contains("Type=\"4\" IsGenCode=\"2\" Face=\"5\" X=\"0\" Y=\"299\" Z=\"18\" EndX=\"700\" EndY=\"299\" EndZ=\"18\" Depth=\"10\" Width=\"4\" ToolOffset=\"中\""));
         assert!(xml.contains("Type=\"4\" IsGenCode=\"2\" Face=\"5\" X=\"700\" Y=\"296\" Z=\"18\" EndX=\"0\" EndY=\"296\" EndZ=\"18\" Depth=\"10\" Width=\"4\" ToolOffset=\"中\"")
             || xml.contains("Type=\"4\" IsGenCode=\"2\" Face=\"5\" X=\"0\" Y=\"296\" Z=\"18\" EndX=\"700\" EndY=\"296\" EndZ=\"18\" Depth=\"10\" Width=\"4\" ToolOffset=\"中\""));
+    }
+
+    #[test]
+    fn test_step_edge_banding_real_topsolid_files() {
+        use crate::detector::detect_panel_program_raw;
+        use crate::model::ConvertOptions;
+        use crate::step_parser::parse_and_normalize_step;
+        use std::fs;
+        use std::path::Path;
+
+        let p_rect = Path::new(
+            r"d:\WorkerResource\zamkio\paczka_WikiCNC_v5_c\2_STEP\SZ-00-05_Panel_100x2260.step",
+        );
+        if p_rect.exists() {
+            let content = fs::read_to_string(p_rect).expect("read SZ-00-05");
+            let solid = parse_and_normalize_step(&content).expect("parse SZ-00-05");
+            let banded_cnt = solid.outline.iter().filter(|p| p.banded).count();
+            assert_eq!(
+                banded_cnt,
+                solid.outline.len(),
+                "SZ-00-05 powinien mieć wszystkie 4 boki okleinowane, wykryto {banded_cnt}/{}",
+                solid.outline.len()
+            );
+            let prog = detect_panel_program_raw(&solid, "SZ-00-05", &ConvertOptions::default());
+            assert!(prog.edges.face1_bottom > 0.0, "F1 Dół");
+            assert!(prog.edges.face2_top > 0.0, "F2 Góra");
+            assert!(prog.edges.face3_left > 0.0, "F3 Lewo");
+            assert!(prog.edges.face4_right > 0.0, "F4 Prawo");
+        }
+
+        let p_tri = Path::new(
+            r"d:\WorkerResource\zamkio\paczka_WikiCNC_v5_c\2_STEP\SZ-00-02_Panel_174,3x230,6.step",
+        );
+        if p_tri.exists() {
+            let content = fs::read_to_string(p_tri).expect("read SZ-00-02");
+            let solid = parse_and_normalize_step(&content).expect("parse SZ-00-02");
+            assert_eq!(solid.outline.len(), 3, "Trójkąt powinien mieć 3 boki w konturze");
+            assert!(
+                solid.outline.iter().all(|p| p.banded),
+                "Wszystkie 3 boki trójkąta SZ-00-02 (w tym skośny) powinny być okleinowane: {:?}",
+                solid.outline
+            );
+            let prog = detect_panel_program_raw(&solid, "SZ-00-02", &ConvertOptions::default());
+            // Sprawdzamy czy przynajmniej jeden segment okleinowany jest skośny (nie równoległy do osi X ani Y)
+            let n = prog.outline.len();
+            let slanted_banded = (0..n).any(|i| {
+                let a = &prog.outline[i];
+                let b = &prog.outline[(i + 1) % n];
+                a.banded && (b.x - a.x).abs() > 1.0 && (b.y - a.y).abs() > 1.0
+            });
+            assert!(slanted_banded, "Skośny bok trójkąta musi mieć banded=true");
+            // Dwa boki proste muszą trafić do EdgeBanding
+            let straight_faces = [
+                prog.edges.face1_bottom > 0.0,
+                prog.edges.face2_top > 0.0,
+                prog.edges.face3_left > 0.0,
+                prog.edges.face4_right > 0.0,
+            ]
+            .into_iter()
+            .filter(|&b| b)
+            .count();
+            assert_eq!(straight_faces, 2, "Trójkąt powinien zmapować 2 proste boki na F1..F4");
+        }
+    }
+
+    #[test]
+    fn test_five_sided_chamfered_panel_banding_survives_transforms() {
+        use crate::detector::detect_panel_program_raw;
+        use crate::model::{ConvertOptions, Point2};
+        use crate::step_parser::NormalizedStepSolid;
+        use crate::transforms::{PanelTransform, apply_panel_transform};
+
+        let mut outline = vec![
+            Point2::new(0.0, 0.0),     // -> (600, 0) F2 Góra
+            Point2::new(600.0, 0.0),   // -> (600, 300) F3 Lewo
+            Point2::new(600.0, 300.0), // -> (500, 400) 5. bok skośny (ścięty narożnik)
+            Point2::new(500.0, 400.0), // -> (0, 400) F1 Dół
+            Point2::new(0.0, 400.0),   // -> (0, 0) F4 Prawo
+        ];
+        for p in &mut outline {
+            p.banded = true;
+        }
+        let solid = NormalizedStepSolid {
+            product_name: None,
+            length: 600.0,
+            width: 400.0,
+            thickness: 18.0,
+            outline,
+            cylinders: vec![],
+            planes: vec![],
+        };
+        let opts = ConvertOptions::default();
+        let mut prog = detect_panel_program_raw(&solid, "P5_CHAMFER", &opts);
+        assert!(prog.edges.face1_bottom > 0.0);
+        assert!(prog.edges.face2_top > 0.0);
+        assert!(prog.edges.face3_left > 0.0);
+        assert!(prog.edges.face4_right > 0.0);
+        assert_eq!(prog.outline.iter().filter(|p| p.banded).count(), 5);
+
+        // Po obrocie 90° i odbiciu lustrzanym wszystkie 5 boków (w tym 5. skośny) nadal muszą mieć banded=true
+        apply_panel_transform(&mut prog, None, PanelTransform::Rotate90Plus, &opts);
+        apply_panel_transform(&mut prog, None, PanelTransform::MirrorLeftRight, &opts);
+        assert_eq!(prog.outline.iter().filter(|p| p.banded).count(), 5);
+        let n = prog.outline.len();
+        let has_slanted = (0..n).any(|i| {
+            let a = &prog.outline[i];
+            let b = &prog.outline[(i + 1) % n];
+            a.banded && (b.x - a.x).abs() > 1.0 && (b.y - a.y).abs() > 1.0
+        });
+        assert!(has_slanted, "5. skośny bok musi przetrwać obrót i odbicie lustrzane");
     }
 }

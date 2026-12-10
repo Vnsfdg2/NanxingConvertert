@@ -292,6 +292,8 @@ pub fn detect_panel_program_raw(
 
     let short_id = extract_short_id(file_stem, solid.product_name.as_deref());
 
+    let step_edges = edges_from_banded_outline(&outline, solid.length, solid.width);
+
     let mut prog = PanelProgram {
         id: short_id,
         name: file_stem.to_string(),
@@ -302,7 +304,7 @@ pub fn detect_panel_program_raw(
         grain: opts.grain,
         outline,
         operations,
-        edges: EdgeBanding::default(),
+        edges: step_edges,
         warnings: Vec::new(),
         flipped_top_bottom: flipped,
     };
@@ -321,6 +323,38 @@ pub fn detect_panel_program(
         crate::transforms::auto_orient_in_z(&mut prog, opts);
     }
     prog
+}
+
+/// Mapuje krawędzie konturu oznaczone jako okleinowane (`Point2::banded == true`)
+/// na 4 główne boki prostokąta obwiedni (`F1 Dół`, `F2 Góra`, `F3 Lewo`, `F4 Prawo`).
+/// Skośne boki, ścięte narożniki (5. bok) oraz łuki pozostają w `outline[i].banded`.
+fn edges_from_banded_outline(outline: &[Point2], length: f64, width: f64) -> EdgeBanding {
+    let mut edges = EdgeBanding::default();
+    let n = outline.len();
+    if n < 2 {
+        return edges;
+    }
+    let tol = 1.0_f64;
+    for i in 0..n {
+        let a = &outline[i];
+        if !a.banded || a.bulge.abs() > 1e-4 {
+            continue;
+        }
+        let b = &outline[(i + 1) % n];
+        if (b.x - a.x).hypot(b.y - a.y) < 1.0 {
+            continue;
+        }
+        if (a.y - width).abs() < tol && (b.y - width).abs() < tol {
+            edges.face1_bottom = 1.0;
+        } else if a.y.abs() < tol && b.y.abs() < tol {
+            edges.face2_top = 1.0;
+        } else if (a.x - length).abs() < tol && (b.x - length).abs() < tol {
+            edges.face3_left = 1.0;
+        } else if a.x.abs() < tol && b.x.abs() < tol {
+            edges.face4_right = 1.0;
+        }
+    }
+    edges
 }
 
 /// Osobna metoda wykrywania dużych okrągłych otworów pionowych (`dia > max_drill_dia`, np. Ø60 pod przelotkę kablową).

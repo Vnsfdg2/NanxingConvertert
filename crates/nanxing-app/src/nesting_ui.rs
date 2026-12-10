@@ -12,7 +12,10 @@ use egui::{
     Align2, Color32, FontId, Frame, Key, Margin, Order, Pos2, Rect, RichText,
     ScrollArea, Sense, Shape, Stroke, StrokeKind, Vec2,
 };
-use nanxing_core::biesse_labels::{BiesseLabelExportOptions, export_biesse_labels_package};
+use nanxing_core::sticker_labels::{
+    BiesseLabelExportOptions, BiesseManualMeta, MAX_LABEL_FIELD_LEN, StickerGraphicParams,
+    export_biesse_labels_package, render_part_sticker_preview_rgb,
+};
 use nanxing_core::config::AppConfig;
 use nanxing_core::csv_edges::{
     ManualRectCsvRow, build_manual_order_csv_string, export_in_memory_csv_with_nesting,
@@ -181,6 +184,10 @@ pub struct NestingUiState {
     pub left_tab: NestLeftTab,
     pub drawer_open: bool,
     pub export_modal_open: bool,
+    pub export_biesse_no_csv: bool,
+    pub export_manual_client: String,
+    pub export_manual_order_no: String,
+    pub export_manual_material: String,
     pub loaded_csv_path: Option<PathBuf>,
     pub in_memory_csv: Option<InMemoryCsv>,
     pub rect_table_dlg: RectTableDialogState,
@@ -254,6 +261,13 @@ pub struct NestingUiState {
     pub edit_stock_wid: f64,
     pub pending_undo_records: Vec<(String, NestUndoPayload)>,
     pub cix: CixCutState,
+    pub sticker_preview_open: bool,
+    pub sticker_preview_title: String,
+    pub sticker_preview_code: String,
+    pub sticker_preview_template: Option<String>,
+    pub sticker_preview_dims: String,
+    pub sticker_preview_counts: String,
+    pub sticker_preview_tex: Option<egui::TextureHandle>,
 }
 
 #[derive(Clone)]
@@ -274,6 +288,10 @@ impl Default for NestingUiState {
             left_tab: NestLeftTab::Parts,
             drawer_open: false,
             export_modal_open: false,
+            export_biesse_no_csv: false,
+            export_manual_client: String::new(),
+            export_manual_order_no: String::new(),
+            export_manual_material: String::new(),
             loaded_csv_path: None,
             in_memory_csv: None,
             rect_table_dlg: RectTableDialogState::default(),
@@ -339,6 +357,13 @@ impl Default for NestingUiState {
             edit_stock_wid: 2070.0,
             pending_undo_records: Vec::new(),
             cix: CixCutState::default(),
+            sticker_preview_open: false,
+            sticker_preview_title: String::new(),
+            sticker_preview_code: String::new(),
+            sticker_preview_template: None,
+            sticker_preview_dims: String::new(),
+            sticker_preview_counts: String::new(),
+            sticker_preview_tex: None,
         }
     }
 }
@@ -1570,11 +1595,12 @@ impl NestingUiState {
                     biesse_base_dir: cfg.nest_biesse_base_dir.clone(),
                     label_name: cfg.nest_biesse_label_name.clone(),
                     layout_name: cfg.nest_biesse_layout_name.clone(),
+                    gfx: StickerGraphicParams::from_config(cfg),
                     ..BiesseLabelExportOptions::default()
                 };
                 let b_stats = export_biesse_labels_package(
                     folder,
-                    csv_path,
+                    Some(csv_path.as_path()),
                     &res.sheets,
                     &self.last_parts_snapshot,
                     &biesse_opts,
@@ -1584,6 +1610,31 @@ impl NestingUiState {
                     b_stats.unique_drwp_count
                 ));
             }
+        } else if self.export_biesse_no_csv {
+            let biesse_opts = BiesseLabelExportOptions {
+                project_name: prefix.clone(),
+                biesse_base_dir: cfg.nest_biesse_base_dir.clone(),
+                label_name: cfg.nest_biesse_label_name.clone(),
+                layout_name: cfg.nest_biesse_layout_name.clone(),
+                manual_meta: BiesseManualMeta {
+                    client: self.export_manual_client.clone(),
+                    order_no: self.export_manual_order_no.clone(),
+                    material: self.export_manual_material.clone(),
+                },
+                gfx: StickerGraphicParams::from_config(cfg),
+                ..BiesseLabelExportOptions::default()
+            };
+            let b_stats = export_biesse_labels_package(
+                folder,
+                None,
+                &res.sheets,
+                &self.last_parts_snapshot,
+                &biesse_opts,
+            )?;
+            csv_note.push_str(&format!(
+                " + Biesse_GROUP (_lbl.xml + .mno + {}×DrwP)",
+                b_stats.unique_drwp_count
+            ));
         }
         if let Some(ref mem_csv) = self.in_memory_csv {
             let (m_stats, m_split) = export_in_memory_csv_with_nesting(
@@ -1685,12 +1736,6 @@ impl NestingUiState {
         if res.sheets.is_empty() {
             return Err("Brak ułożonych arkuszy do wygenerowania naklejek".to_string());
         }
-        let Some(ref csv_path) = self.loaded_csv_path else {
-            return Err(
-                "Eksport naklejek BiessePrint wymaga wczytanego pliku CSV zamówienia".to_string(),
-            );
-        };
-
         let start_dir = if !self.export_custom_dir.trim().is_empty() {
             self.export_custom_dir.as_str()
         } else {
@@ -1711,21 +1756,25 @@ impl NestingUiState {
             biesse_base_dir: cfg.nest_biesse_base_dir.clone(),
             label_name: cfg.nest_biesse_label_name.clone(),
             layout_name: cfg.nest_biesse_layout_name.clone(),
+            manual_meta: BiesseManualMeta {
+                client: self.export_manual_client.clone(),
+                order_no: self.export_manual_order_no.clone(),
+                material: self.export_manual_material.clone(),
+            },
+            gfx: StickerGraphicParams::from_config(cfg),
             ..BiesseLabelExportOptions::default()
         };
         let stats = export_biesse_labels_package(
             &folder,
-            csv_path,
+            self.loaded_csv_path.as_deref(),
             &res.sheets,
             &self.last_parts_snapshot,
             &biesse_opts,
         )?;
         Ok(format!(
-            "Zapisano naklejki BiessePrint ({} płyt, _lbl.xml + .mno + {}×DrwP.jpg, CSV {}/{}) w {}",
+            "Zapisano naklejki BiessePrint ({} płyt, _lbl.xml + .mno + {}×DrwP.jpg) w {}",
             stats.sheets_count,
             stats.unique_drwp_count,
-            stats.matched_csv_count,
-            stats.parts_count,
             stats.group_dir.display()
         ))
     }
@@ -2628,6 +2677,7 @@ impl NestingUiState {
         let mut req_delete_id: Option<u64> = None;
         let mut req_replace_file_id: Option<u64> = None;
         let mut req_set_thickness: Option<(u64, f64)> = None;
+        let mut req_sticker_preview_id: Option<u64> = None;
 
         if !ctx.wants_keyboard_input() {
             let (del_p, dup_p, cpy_p, pst_p) = ctx.input(|i| {
@@ -3257,6 +3307,15 @@ impl NestingUiState {
 
                 m.separator();
                 if m.item_with_hint(
+                    Some(Icon::Eye),
+                    "Podgląd grafiki naklejki (DrwP)…",
+                    "",
+                    true,
+                    "Wyświetla podgląd obrazka DrwP*.jpg z paskami obrzeży i wyliczonym kodem (2K2D / 1K1D1S / 0D0K)",
+                ) {
+                    req_sticker_preview_id = Some(pid);
+                }
+                if m.item_with_hint(
                     Some(Icon::File),
                     "Podmień plik…",
                     "",
@@ -3300,6 +3359,9 @@ impl NestingUiState {
         }
 
         // Wykonanie akcji z menu PPM / skrótów klawiszowych
+        if let Some(pid) = req_sticker_preview_id {
+            self.open_sticker_preview_for_part(&ctx, pid, step_panels, cfg);
+        }
         if let Some((pid, new_thk)) = req_set_thickness {
             if pid >= DXF_PART_ID_BASE {
                 if let Some(e) = self.dxf_entries.iter_mut().find(|x| x.id == pid) {
@@ -5583,6 +5645,9 @@ impl NestingUiState {
                 status_msg = Some(msg);
             }
         }
+        if self.sticker_preview_open {
+            self.draw_sticker_preview_modal(ctx);
+        }
 
         ui_kit::draw_toast_overlay(ui, canvas_avail);
 
@@ -6205,6 +6270,185 @@ impl NestingUiState {
         changed
     }
 
+    fn open_sticker_preview_for_part(
+        &mut self,
+        ctx: &egui::Context,
+        pid: u64,
+        step_panels: &[LoadedStepPanel],
+        cfg: &AppConfig,
+    ) {
+        let part_opt: Option<NestInputPart> = if pid >= DXF_PART_ID_BASE {
+            self.dxf_entries
+                .iter()
+                .find(|e| e.id == pid)
+                .map(|e| e.part.clone())
+        } else {
+            let idx = (pid - STEP_PART_ID_BASE) as usize;
+            step_panels.get(idx).map(|loaded| {
+                let dxf_opts = cfg.to_dxf_options();
+                let ov = self.step_overrides.get(&loaded.file_stem);
+                let grain_ov = Some(
+                    ov.and_then(|o| o.grain_override)
+                        .unwrap_or(GrainDirection::None),
+                );
+                let mut part = NestInputPart::from_step_panel(pid, loaded, &dxf_opts, 1, grain_ov);
+                if let Some(thk) = ov.and_then(|o| o.thickness_override) {
+                    part.thickness = thk;
+                }
+                part
+            })
+        };
+
+        let Some(part) = part_opt else {
+            return;
+        };
+
+        let has_edge_source = self.loaded_csv_path.is_some()
+            || step_panels.iter().any(|sp| {
+                sp.program.edges.active_count() > 0
+                    || sp.dxf_program.outline.iter().any(|p| p.banded)
+            })
+            || self.dxf_entries.iter().any(|e| {
+                e.part.edges.active_count() > 0
+                    || e.part.banded_outline.iter().any(|p| p.banded)
+            });
+
+        let gfx = StickerGraphicParams::from_config(cfg);
+        let (rgb, code_res) = render_part_sticker_preview_rgb(&part, has_edge_source, &gfx);
+        let color_img = egui::ColorImage::from_rgb(
+            [rgb.width() as usize, rgb.height() as usize],
+            rgb.as_raw(),
+        );
+        let tex = ctx.load_texture(
+            "sticker_drwp_preview",
+            color_img,
+            egui::TextureOptions::LINEAR,
+        );
+
+        self.sticker_preview_title = part.name.clone();
+        self.sticker_preview_code = code_res.code.clone();
+        self.sticker_preview_template = code_res.matched_template;
+        self.sticker_preview_dims = format!(
+            "{} × {} × {} mm",
+            format_num(part.length),
+            format_num(part.width),
+            format_num(part.thickness),
+        );
+        self.sticker_preview_counts = format!(
+            "Długie (D): {}  ·  Krótkie (K): {}  ·  Skośne (S): {}",
+            code_res.counts.long_count,
+            code_res.counts.short_count,
+            code_res.counts.slant_count,
+        );
+        self.sticker_preview_tex = Some(tex);
+        self.sticker_preview_open = true;
+    }
+
+    fn draw_sticker_preview_modal(&mut self, ctx: &egui::Context) {
+        let mut close_req = false;
+        let closed = show_modal_dlg(
+            ctx,
+            "dlg_sticker_drwp_preview",
+            "Podgląd grafiki naklejki (DrwP)",
+            480.0,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(&self.sticker_preview_title)
+                                .size(FS_LG)
+                                .strong()
+                                .color(TX),
+                        );
+                        ui.label(
+                            RichText::new(&self.sticker_preview_dims)
+                                .monospace()
+                                .size(FS_SM)
+                                .color(TX_2),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let code_color = if self.sticker_preview_code == "BRAK" {
+                            TX_3
+                        } else if self.sticker_preview_code == "0D0K" {
+                            TX_2
+                        } else {
+                            ACC_2
+                        };
+                        Frame::new()
+                            .fill(BG_0)
+                            .stroke(Stroke::new(1.0_f32, code_color))
+                            .inner_margin(Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&self.sticker_preview_code)
+                                        .monospace()
+                                        .size(16.0)
+                                        .strong()
+                                        .color(code_color),
+                                );
+                            });
+                    });
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&self.sticker_preview_counts)
+                            .size(FS_SM)
+                            .color(TX_2),
+                    );
+                    if let Some(ref tpl) = self.sticker_preview_template {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("Szablon: {tpl}"))
+                                    .size(FS_SM)
+                                    .color(ACC_2),
+                            );
+                        });
+                    }
+                });
+
+                ui.add_space(10.0);
+                if let Some(ref tex) = self.sticker_preview_tex {
+                    ui.vertical_centered(|ui| {
+                        Frame::new()
+                            .fill(Color32::WHITE)
+                            .stroke(Stroke::new(1.0_f32, BG_2))
+                            .inner_margin(Margin::same(4))
+                            .show(ui, |ui| {
+                                ui.image((tex.id(), Vec2::splat(380.0)));
+                            });
+                    });
+                }
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Parametry pasków obrzeży i kolejności oklejania (K→D / D→K) możesz dostosować w Ustawienia → Naklejki.",
+                    )
+                    .size(FS_XS)
+                    .color(TX_3),
+                );
+            },
+            |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if btn(
+                        ui,
+                        BtnSpec::primary("Zamknij", "Zamknij podgląd DrwP").min_width(96.0),
+                    )
+                    .clicked()
+                    {
+                        close_req = true;
+                    }
+                });
+            },
+        );
+        if closed || close_req {
+            self.sticker_preview_open = false;
+        }
+    }
+
     fn draw_export_modal(
         &mut self,
         ctx: &egui::Context,
@@ -6243,11 +6487,12 @@ impl NestingUiState {
             0
         };
         let extra_parts_list = usize::from(cfg.nest_export_parts_list);
-        let extra_biesse = if self.loaded_csv_path.is_some() && cfg.nest_export_biesse_labels {
-            3
+        let biesse_active = if self.loaded_csv_path.is_some() {
+            cfg.nest_export_biesse_labels
         } else {
-            0
+            self.export_biesse_no_csv
         };
+        let extra_biesse = if biesse_active { 3 } else { 0 };
         let total_files = sheet_count + extra_html + extra_parts_list + extra_csv + extra_biesse;
 
         let closed = show_modal_dlg(
@@ -6436,7 +6681,7 @@ impl NestingUiState {
                                 ACC_2,
                             );
                         }
-                        if self.loaded_csv_path.is_some() && cfg.nest_export_biesse_labels {
+                        if biesse_active {
                             let rw = ui.available_width();
                             let (rr, _) =
                                 ui.allocate_exact_size(Vec2::new(rw, 24.0), Sense::hover());
@@ -6524,6 +6769,50 @@ impl NestingUiState {
                             .color(TX_2),
                         );
                     });
+                } else {
+                    ui.horizontal(|ui| {
+                        switch(
+                            ui,
+                            "dlg_nest_biesse_labels_nocsv",
+                            &mut self.export_biesse_no_csv,
+                            true,
+                        );
+                        let lbl_txt = if self.export_biesse_no_csv {
+                            "Naklejki robocze BiessePrint (bez CSV — uzupełnij pola poniżej):"
+                        } else {
+                            "Brak CSV — naklejki BiessePrint pominięte (włącz ręcznie dla naklejek roboczych)"
+                        };
+                        let lbl_col = if self.export_biesse_no_csv { TX_2 } else { WARN };
+                        ui.label(RichText::new(lbl_txt).size(FS_SM).color(lbl_col));
+                    });
+                    if self.export_biesse_no_csv {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Klient:").size(FS_SM).color(TX_3));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.export_manual_client)
+                                    .char_limit(MAX_LABEL_FIELD_LEN)
+                                    .desired_width(130.0)
+                                    .font(FontId::monospace(FS_SM))
+                                    .hint_text("np. KOWALSKI"),
+                            );
+                            ui.label(RichText::new("Nr zlec.:").size(FS_SM).color(TX_3));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.export_manual_order_no)
+                                    .char_limit(MAX_LABEL_FIELD_LEN)
+                                    .desired_width(82.0)
+                                    .font(FontId::monospace(FS_SM))
+                                    .hint_text("np. 6950"),
+                            );
+                            ui.label(RichText::new("Materiał:").size(FS_SM).color(TX_3));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.export_manual_material)
+                                    .char_limit(MAX_LABEL_FIELD_LEN)
+                                    .desired_width(130.0)
+                                    .font(FontId::monospace(FS_SM))
+                                    .hint_text("np. BIALA 18"),
+                            );
+                        });
+                    }
                 }
 
                 ui.add_space(4.0_f32);

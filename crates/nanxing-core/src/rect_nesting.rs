@@ -1578,6 +1578,7 @@ mod tests {
             mirror_override: None,
             rotation_90_override: None,
             edges: crate::model::EdgeBanding::default(),
+            banded_outline: Vec::new(),
             scene: DxfScene {
                 width_x: l,
                 height_y: w,
@@ -1759,6 +1760,7 @@ mod tests {
             mirror_override: None,
             rotation_90_override: None,
             edges: crate::model::EdgeBanding::default(),
+            banded_outline: Vec::new(),
         }
     }
 

@@ -159,6 +159,12 @@ pub struct AppConfig {
     pub nest_biesse_base_dir: String,
     pub nest_biesse_label_name: String,
     pub nest_biesse_layout_name: String,
+    pub sticker_bar_thickness_px: i32,
+    pub sticker_bar_offset_px: i32,
+    pub sticker_corner_setback_px: f64,
+    pub sticker_short_edge_thresh_mm: f64,
+    pub sticker_margin_px: i32,
+    pub sticker_drawer_order_dk: bool,
 
     // [BiesseCix]
     pub cix_material_preset: String,
@@ -298,6 +304,12 @@ impl Default for AppConfig {
             nest_biesse_base_dir: r"C:\WNC\home\d_xnc\p_p\prog\bNest".to_string(),
             nest_biesse_label_name: "ACRON_01".to_string(),
             nest_biesse_layout_name: "ACRON_1".to_string(),
+            sticker_bar_thickness_px: 12,
+            sticker_bar_offset_px: 6,
+            sticker_corner_setback_px: 32.0,
+            sticker_short_edge_thresh_mm: 180.0,
+            sticker_margin_px: 35,
+            sticker_drawer_order_dk: true,
 
             cix_material_preset: "chipboard".to_string(),
             cix_chip_tnm: "ACRON_Z2".to_string(),
@@ -529,6 +541,12 @@ impl AppConfig {
              nest_biesse_base_dir = {}\r\n\
              nest_biesse_label_name = {}\r\n\
              nest_biesse_layout_name = {}\r\n\
+             sticker_bar_thickness_px = {}\r\n\
+             sticker_bar_offset_px = {}\r\n\
+             sticker_corner_setback_px = {}\r\n\
+             sticker_short_edge_thresh_mm = {}\r\n\
+             sticker_margin_px = {}\r\n\
+             sticker_drawer_order_dk = {}\r\n\
              \r\n\
              [BiesseCix]\r\n\
              cix_material_preset = {}\r\n\
@@ -656,6 +674,12 @@ impl AppConfig {
             self.nest_biesse_base_dir,
             self.nest_biesse_label_name,
             self.nest_biesse_layout_name,
+            self.sticker_bar_thickness_px,
+            self.sticker_bar_offset_px,
+            self.sticker_corner_setback_px,
+            self.sticker_short_edge_thresh_mm,
+            self.sticker_margin_px,
+            self.sticker_drawer_order_dk,
             self.cix_material_preset,
             self.cix_chip_tnm,
             self.cix_chip_dp,
@@ -1166,6 +1190,36 @@ impl AppConfig {
                 "nest_biesse_layout_name" => {
                     if !val.trim().is_empty() {
                         cfg.nest_biesse_layout_name = val.trim().to_string();
+                    }
+                }
+                "sticker_bar_thickness_px" => {
+                    if let Ok(n) = val.parse::<i32>() {
+                        cfg.sticker_bar_thickness_px = n.clamp(4, 40);
+                    }
+                }
+                "sticker_bar_offset_px" => {
+                    if let Ok(n) = val.parse::<i32>() {
+                        cfg.sticker_bar_offset_px = n.clamp(0, 30);
+                    }
+                }
+                "sticker_corner_setback_px" => {
+                    if let Ok(n) = val.parse::<f64>() {
+                        cfg.sticker_corner_setback_px = n.clamp(0.0, 120.0);
+                    }
+                }
+                "sticker_short_edge_thresh_mm" => {
+                    if let Ok(n) = val.parse::<f64>() {
+                        cfg.sticker_short_edge_thresh_mm = n.clamp(40.0, 600.0);
+                    }
+                }
+                "sticker_margin_px" => {
+                    if let Ok(n) = val.parse::<i32>() {
+                        cfg.sticker_margin_px = n.clamp(10, 100);
+                    }
+                }
+                "sticker_drawer_order_dk" => {
+                    if let Ok(b) = val.parse() {
+                        cfg.sticker_drawer_order_dk = b;
                     }
                 }
                 "cix_material_preset" => {
